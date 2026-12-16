@@ -6,9 +6,10 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, export_diff_html, export_explorer_html, parse_json, parse_records_jsonl,
-    run_benchmark, Atlas2D, ExplorerOptions, JsonValue, PartialAxis, Rat, RegimeIndex,
-    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
+    diff_atlases, export_diff_html, export_explorer_html, parse_json, parse_multi_records_jsonl,
+    parse_records_jsonl, run_benchmark, Atlas2D, CombineMode, ExplorerOptions, JsonValue,
+    MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, SliceSpec, GRAPHULA_SCHEMA_V1,
+    LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -23,6 +24,8 @@ fn usage() {
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
            graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
+           graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl>] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
+           graphula-lookup multi-partial --manifest <multi.json> [--axis k=v]... [--circumstance k=v]... [--json]\n\
            graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl>] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
@@ -716,6 +719,218 @@ fn cmd_diff_atlas(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_multi_index(
+    manifest_path: &str,
+    records_path: Option<&str>,
+) -> Result<MultiAtlasIndex, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read multi manifest '{}': {}", manifest_path, e))?;
+    let val = parse_json(&raw).map_err(|e| e.to_string())?;
+    let obj = val.as_obj().map_err(|e| e.to_string())?;
+    let schema = obj
+        .get("schema")
+        .ok_or("manifest missing 'schema'")?
+        .as_str()
+        .map_err(|e| e.to_string())?;
+    if schema != MULTI_SCHEMA_V1 {
+        return Err(format!(
+            "unsupported multi manifest schema '{}', expected '{}'",
+            schema, MULTI_SCHEMA_V1
+        ));
+    }
+    let id = obj
+        .get("id")
+        .ok_or("manifest missing 'id'")?
+        .as_str()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let comb_obj = obj
+        .get("combine")
+        .ok_or("manifest missing 'combine'")?
+        .as_obj()
+        .map_err(|e| e.to_string())?;
+    let mode_str = comb_obj
+        .get("mode")
+        .ok_or("manifest combine missing 'mode'")?
+        .as_str()
+        .map_err(|e| e.to_string())?;
+    let combine = match mode_str {
+        "priority" => {
+            let arr = comb_obj
+                .get("order")
+                .ok_or("manifest combine mode=priority missing 'order'")?
+                .as_arr()
+                .map_err(|e| e.to_string())?;
+            let mut order = Vec::with_capacity(arr.len());
+            for item in arr {
+                order.push(item.as_str().map_err(|e| e.to_string())?.to_string());
+            }
+            CombineMode::Priority(order)
+        }
+        "unanimous" => CombineMode::Unanimous,
+        "all_slices" => CombineMode::AllSlices,
+        other => return Err(format!("unknown manifest combine.mode '{}'", other)),
+    };
+
+    let manifest_dir = Path::new(manifest_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let slice_arr = obj
+        .get("slices")
+        .ok_or("manifest missing 'slices'")?
+        .as_arr()
+        .map_err(|e| e.to_string())?;
+    let mut slice_pairs = Vec::with_capacity(slice_arr.len());
+    for (si, sv) in slice_arr.iter().enumerate() {
+        let sobj = sv
+            .as_obj()
+            .map_err(|e| format!("manifest slices[{}]: {}", si, e))?;
+        let sid = sobj
+            .get("id")
+            .ok_or_else(|| format!("manifest slices[{}] missing 'id'", si))?
+            .as_str()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let rel_atlas = sobj
+            .get("atlas")
+            .ok_or_else(|| format!("manifest slices[{}] missing 'atlas'", si))?
+            .as_str()
+            .map_err(|e| e.to_string())?;
+        let atlas_p = Path::new(rel_atlas);
+        let resolved_atlas = if atlas_p.is_absolute() {
+            atlas_p.to_path_buf()
+        } else {
+            manifest_dir.join(atlas_p)
+        };
+        let resolved_str = resolved_atlas
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 atlas path in slice '{}'", sid))?;
+        let atlas = load_atlas(resolved_str)?;
+        let axis_x = sobj
+            .get("axis_x")
+            .and_then(|v| match v {
+                JsonValue::Null => None,
+                other => Some(other.as_str()),
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(&atlas.axis_x)
+            .to_string();
+        let axis_y = sobj
+            .get("axis_y")
+            .and_then(|v| match v {
+                JsonValue::Null => None,
+                other => Some(other.as_str()),
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(&atlas.axis_y)
+            .to_string();
+        let mut circ = BTreeMap::new();
+        if let Some(cv) = sobj.get("circumstances") {
+            if !matches!(cv, JsonValue::Null) {
+                let cobj = cv.as_obj().map_err(|e| e.to_string())?;
+                for (ck, cv_val) in cobj {
+                    circ.insert(
+                        ck.clone(),
+                        cv_val.as_str().map_err(|e| e.to_string())?.to_string(),
+                    );
+                }
+            }
+        }
+        slice_pairs.push((
+            SliceSpec {
+                id: sid,
+                axis_x,
+                axis_y,
+                circumstances: circ,
+            },
+            atlas,
+        ));
+    }
+
+    let records = match records_path {
+        Some(rp) => {
+            let rec_raw = fs::read_to_string(rp)
+                .map_err(|e| format!("failed to read multi records '{}': {}", rp, e))?;
+            parse_multi_records_jsonl(&rec_raw).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    MultiAtlasIndex::build(id, combine, slice_pairs, &records).map_err(|e| e.to_string())
+}
+
+fn cmd_multi_query(args: &[String], is_partial: bool) -> Result<(), String> {
+    let mut manifest_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut axes: BTreeMap<String, Rat> = BTreeMap::new();
+    let mut circumstances: BTreeMap<String, String> = BTreeMap::new();
+    let mut k: usize = if is_partial { 0 } else { 5 };
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => manifest_path = Some(next_arg(args, &mut i, "--manifest")?.to_string()),
+            "--records" => {
+                if is_partial {
+                    return Err("multi-partial does not accept --records".to_string());
+                }
+                records_path = Some(next_arg(args, &mut i, "--records")?.to_string());
+            }
+            "--axis" => {
+                let raw = next_arg(args, &mut i, "--axis")?;
+                let (name, val) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--axis expects name=rational, got '{}'", raw))?;
+                let rat = Rat::parse(val).map_err(|e| e.to_string())?;
+                axes.insert(name.trim().to_string(), rat);
+            }
+            "--circumstance" => {
+                let raw = next_arg(args, &mut i, "--circumstance")?;
+                let (name, val) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--circumstance expects name=value, got '{}'", raw))?;
+                circumstances.insert(name.trim().to_string(), val.trim().to_string());
+            }
+            "--k" => {
+                if is_partial {
+                    return Err("multi-partial does not accept --k".to_string());
+                }
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let mp = manifest_path.ok_or("requires --manifest")?;
+    let idx = load_multi_index(&mp, records_path.as_deref())?;
+    let rep = idx
+        .query(&axes, &circumstances, k)
+        .map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "multi ({}) status={} early_exit={} verdict={:?} possible={:?} joint_crowd={} cliff_violations={}",
+            rep.multi_id,
+            rep.status,
+            rep.early_exit,
+            rep.verdict,
+            rep.possible_verdicts,
+            rep.crowd_k_joint,
+            rep.cliff_violations
+        );
+    }
+    Ok(())
+}
+
 fn cmd_export_html(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -965,6 +1180,8 @@ fn main() {
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
         "diff-atlas" => cmd_diff_atlas(&args[2..]),
+        "multi-locate" => cmd_multi_query(&args[2..], false),
+        "multi-partial" => cmd_multi_query(&args[2..], true),
         "export-html" => cmd_export_html(&args[2..]),
         "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),

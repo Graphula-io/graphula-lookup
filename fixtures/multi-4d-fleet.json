@@ -1,0 +1,24 @@
+{
+  "schema": "graphula-lookup.multi/v1",
+  "id": "fleet-slo-risk-4d-v1",
+  "combine": {
+    "mode": "priority",
+    "order": ["shed", "alert", "escalate", "review", "throttle", "healthy", "clear"]
+  },
+  "slices": [
+    {
+      "id": "capacity_slo",
+      "atlas": "tiered-slo-atlas2d.json",
+      "axis_x": "load_pct",
+      "axis_y": "error_rate_bps",
+      "circumstances": { "service_tier": "standard" }
+    },
+    {
+      "id": "queue_risk",
+      "atlas": "oblique-risk-atlas2d.json",
+      "axis_x": "queue_depth",
+      "axis_y": "retry_rate_bps",
+      "circumstances": { "service_tier": "standard" }
+    }
+  ]
+}
