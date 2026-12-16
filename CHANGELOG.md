@@ -2,4 +2,4 @@
 
 ## Unreleased (`v0.1.0-alpha.0`)
 
-- `M0`: Added `crates/graphula-lookup-core` (`Rat`/`I512`/`BigRat`, `64x64` exact tile accelerator, `32x32` per-regime `k`-NN, `partial` early-exit, `O(R log(N/R))` `cliff-band`, certified `counterfactual`, `100k`/`1M` benchmark), `crates/graphula-lookup-cli`, `CGO_ENABLED=0` Go SDK (`bindings/go`), thin Python wrapper (`bindings/python`), `scripts/bench_falsification.py`, and `sh hack/ci.sh` local gate.
+- `M0`: Added `crates/graphula-lookup-core` (`Rat`/`I512`/`BigRat` with checked `i128` fast paths, `64x64` exact tile accelerator, adaptive `8..384` CSR per-regime `k`-NN + `locate_knn_raw`, `partial` early-exit, LSD radix-sorted `cliff-band`, certified `counterfactual`, `stats`, `100k`/`1M` benchmark), `crates/graphula-lookup-cli`, full `CGO_ENABLED=0` Go SDK + `Session` (`bindings/go`), Python wrapper + `GraphulaLookupSession` (`bindings/python`), `scripts/bench_falsification.py`, and `sh hack/ci.sh` local gate.
