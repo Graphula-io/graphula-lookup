@@ -31,12 +31,23 @@ Every query emits `"schema": "graphula-lookup/v1"` and explicit 3-valued epistem
 5. **`bench`:** Deterministic synthetic throughput & accuracy benchmark (`build_ms`, `locate_avg_us`, `locate_p50_us`, `locate_p99_us`, `neighbors_k5_avg_us`, `neighbors_k5_raw_avg_us`, `cliff_violations`, `partial_avg_us`, `partial_early_exit_rate`, `partial_false_certainty`, `cliff_band_avg_us`, `counterfactual_avg_us`).
 6. **`stats`:** Returns index summary (`graph_id`, domain bounds, `n_records`, `in_domain_records`, `outside_scope_records`, `n_regimes`, `n_cliffs`, and per-regime `crowd_k`, `grid_dim`, `cliff_edge_count`, bounding boxes).
 7. **`export-html`:** Emits a standalone offline HTML+SVG file displaying regime polygons, active cliff walls, cliff-band ribbons, sampled records, cliff-safe `k`-NN vs. unconstrained blind-KNN violations, optional partial axis slices, and optional certified counterfactual projections with zero external network assets.
-8. **`serve --jsonl` streaming:** Persistent line-delimited JSON worker supporting `"locate"`, `"batch_locate"`, `"partial"`, `"batch_partial"`, `"cliff_band"`, `"counterfactual"`, `"stats"`, and `"reload"` ops. Malformed or invalid request lines emit a structured per-line JSON error object (`{"schema":"graphula-lookup/v1","kind":"error","status":"error","error":"..."}`) and keep the session open for subsequent requests. On `"reload"` failure, the prior index stays active.
+8. **`diff-atlas`:** Compares `old_atlas` against `new_atlas` across exact rational records at tolerance `eps`, reporting `flipped_count`, `flip_rate`, `entered_domain_count`, `exited_domain_count`, `newly_near_cliff_count`, `left_cliff_band_count`, `transition_matrix`, `flipped_sample`, `newly_fragile_sample`, and optional standalone diff HTML (`<svg id="diff-svg">`).
+9. **`serve --jsonl` streaming:** Persistent line-delimited JSON worker supporting `"locate"`, `"batch_locate"`, `"partial"`, `"batch_partial"`, `"cliff_band"`, `"counterfactual"`, `"stats"`, and `"reload"` ops. Malformed or invalid request lines emit a structured per-line JSON error object (`{"schema":"graphula-lookup/v1","kind":"error","status":"error","error":"..."}`) and keep the session open for subsequent requests. On `"reload"` failure, the prior index stays active.
 
-## 4. C ABI & `wasm32` FFI Contract (`graphula-lookup-ffi`)
+## 4. Multi-Atlas `N`-D Slice Joins (`graphula-lookup.multi/v1`)
+
+Manifests declare `"schema": "graphula-lookup.multi/v1"`, `"combine"` (`{"mode":"priority","order":[...]}` | `{"mode":"unanimous"}` | `{"mode":"all_slices"}`), and `"slices[]"` (`{id, atlas, axis_x, axis_y, circumstances?}`):
+
+- **`multi-locate` / `multi-partial`:** Filters active slices by explicit `circumstances` (returning `unresolved` if a declared distinguishing key is missing or `outsideScope` if zero slices match), evaluates each active plane in exact `Rat`, joins verdict sets via the combine lattice (`Priority` performs exact cross-plane early-exit and prunes unreachable lower-priority verdicts), and searches `R^D` `k`-NN strictly within the matching joint-regime cell (`cliff_violations = 0`).
+
+## 5. Boundary-Mining Bridge (`graphula-lookup.boundary/v1`)
+
+`mine-boundary` extracts closest-to-cliff records from `cliff_band` and emits certified exact-rational counterfactuals (`params`, `counterfactual_params`, `certified_target_regime`, `cliff_dist`, `l2_dist`, `l1_dist`, `same_regime_neighbor_ids`, `target_regime_neighbor_ids`) in JSON or line-delimited JSONL (`graphula-lookup.boundary/v1`).
+
+## 6. C ABI & `wasm32` FFI Contract (`graphula-lookup-ffi`)
 
 Declared in [graphula_lookup.h](../crates/graphula-lookup-ffi/include/graphula_lookup.h) (`cdylib`, `staticlib`, and standalone `wasm32-unknown-unknown` with zero host imports):
 
 - **Lifecycle & buffers:** `gl_alloc`, `gl_dealloc`, `gl_string_free`, `gl_cstr_len`, `gl_last_error_len`, `gl_last_error_ptr`, `gl_index_new`, `gl_index_new_rational_arrays`, `gl_index_free`.
 - **Zero-alloc rational hot path (`GlRawNeighbor { dist_sq, rec_idx, _pad }`):** `gl_index_locate_regime_rat`, `gl_index_locate_knn_raw_rat`, `gl_index_batch_locate_knn_raw_rat` return non-negative counts/regime IDs, `-1` for `outsideScope`, and `-2` on fail-closed validation errors (such as `den <= 0`, null pointers, or overflow).
-- **JSON query entrypoints:** `gl_index_locate_json`, `gl_index_partial_json`, `gl_index_cliff_band_json`, `gl_index_counterfactual_json`, `gl_index_stats_json` return UTF-8 NUL-terminated strings reclaimed via `gl_string_free`.
+- **JSON query & M2 entrypoints:** `gl_index_locate_json`, `gl_index_partial_json`, `gl_index_cliff_band_json`, `gl_index_counterfactual_json`, `gl_index_stats_json`, `gl_diff_atlases_json`, and `gl_index_mine_boundary_json` return UTF-8 NUL-terminated strings reclaimed via `gl_string_free`.

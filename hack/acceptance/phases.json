@@ -12,7 +12,7 @@
     },
     {
       "id": "M2",
-      "status": "planned",
+      "status": "done",
       "gate": "hack/acceptance/m2.sh"
     }
   ]

@@ -9,6 +9,7 @@ Exact rational regime, cliff-band, partial-query early-exit, and counterfactual 
 - **Partial-query early exit (`determined` / `unresolved` / `outsideScope`)** proves in `1.6–1.9 us` whether a single known coordinate already locks the verdict (`17.3%` early-exit on `tiered-slo` with `0` false certainty) or exposes the exact non-overlapping crossing intervals and monotonic cliff thresholds on the missing axis.
 - **Certified counterfactuals** project in exact `Rat` onto `target_verdict` regimes (`2.3–2.7 us` at `N=1M`) and fail closed unless exact target-regime membership certifies.
 - **Batch RPC, C ABI / `wasm32`, & Offline Explorer (`M1`):** Persistent sessions support `batch_locate`, `batch_partial`, and atomic `reload`; `crates/graphula-lookup-ffi` exports a zero-dependency C99 ABI + standalone `wasm32-unknown-unknown` module (`graphula_lookup_ffi.wasm`); and `graphula-lookup export-html` renders a standalone interactive HTML+SVG regime and cliff explorer.
+- **Policy Blast-Radius Audits, Multi-Atlas `N`-D Joins, & Boundary Mining (`M2`):** `diff-atlas` quantifies exact verdict flips, transition matrices, and newly fragile near-cliff records between `v1` and `v2` atlases (plus an offline diff HTML view); `multi-locate`/`multi-partial` join `N`-D circumstance-gated 2D slices with exact cross-plane early exit and `0`-cliff-violation `R^D` `k`-NN; and `mine-boundary` emits certified exact-rational `graphula-lookup.boundary/v1` records.
 
 See [docs/experiments/2026-12-15-falsification-benchmark.md](docs/experiments/2026-12-15-falsification-benchmark.md) and [docs/user/limitations.md](docs/user/limitations.md) for the full comparison (including where SQLite and raw KD-trees still win).
 
@@ -17,6 +18,8 @@ See [docs/experiments/2026-12-15-falsification-benchmark.md](docs/experiments/20
 ```sh
 sh hack/ci.sh
 ./target/release/graphula-lookup bench --atlas fixtures/tiered-slo-atlas2d.json --n-records 1000000 --n-queries 5000 --eps 5
+./target/release/graphula-lookup diff-atlas --old-atlas fixtures/tiered-slo-atlas2d.json --new-atlas fixtures/tiered-slo-v2-atlas2d.json --records fixtures/sample-records.jsonl --eps 5 --out-html /tmp/diff.html --json
+./target/release/graphula-lookup multi-partial --manifest fixtures/multi-4d-fleet.json --axis error_rate_bps=80 --circumstance service_tier=standard --json
 ./target/release/graphula-lookup export-html --atlas fixtures/tiered-slo-atlas2d.json --records fixtures/sample-records.jsonl --eps 5 --partial-y 80 --target shed --out /tmp/explorer.html
 ```
 
