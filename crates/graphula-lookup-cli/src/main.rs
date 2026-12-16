@@ -6,8 +6,8 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    parse_json, parse_records_jsonl, run_benchmark, Atlas2D, JsonValue, PartialAxis, Rat,
-    RegimeIndex, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
+    export_explorer_html, parse_json, parse_records_jsonl, run_benchmark, Atlas2D, ExplorerOptions,
+    JsonValue, PartialAxis, Rat, RegimeIndex, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -21,6 +21,7 @@ fn usage() {
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl>] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
            graphula-lookup bench --atlas <atlas.json> --n-records <N> --n-queries <Q> [--eps <q>] [--json]",
@@ -640,6 +641,93 @@ fn handle_serve_line(
     }
 }
 
+fn cmd_export_html(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut eps = Rat::from_int(5);
+    let mut qx_str: Option<String> = None;
+    let mut qy_str: Option<String> = None;
+    let mut k: usize = 5;
+    let mut px_str: Option<String> = None;
+    let mut py_str: Option<String> = None;
+    let mut target_verdict: Option<String> = None;
+    let mut max_points: usize = 1500;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--eps" => {
+                eps = Rat::parse(next_arg(args, &mut i, "--eps")?).map_err(|e| e.to_string())?;
+            }
+            "--query-x" => qx_str = Some(next_arg(args, &mut i, "--query-x")?.to_string()),
+            "--query-y" => qy_str = Some(next_arg(args, &mut i, "--query-y")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--partial-x" => px_str = Some(next_arg(args, &mut i, "--partial-x")?.to_string()),
+            "--partial-y" => py_str = Some(next_arg(args, &mut i, "--partial-y")?.to_string()),
+            "--target" => target_verdict = Some(next_arg(args, &mut i, "--target")?.to_string()),
+            "--max-points" => {
+                let raw = next_arg(args, &mut i, "--max-points")?;
+                max_points = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-points '{}'", raw))?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("export-html requires --atlas")?;
+    let dest = out_path.ok_or("export-html requires --out")?;
+    let query = match (qx_str, qy_str) {
+        (Some(xs), Some(ys)) => Some((
+            Rat::parse(&xs).map_err(|e| e.to_string())?,
+            Rat::parse(&ys).map_err(|e| e.to_string())?,
+        )),
+        (None, None) => None,
+        _ => return Err("export-html requires both --query-x and --query-y together".to_string()),
+    };
+    let partial = match (px_str, py_str) {
+        (Some(xs), None) => Some((PartialAxis::X, Rat::parse(&xs).map_err(|e| e.to_string())?)),
+        (None, Some(ys)) => Some((PartialAxis::Y, Rat::parse(&ys).map_err(|e| e.to_string())?)),
+        (Some(_), Some(_)) => {
+            return Err("export-html accepts at most one of --partial-x or --partial-y".to_string())
+        }
+        (None, None) => None,
+    };
+
+    let idx = load_index(&ap, records_path.as_deref())?;
+    let opts = ExplorerOptions {
+        eps,
+        query,
+        k,
+        partial,
+        target_verdict,
+        max_points,
+    };
+    let html = export_explorer_html(&idx, &opts).map_err(|e| e.to_string())?;
+    if let Some(parent) = Path::new(&dest).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&dest, &html).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+    println!(
+        "exported offline explorer ({} bytes) -> {}",
+        html.len(),
+        dest
+    );
+    Ok(())
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -801,6 +889,7 @@ fn main() {
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
+        "export-html" => cmd_export_html(&args[2..]),
         "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "bench" => cmd_bench(&args[2..]),

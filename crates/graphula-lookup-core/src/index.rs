@@ -1940,6 +1940,198 @@ impl StatsReport {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct ExplorerRecordInfo {
+    pub rec_idx: u32,
+    pub id: String,
+    pub x: Rat,
+    pub y: Rat,
+    pub xf: f64,
+    pub yf: f64,
+    pub regime_idx: Option<usize>,
+    pub verdict: String,
+    pub cliff_dist: f64,
+}
+
+impl RegimeIndex {
+    #[allow(dead_code)]
+    pub(crate) fn record_len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub(crate) fn record_info(&self, rec_idx: usize) -> ExplorerRecordInfo {
+        let rec = &self.records[rec_idx];
+        let verdict = match rec.regime_idx {
+            Some(ri) => self.atlas.regimes[ri].verdict.clone(),
+            None => "outsideScope".to_string(),
+        };
+        ExplorerRecordInfo {
+            rec_idx: rec_idx as u32,
+            id: self.ids.get(rec_idx),
+            x: rec.x,
+            y: rec.y,
+            xf: rec.xf,
+            yf: rec.yf,
+            regime_idx: rec.regime_idx,
+            verdict,
+            cliff_dist: rec.cliff_dist,
+        }
+    }
+
+    /// Samples up to `max_points` record indices, prioritizing near-cliff points first.
+    pub(crate) fn sample_explorer_record_indices(&self, eps: Rat, max_points: usize) -> Vec<u32> {
+        if max_points == 0 || self.records.is_empty() {
+            return Vec::new();
+        }
+        let mut chosen = Vec::with_capacity(max_points.min(self.records.len()));
+        let mut seen = vec![false; self.records.len()];
+
+        // 1. Pull near-cliff points up to max_points / 2 so boundaries stay crisp.
+        let half = (max_points / 2).max(1).min(max_points);
+        if let Ok(band) = self.cliff_band(eps, half) {
+            let eps_f = eps.to_f64();
+            let mut near: Vec<(f64, u32)> = Vec::new();
+            for b in &self.buckets {
+                for &(d, rec_idx) in &b.cliff_sorted {
+                    if d <= eps_f + 1e-6 {
+                        near.push((d, rec_idx));
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if band.total_hits > 0 && !near.is_empty() {
+                near.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let stride = (near.len() / half).max(1);
+                for &(_, rec_idx) in near.iter().step_by(stride) {
+                    if chosen.len() >= half {
+                        break;
+                    }
+                    let u = rec_idx as usize;
+                    if !seen[u] {
+                        seen[u] = true;
+                        chosen.push(rec_idx);
+                    }
+                }
+            }
+        }
+
+        // 2. Fill remaining budget with evenly strided records across all indices.
+        if chosen.len() < max_points {
+            let rem = max_points - chosen.len();
+            let stride = (self.records.len() / rem).max(1);
+            for rec_idx in (0..self.records.len()).step_by(stride) {
+                if chosen.len() >= max_points {
+                    break;
+                }
+                if !seen[rec_idx] {
+                    seen[rec_idx] = true;
+                    chosen.push(rec_idx as u32);
+                }
+            }
+        }
+        chosen
+    }
+
+    /// Computes unconstrained brute-force Euclidean `k`-NN across all in-domain records
+    /// so the explorer can contrast cliff-safe retrieval against boundary-blind KNN leaks.
+    pub(crate) fn unconstrained_knn_preview(
+        &self,
+        qx: f64,
+        qy: f64,
+        k: usize,
+    ) -> Vec<NeighborMatch> {
+        if k == 0 || self.records.is_empty() {
+            return Vec::new();
+        }
+        let mut best: Vec<(f64, u32)> = Vec::with_capacity(k + 1);
+        let mut kth_sq = f64::INFINITY;
+        for (idx_u, rec) in self.records.iter().enumerate() {
+            if rec.regime_idx.is_none() {
+                continue;
+            }
+            let dx = rec.xf - qx;
+            let dy = rec.yf - qy;
+            let dsq = dx * dx + dy * dy;
+            insert_sorted_knn(&mut best, &mut kth_sq, k, dsq, idx_u as u32);
+        }
+        best.into_iter()
+            .map(|(dsq, r_u32)| {
+                let rec = &self.records[r_u32 as usize];
+                let ri = rec.regime_idx.unwrap();
+                NeighborMatch {
+                    id: self.ids.get(r_u32 as usize),
+                    x: rat_to_string(rec.x),
+                    y: rat_to_string(rec.y),
+                    regime_id: ri,
+                    verdict: self.atlas.regimes[ri].verdict.clone(),
+                    dist_l2: dsq.sqrt(),
+                    cliff_dist: rec.cliff_dist,
+                }
+            })
+            .collect()
+    }
+
+    /// Picks a deterministic representative query near an active cliff edge (or domain center).
+    pub(crate) fn suggest_near_cliff_query(&self) -> (Rat, Rat) {
+        let two = Rat::from_int(2);
+        if let Some(ce) = self.atlas.cliffs.first() {
+            let mx = ce.p0[0]
+                .checked_add(ce.p1[0])
+                .and_then(|s| s.checked_div(two));
+            let my = ce.p0[1]
+                .checked_add(ce.p1[1])
+                .and_then(|s| s.checked_div(two));
+            if let (Ok(mx), Ok(my)) = (mx, my) {
+                let left = &self.atlas.regimes[ce.left_regime];
+                let mut cx = Rat::ZERO;
+                let mut cy = Rat::ZERO;
+                let n = Rat::from_int(left.vertices.len().max(1) as i128);
+                let mut ok = true;
+                for v in &left.vertices {
+                    if let (Ok(ax), Ok(ay)) = (cx.checked_add(v[0]), cy.checked_add(v[1])) {
+                        cx = ax;
+                        cy = ay;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if let (Ok(cx), Ok(cy)) = (cx.checked_div(n), cy.checked_div(n)) {
+                        // Step 1/32 from cliff midpoint toward left-regime centroid
+                        if let (Ok(step), Ok(dx), Ok(dy)) =
+                            (Rat::new(1, 32), cx.checked_sub(mx), cy.checked_sub(my))
+                        {
+                            if let (Ok(ox), Ok(oy)) = (
+                                dx.checked_mul(step).and_then(|d| mx.checked_add(d)),
+                                dy.checked_mul(step).and_then(|d| my.checked_add(d)),
+                            ) {
+                                return (ox, oy);
+                            }
+                        }
+                    }
+                }
+                return (mx, my);
+            }
+        }
+        let cx = self
+            .atlas
+            .x_min
+            .checked_add(self.atlas.x_max)
+            .and_then(|s| s.checked_div(two))
+            .unwrap_or(self.atlas.x_min);
+        let cy = self
+            .atlas
+            .y_min
+            .checked_add(self.atlas.y_max)
+            .and_then(|s| s.checked_div(two))
+            .unwrap_or(self.atlas.y_min);
+        (cx, cy)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

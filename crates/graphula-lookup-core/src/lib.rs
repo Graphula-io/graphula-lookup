@@ -1,5 +1,6 @@
 pub mod atlas;
 pub mod error;
+pub mod explorer;
 pub mod index;
 pub mod json;
 pub mod rational;
@@ -8,6 +9,7 @@ pub use atlas::{
     Atlas2D, CliffEdge, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
 };
 pub use error::LookupError;
+pub use explorer::{export_explorer_html, ExplorerOptions};
 pub use index::{
     parse_records_jsonl, run_benchmark, BenchReport, CliffBandHit, CliffBandReport,
     CliffThresholdOut, CounterfactualReport, LocateReport, NeighborMatch, PartialIntervalOut,
