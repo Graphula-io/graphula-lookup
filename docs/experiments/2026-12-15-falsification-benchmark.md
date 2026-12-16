@@ -55,13 +55,30 @@ Every sorted cliff-band run matched `sqlite3` exact segment `COUNT(*)` bit-for-b
 
 ---
 
-## 4. Honest Takeaways
+## 4. M1 In-Process Python `ctypes` FFI vs. `scipy.spatial.cKDTree`
+
+Measured in the same `M1` Python run (`lookup-bench-m1.json`) via `NativeRegimeIndex.from_rational_arrays` and `batch_locate_knn_raw_rat` (`k=5`, zero-copy contiguous `int64` NumPy buffers) against `scipy.spatial.cKDTree`:
+
+| Suite | `N` | Engine | Build (`ms`) | `k=5` Uniform (`us`) | `k=5` `dist<=5` (`us`) | `k=5` `dist<=0.5` (`us`) | Cliff Violations |
+|---|---|---|---|---|---|---|---|
+| `oblique_risk` | `100k` | `python_ctypes_ffi` | `21.01` | **`0.529`** (`1.47x` faster) | **`0.500`** | **`0.682`** | **`0`** |
+| `oblique_risk` | `100k` | `scipy.cKDTree` | `17.99` | `0.780` | `0.740` | `0.800` | `54.05%` *(dist<=0.5)* |
+| `tiered_slo` | `100k` | `python_ctypes_ffi` | `21.58` | **`0.561`** (`1.35x` faster) | **`0.521`** | **`0.666`** | **`0`** |
+| `tiered_slo` | `100k` | `scipy.cKDTree` | `18.21` | `0.760` | `0.720` | `0.780` | `51.76%` *(dist<=0.5)* |
+| `oblique_risk` | `1M` | `python_ctypes_ffi` | **`197.57`** | **`0.683`** (`1.60x` faster) | **`0.534`** | **`0.750`** | **`0`** |
+| `oblique_risk` | `1M` | `scipy.cKDTree` | `222.11` | `1.090` | `0.880` | `0.910` | `15.32%` *(dist<=0.5)* |
+| `tiered_slo` | `1M` | `python_ctypes_ffi` | **`210.55`** | **`0.785`** (`1.44x` faster) | **`0.582`** | **`0.627`** | **`0`** |
+| `tiered_slo` | `1M` | `scipy.cKDTree` | `221.34` | `1.130` | `0.900` | `0.860` | `14.36%` *(dist<=0.5)* |
+
+---
+
+## 5. Honest Takeaways
 
 1. **Where `graphula-lookup` wins decisively:**
-   - **Faster build and zero-alloc `k=5` than `scipy.cKDTree`:** At `N=1M`, index construction takes `105.8–120.3 ms` (`1.75x–2.00x` faster than `cKDTree` `210.9–211.4 ms`), and zero-alloc `locate_knn_raw` serves cliff-safe `k=5` neighbors in `0.40–0.43 us` (`2.5x–3.5x` faster than `cKDTree` `1.09–1.37 us`) with `0` boundary crossings (`cKDTree` crosses cliffs on `51.8%–54.1%` of `dist <= 0.5` queries at `100k` and `14.4%–15.3%` at `1M`).
+   - **Faster build and zero-alloc `k=5` than `scipy.cKDTree` (both Rust & in-process Python):** At `N=1M`, pure Rust index construction takes `105.8–120.3 ms` (`1.75x–2.00x` faster than `cKDTree`), zero-alloc `locate_knn_raw` runs in `0.40–0.43 us`, and Python `ctypes` `batch_locate_knn_raw_rat` runs in `0.68–0.79 us` (`1.44x–1.60x` faster than `cKDTree` `1.09–1.13 us` straight from Python) with `0` boundary crossings (`cKDTree` crosses cliffs on `51.8%–54.1%` of `dist <= 0.5` queries at `100k` and `14.4%–15.3%` at `1M`).
    - **Oblique cliff-band ranking (`ORDER BY cliff_dist LIMIT 50`):** `9.53–15.83 us` at `N=1M` vs. `363.8–839.7 ms` in indexed `sqlite3` (**`38,169x–53,055x` faster**, matching exact hit counts).
    - **Provable partial-query early exit:** On `tiered_slo` (`N=1M`), `17.30%` of single-axis queries settle to `determined` in `1.94 us` with `0` false certainty; on `oblique_risk`, `0.0%` early-exit proves it never guesses when neither axis suffices.
    - **Sub-130ns exact `locate` (`0.11–0.13 us`) & `2.27–2.73 us` certified `counterfactual`** at `N=1M`.
 2. **Where baselines win:**
    - `sqlite3` handles primary-key lookups (`1.0–1.1 us`) and relational SQL joins (`graphula-lookup` is not a general RDBMS).
-   - Full string-materialized `LocateReport` (`1.82–1.84 us` at `N=1M`) allocates neighbor coordinate strings and IDs, making it `~1.3x–1.7x` slower than raw numeric-only `cKDTree` (`1.09–1.37 us`) when string IDs/rationals are requested per neighbor.
+   - Full string-materialized `LocateReport` (`1.82–1.84 us` at `N=1M`) allocates neighbor coordinate strings and IDs, making it `~1.3x–1.7x` slower than raw numeric-only `cKDTree` (`1.09–1.37 us`) when string IDs/rationals are requested per neighbor (use `locate_knn_raw` or `NativeRegimeIndex.batch_locate_knn_raw_rat` when raw distance + record index suffice).

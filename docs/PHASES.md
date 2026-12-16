@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M0-done
-updated: 2026-12-15
-updated_by: M0 exact 2D regime index, CLI, CGO_ENABLED=0 Go SDK, Python wrapper, and 100k/1M falsification benchmark verified locally
+current_phase: M1-done
+updated: 2026-12-16
+updated_by: M1 batch RPC, session reload, zero-dep C ABI + wasm32 crate, Python ctypes native binding + benchmark, and offline HTML/SVG explorer verified locally
 
 phases:
   - id: M0
@@ -16,7 +16,12 @@ phases:
         status: done
   - id: M1
     title: C ABI, wasm32 target, and offline HTML regime/cliff explorer
-    status: planned
+    status: done
+    completed: 2026-12-16
+    subphases:
+      - id: M1.1
+        title: Batch RPC, session reload, zero-dep C ABI + wasm32 FFI, Python ctypes benchmark, and offline explorer
+        status: done
   - id: M2
     title: Multi-atlas N-D slice joins and graphula-ml boundary mining bridge
     status: planned
@@ -27,5 +32,5 @@ phases:
 | Phase | Title | Status | Gate |
 |---|---|---|---|
 | `M0` | Exact 2D regime, cliff-band, partial-query, and counterfactual lookup engine | `done` | `hack/acceptance/m0.sh` |
-| `M1` | C ABI, wasm32 target, and offline HTML regime/cliff explorer | `planned` | `hack/acceptance/m1.sh` |
+| `M1` | C ABI, wasm32 target, and offline HTML regime/cliff explorer | `done` | `hack/acceptance/m1.sh` |
 | `M2` | Multi-atlas N-D slice joins and graphula-ml boundary mining bridge | `planned` | `hack/acceptance/m2.sh` |

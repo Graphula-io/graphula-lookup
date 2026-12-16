@@ -7,7 +7,7 @@
     },
     {
       "id": "M1",
-      "status": "planned",
+      "status": "done",
       "gate": "hack/acceptance/m1.sh"
     },
     {

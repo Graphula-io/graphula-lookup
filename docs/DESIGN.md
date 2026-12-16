@@ -36,9 +36,11 @@ Standard indexes answer different halves of a decision-lookup problem badly:
   records.jsonl (exact Rat) ──┘      adaptive CSR per-regime grids, LSD radix cliff bands, partial slice)
                                          |
                                          +--> graphula-lookup CLI (locate, partial, cliff-band,
-                                         |      counterfactual, stats, compile-atlas, serve --jsonl, bench)
+                                         |      counterfactual, export-html, stats, compile-atlas,
+                                         |      serve --jsonl [locate|batch_*|reload], bench)
+                                         +--> graphula-lookup-ffi (zero-dep C99 cdylib/staticlib + wasm32)
                                          +--> bindings/go/ (stdlib-only CGO_ENABLED=0 SDK + full Session)
-                                         +--> bindings/python/ (stdlib CLI wrapper + persistent Session)
+                                         +--> bindings/python/ (GraphulaLookupSession + ctypes NativeRegimeIndex)
 ```
 
 ## 5. Subsystems
@@ -47,6 +49,8 @@ Standard indexes answer different halves of a decision-lookup problem badly:
 - **2D Regime Atlas (`atlas.rs`):** CCW polygon normalizer, primitive integer inward half-spaces, precomputed `CliffEdge` inverse lengths + checked `dist_sq_le_exact_fast`, `64 x 64` rational tile accelerator with sub-ULP seam fallback, and breakpoint-partitioned exact affine slice intersector.
 - **Indexed Queries (`index.rs`):** Adaptive `8..384` CSR `GridPoint` per-regime spatial grid (`locate_knn_raw` + `O(k)` insertion sort), stable LSD radix-sorted `cliff_sorted`, tight domain-scaled `cliff-band`, `stats`, certified counterfactual projection, and deterministic `100k`/`1M` benchmark harness.
 
+- **Offline HTML/SVG Explorer & FFI (`explorer.rs`, `graphula-lookup-ffi`):** Self-contained offline SVG/HTML regime plotter comparing cliff-safe `k`-NN vs. unconstrained blind-KNN leaks, plus panic-guarded C99 and pure `wasm32-unknown-unknown` (`imports: []`) bindings exposing `gl_index_locate_regime_rat`, `gl_index_locate_knn_raw_rat`, and `gl_index_batch_locate_knn_raw_rat`.
+
 ## 6. Repository Boundaries
 
 Public Apache-2.0 open-core repository (`Graphula-io/graphula-lookup`), zero compile-time dependency on `Graphula-io/graphula` (interoperates via `graphula atlas2d --json` over explicit `Command::new` argv), zero private repository references.
@@ -54,7 +58,7 @@ Public Apache-2.0 open-core repository (`Graphula-io/graphula-lookup`), zero com
 ## 7. Roadmap as Slices
 
 - **M0 (Done):** Exact `Rat`/`I512`/`BigRat` + `64 x 64` tile + adaptive `8..384` CSR per-regime `k`-NN + `partial` early-exit + `cliff-band` + `counterfactual` + `stats` + `serve --jsonl` + `CGO_ENABLED=0` Go SDK + Python wrapper + falsification benchmark (`100k`/`1M` vs. `sqlite3` & `cKDTree`).
-- **M1 (Planned):** C ABI + `wasm32` embedding (`graphula-lookup-ffi`) and zero-dependency interactive HTML regime/cliff explorer.
+- **M1 (Done):** Zero-dep C ABI (`crates/graphula-lookup-ffi`) + pure `wasm32-unknown-unknown` module, `batch_locate`/`batch_partial`/atomic `reload` session ops, stdlib `ctypes` `NativeRegimeIndex` (`0.68–0.79 us` at `N=1M` from Python vs. `1.09–1.13 us` `cKDTree`), and offline HTML+SVG regime/cliff explorer (`export-html`).
 - **M2 (Planned):** Multi-atlas intersections (2D slices of `N`-D `graphula` rules via `graphula atlas2d` sweeps) and `graphula-ml` boundary-mining integration.
 
 ## 8. Risks and Mitigations

@@ -47,7 +47,7 @@ echo "[gate] Rust fmt, clippy, tests, release build..."
 "$CARGO_BIN" fmt --all -- --check
 "$CARGO_BIN" clippy --workspace --all-targets -- -D warnings
 "$CARGO_BIN" test --workspace
-"$CARGO_BIN" build --release -p graphula-lookup-cli
+"$CARGO_BIN" build --release -p graphula-lookup-cli -p graphula-lookup-ffi
 
 echo "[gate] Go SDK gofmt, vet, CGO_ENABLED=0 tests..."
 (
