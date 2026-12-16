@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "graphula-lookup-core"
 version = "0.1.0-alpha.0"
+
+[[package]]
+name = "graphula-lookup-ffi"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "graphula-lookup-core",
+]

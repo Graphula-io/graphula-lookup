@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/graphula-lookup-core",
     "crates/graphula-lookup-cli",
+    "crates/graphula-lookup-ffi",
 ]
 
 [workspace.package]

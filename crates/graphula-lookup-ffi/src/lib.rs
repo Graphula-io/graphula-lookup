@@ -1,0 +1,739 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr;
+use std::slice;
+
+use graphula_lookup_core::{parse_records_jsonl, Atlas2D, PartialAxis, Rat, RegimeIndex};
+
+const ALLOC_ALIGN: usize = 8;
+
+thread_local! {
+    static LAST_ERROR: RefCell<Vec<u8>> = RefCell::new(vec![0]);
+    static KNN_SCRATCH: RefCell<Vec<(f64, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.push(0);
+    });
+}
+
+fn set_last_error(msg: &str) {
+    LAST_ERROR.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        for &b in msg.as_bytes() {
+            buf.push(if b == 0 { b' ' } else { b });
+        }
+        buf.push(0);
+    });
+}
+
+fn guard_ptr<T, F>(f: F) -> *mut T
+where
+    F: FnOnce() -> Result<*mut T, String>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            ptr::null_mut()
+        }
+    }
+}
+
+fn guard_i32<F>(f: F) -> i32
+where
+    F: FnOnce() -> Result<i32, String>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(code)) => code,
+        Ok(Err(err)) => {
+            set_last_error(&err);
+            -2
+        }
+        Err(_) => {
+            set_last_error("internal panic caught at FFI boundary");
+            -2
+        }
+    }
+}
+
+unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize, name: &str) -> Result<&'a [T], String> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(format!("{} pointer is null with len={}", name, len));
+    }
+    Ok(slice::from_raw_parts(ptr, len))
+}
+
+unsafe fn raw_slice_mut<'a, T>(ptr: *mut T, len: usize, name: &str) -> Result<&'a mut [T], String> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if ptr.is_null() {
+        return Err(format!("{} pointer is null with len={}", name, len));
+    }
+    Ok(slice::from_raw_parts_mut(ptr, len))
+}
+
+unsafe fn utf8_from_raw<'a>(ptr: *const u8, len: usize, name: &str) -> Result<&'a str, String> {
+    let bytes = raw_slice(ptr, len, name)?;
+    std::str::from_utf8(bytes).map_err(|e| format!("{} invalid UTF-8: {}", name, e))
+}
+
+unsafe fn index_ref<'a>(handle: *const GlIndex) -> Result<&'a RegimeIndex, String> {
+    if handle.is_null() {
+        return Err("GlIndex handle is null".to_string());
+    }
+    Ok(&(*handle).inner)
+}
+
+fn rat_from_i64(num: i64, den: i64, name: &str) -> Result<Rat, String> {
+    if den <= 0 {
+        return Err(format!("{} denominator must be > 0, got {}", name, den));
+    }
+    Rat::new(num as i128, den as i128).map_err(|e| format!("{}: {}", name, e))
+}
+
+fn string_to_c_char(s: String) -> Result<*mut c_char, String> {
+    let cs = CString::new(s).map_err(|_| "JSON output contained interior NUL byte".to_string())?;
+    Ok(cs.into_raw())
+}
+
+/// Opaque indexed 2D policy atlas handle.
+pub struct GlIndex {
+    inner: RegimeIndex,
+}
+
+/// Raw nearest-neighbor record tuple compatible with C and wasm32 ABIs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlRawNeighbor {
+    pub dist_sq: f64,
+    pub rec_idx: u32,
+    pub _pad: u32,
+}
+
+/// Allocates an 8-byte aligned byte buffer of length `len`. Returns null if `len == 0` or OOM.
+#[no_mangle]
+pub extern "C" fn gl_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return ptr::null_mut();
+    }
+    match Layout::from_size_align(len, ALLOC_ALIGN) {
+        Ok(layout) => unsafe { alloc(layout) },
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Frees a byte buffer previously allocated with `gl_alloc`.
+///
+/// # Safety
+/// `ptr` must be null or have been returned by `gl_alloc(len)`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_dealloc(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, ALLOC_ALIGN) {
+        let _ = catch_unwind(AssertUnwindSafe(|| dealloc(ptr, layout)));
+    }
+}
+
+/// Frees a NUL-terminated string returned by `gl_index_*_json`. Safe to call with null.
+///
+/// # Safety
+/// `ptr` must be null or have been returned by a `gl_index_*_json` function in this crate.
+#[no_mangle]
+pub unsafe extern "C" fn gl_string_free(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(CString::from_raw(ptr));
+    }));
+}
+
+/// Returns byte length (excluding trailing NUL) of a C string, or 0 if null.
+///
+/// # Safety
+/// `ptr` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cstr_len(ptr: *const c_char) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| CStr::from_ptr(ptr).to_bytes().len())).unwrap_or(0)
+}
+
+/// Returns byte length (excluding trailing NUL) of the last thread-local error, or 0 if none.
+#[no_mangle]
+pub extern "C" fn gl_last_error_len() -> usize {
+    LAST_ERROR.with(|cell| cell.borrow().len().saturating_sub(1))
+}
+
+/// Returns a pointer to the NUL-terminated thread-local error message.
+#[no_mangle]
+pub extern "C" fn gl_last_error_ptr() -> *const c_char {
+    LAST_ERROR.with(|cell| cell.borrow().as_ptr() as *const c_char)
+}
+
+/// Builds a `GlIndex` from UTF-8 `graphula/v1` atlas JSON bytes and optional UTF-8 JSONL records.
+///
+/// # Safety
+/// Pointers with non-zero length must remain valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_new(
+    atlas_ptr: *const u8,
+    atlas_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+) -> *mut GlIndex {
+    guard_ptr(|| {
+        if atlas_len == 0 {
+            return Err("atlas payload is empty".to_string());
+        }
+        let atlas_str = utf8_from_raw(atlas_ptr, atlas_len, "atlas")?;
+        let atlas = Atlas2D::from_json_str(atlas_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+            parse_records_jsonl(rec_str).map_err(|e| e.to_string())?
+        };
+        let idx = RegimeIndex::build(atlas, &records);
+        Ok(Box::into_raw(Box::new(GlIndex { inner: idx })))
+    })
+}
+
+/// Builds a `GlIndex` from UTF-8 atlas JSON bytes and parallel `(x_num/x_den, y_num/y_den)` arrays.
+///
+/// # Safety
+/// All non-empty coordinate arrays must contain at least `n_records` readable elements.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_new_rational_arrays(
+    atlas_ptr: *const u8,
+    atlas_len: usize,
+    x_num: *const i64,
+    x_den: *const i64,
+    y_num: *const i64,
+    y_den: *const i64,
+    n_records: usize,
+) -> *mut GlIndex {
+    guard_ptr(|| {
+        if atlas_len == 0 {
+            return Err("atlas payload is empty".to_string());
+        }
+        let atlas_str = utf8_from_raw(atlas_ptr, atlas_len, "atlas")?;
+        let atlas = Atlas2D::from_json_str(atlas_str).map_err(|e| e.to_string())?;
+        let xn = raw_slice(x_num, n_records, "x_num")?;
+        let xd = raw_slice(x_den, n_records, "x_den")?;
+        let yn = raw_slice(y_num, n_records, "y_num")?;
+        let yd = raw_slice(y_den, n_records, "y_den")?;
+        let mut coords = Vec::with_capacity(n_records);
+        for i in 0..n_records {
+            let rx = rat_from_i64(xn[i], xd[i], "x").map_err(|e| format!("record[{}] {}", i, e))?;
+            let ry = rat_from_i64(yn[i], yd[i], "y").map_err(|e| format!("record[{}] {}", i, e))?;
+            coords.push((rx, ry));
+        }
+        let idx = RegimeIndex::build_synthetic(atlas, &coords);
+        Ok(Box::into_raw(Box::new(GlIndex { inner: idx })))
+    })
+}
+
+/// Frees a `GlIndex` allocated by `gl_index_new*`. Safe to call with null.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer previously returned by `gl_index_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_free(handle: *mut GlIndex) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(Box::from_raw(handle));
+    }));
+}
+
+/// Exact rational classification without allocation.
+/// Returns `>= 0` regime index, `-1` for `outsideScope`, or `-2` on error.
+///
+/// # Safety
+/// `handle` must be null or a valid `GlIndex` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_locate_regime_rat(
+    handle: *const GlIndex,
+    x_num: i64,
+    x_den: i64,
+    y_num: i64,
+    y_den: i64,
+) -> i32 {
+    guard_i32(|| {
+        let idx = index_ref(handle)?;
+        let qx = rat_from_i64(x_num, x_den, "x")?;
+        let qy = rat_from_i64(y_num, y_den, "y")?;
+        match idx.locate_regime(qx, qy) {
+            Some(r) => i32::try_from(r).map_err(|_| "regime id overflowed i32".to_string()),
+            None => Ok(-1),
+        }
+    })
+}
+
+/// Zero-allocation exact classification + same-regime `k`-NN.
+/// Returns written neighbor count (`>= 0`), `-1` for `outsideScope`, or `-2` on error.
+///
+/// # Safety
+/// `out_neighbors` must be writable for `out_cap` elements when `out_cap > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_locate_knn_raw_rat(
+    handle: *const GlIndex,
+    x_num: i64,
+    x_den: i64,
+    y_num: i64,
+    y_den: i64,
+    k: usize,
+    out_neighbors: *mut GlRawNeighbor,
+    out_cap: usize,
+    out_regime_id: *mut i32,
+) -> i32 {
+    guard_i32(|| {
+        let idx = index_ref(handle)?;
+        let qx = rat_from_i64(x_num, x_den, "x")?;
+        let qy = rat_from_i64(y_num, y_den, "y")?;
+        if k > 0 && out_cap == 0 {
+            return Err("out_cap must be > 0 when k > 0".to_string());
+        }
+        let out_slice = raw_slice_mut(out_neighbors, out_cap, "out_neighbors")?;
+        KNN_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            match idx.locate_knn_raw(qx, qy, k, &mut buf) {
+                None => {
+                    if !out_regime_id.is_null() {
+                        *out_regime_id = -1;
+                    }
+                    Ok(-1)
+                }
+                Some(r_idx) => {
+                    let rid =
+                        i32::try_from(r_idx).map_err(|_| "regime id overflowed i32".to_string())?;
+                    if !out_regime_id.is_null() {
+                        *out_regime_id = rid;
+                    }
+                    let n_write = buf.len().min(out_cap);
+                    for (dst, &(dist_sq, rec_idx)) in
+                        out_slice[..n_write].iter_mut().zip(buf[..n_write].iter())
+                    {
+                        *dst = GlRawNeighbor {
+                            dist_sq,
+                            rec_idx,
+                            _pad: 0,
+                        };
+                    }
+                    i32::try_from(n_write).map_err(|_| "neighbor count overflowed i32".to_string())
+                }
+            }
+        })
+    })
+}
+
+/// Batch exact classification + same-regime `k`-NN over `n_queries`.
+/// Writes `n_queries` regime IDs (`-1` if outside scope), `n_queries` counts, and up to `k`
+/// `GlRawNeighbor` records per query into `out_neighbors[i * k ..]`. Returns `0` or `-2` on error.
+///
+/// # Safety
+/// Input and output slices must cover `n_queries` (and `n_queries * k` for `out_neighbors`).
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_batch_locate_knn_raw_rat(
+    handle: *const GlIndex,
+    x_num: *const i64,
+    x_den: *const i64,
+    y_num: *const i64,
+    y_den: *const i64,
+    n_queries: usize,
+    k: usize,
+    out_regime_ids: *mut i32,
+    out_counts: *mut u32,
+    out_neighbors: *mut GlRawNeighbor,
+) -> i32 {
+    guard_i32(|| {
+        let idx = index_ref(handle)?;
+        if n_queries == 0 {
+            return Ok(0);
+        }
+        let xn = raw_slice(x_num, n_queries, "x_num")?;
+        let xd = raw_slice(x_den, n_queries, "x_den")?;
+        let yn = raw_slice(y_num, n_queries, "y_num")?;
+        let yd = raw_slice(y_den, n_queries, "y_den")?;
+        let total_out = n_queries
+            .checked_mul(k)
+            .ok_or_else(|| "n_queries * k overflowed usize".to_string())?;
+        let reg_out = raw_slice_mut(out_regime_ids, n_queries, "out_regime_ids")?;
+        let cnt_out = raw_slice_mut(out_counts, n_queries, "out_counts")?;
+        let nbr_out = raw_slice_mut(out_neighbors, total_out, "out_neighbors")?;
+
+        // Fail closed on invalid denominators before running any query.
+        for i in 0..n_queries {
+            if xd[i] <= 0 {
+                return Err(format!("queries[{}] x_den must be > 0, got {}", i, xd[i]));
+            }
+            if yd[i] <= 0 {
+                return Err(format!("queries[{}] y_den must be > 0, got {}", i, yd[i]));
+            }
+        }
+
+        KNN_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            for i in 0..n_queries {
+                let qx = Rat::new(xn[i] as i128, xd[i] as i128).map_err(|e| e.to_string())?;
+                let qy = Rat::new(yn[i] as i128, yd[i] as i128).map_err(|e| e.to_string())?;
+                match idx.locate_knn_raw(qx, qy, k, &mut buf) {
+                    None => {
+                        reg_out[i] = -1;
+                        cnt_out[i] = 0;
+                    }
+                    Some(r_idx) => {
+                        reg_out[i] = i32::try_from(r_idx)
+                            .map_err(|_| "regime id overflowed i32".to_string())?;
+                        let n_write = buf.len().min(k);
+                        cnt_out[i] = u32::try_from(n_write)
+                            .map_err(|_| "neighbor count overflowed u32".to_string())?;
+                        let base = i * k;
+                        for (dst, &(dist_sq, rec_idx)) in nbr_out[base..base + n_write]
+                            .iter_mut()
+                            .zip(buf[..n_write].iter())
+                        {
+                            *dst = GlRawNeighbor {
+                                dist_sq,
+                                rec_idx,
+                                _pad: 0,
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        })
+    })
+}
+
+/// Full JSON locate query. Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Pointers with non-zero length must be valid UTF-8 byte slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_locate_json(
+    handle: *const GlIndex,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    k: usize,
+    tag_ptr: *const u8,
+    tag_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let qx = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let qy = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let tag = if tag_len == 0 {
+            None
+        } else {
+            let t = utf8_from_raw(tag_ptr, tag_len, "tag")?;
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        };
+        string_to_c_char(idx.locate(qx, qy, k, tag).to_json().to_json_string())
+    })
+}
+
+/// Full JSON partial-slice query (`axis`: `0` = x, `1` = y). Free return with `gl_string_free`.
+///
+/// # Safety
+/// `val_ptr` must be readable for `val_len` bytes when `val_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_partial_json(
+    handle: *const GlIndex,
+    axis: u8,
+    val_ptr: *const u8,
+    val_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let p_axis = match axis {
+            0 => PartialAxis::X,
+            1 => PartialAxis::Y,
+            _ => return Err(format!("axis must be 0 (x) or 1 (y), got {}", axis)),
+        };
+        let vs = utf8_from_raw(val_ptr, val_len, "val")?;
+        let val = Rat::parse(vs).map_err(|e| e.to_string())?;
+        let rep = idx.partial(p_axis, val).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Full JSON cliff-band query. Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// `eps_ptr` must be readable for `eps_len` bytes when `eps_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_cliff_band_json(
+    handle: *const GlIndex,
+    eps_ptr: *const u8,
+    eps_len: usize,
+    limit: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let es = utf8_from_raw(eps_ptr, eps_len, "eps")?;
+        let eps = Rat::parse(es).map_err(|e| e.to_string())?;
+        let rep = idx.cliff_band(eps, limit).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Full JSON certified counterfactual query. Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_counterfactual_json(
+    handle: *const GlIndex,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    target_ptr: *const u8,
+    target_len: usize,
+    k: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let target = utf8_from_raw(target_ptr, target_len, "target")?;
+        let qx = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let qy = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let rep = idx
+            .counterfactual(qx, qy, target, k)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Full JSON index statistics summary. Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be null or a valid `GlIndex` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_stats_json(handle: *const GlIndex) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        string_to_c_char(idx.stats().to_json().to_json_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture_bytes(name: &str) -> Vec<u8> {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.pop();
+        p.push("fixtures");
+        p.push(name);
+        std::fs::read(p).unwrap()
+    }
+
+    unsafe fn take_cstr(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        let len = gl_cstr_len(ptr);
+        let s = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+        assert_eq!(s.len(), len);
+        gl_string_free(ptr);
+        s
+    }
+
+    #[test]
+    fn ffi_lifecycle_raw_knn_json_ops_and_fail_closed() {
+        let atlas = fixture_bytes("tiered-slo-atlas2d.json");
+        let records = fixture_bytes("sample-records.jsonl");
+
+        unsafe {
+            let idx = gl_index_new(atlas.as_ptr(), atlas.len(), records.as_ptr(), records.len());
+            assert!(!idx.is_null());
+            assert_eq!(gl_last_error_len(), 0);
+
+            assert_eq!(gl_index_locate_regime_rat(idx, 10, 1, 10, 1), 0);
+            assert_eq!(gl_index_locate_regime_rat(idx, 150, 1, 10, 1), -1);
+            assert_eq!(gl_index_locate_regime_rat(idx, 10, 0, 10, 1), -2);
+            assert!(gl_last_error_len() > 0);
+            let err_msg = CStr::from_ptr(gl_last_error_ptr()).to_str().unwrap();
+            assert!(err_msg.contains("denominator"));
+
+            let mut out = [GlRawNeighbor {
+                dist_sq: 0.0,
+                rec_idx: 0,
+                _pad: 0,
+            }; 5];
+            let mut rid = -99;
+            let n = gl_index_locate_knn_raw_rat(
+                idx,
+                10,
+                1,
+                10,
+                1,
+                5,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut rid,
+            );
+            assert!(n >= 1);
+            assert_eq!(rid, 0);
+
+            let loc = take_cstr(gl_index_locate_json(
+                idx,
+                b"10".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                5,
+                ptr::null(),
+                0,
+            ));
+            assert!(loc.contains("\"verdict\":\"healthy\""));
+            assert!(loc.contains("\"cliff_violations\":0"));
+
+            let part = take_cstr(gl_index_partial_json(idx, 1, b"80".as_ptr(), 2));
+            assert!(part.contains("\"early_exit\":true"));
+            assert!(part.contains("\"verdict\":\"shed\""));
+
+            let cb = take_cstr(gl_index_cliff_band_json(idx, b"5".as_ptr(), 1, 10));
+            assert!(cb.contains("\"kind\":\"cliff_band\""));
+
+            let cf = take_cstr(gl_index_counterfactual_json(
+                idx,
+                b"5".as_ptr(),
+                1,
+                b"5".as_ptr(),
+                1,
+                b"shed".as_ptr(),
+                4,
+                3,
+            ));
+            assert!(cf.contains("\"certified_target_regime\":true"));
+
+            let st = take_cstr(gl_index_stats_json(idx));
+            assert!(st.contains("\"n_regimes\":6"));
+
+            // Batch locate across in-domain and out-of-scope
+            let xn = [10i64, 95, 150];
+            let xd = [1i64, 1, 1];
+            let yn = [10i64, 10, 50];
+            let yd = [1i64, 1, 1];
+            let mut rids = [0i32; 3];
+            let mut cnts = [0u32; 3];
+            let mut bnbrs = vec![
+                GlRawNeighbor {
+                    dist_sq: 0.0,
+                    rec_idx: 0,
+                    _pad: 0,
+                };
+                3 * 3
+            ];
+            let brc = gl_index_batch_locate_knn_raw_rat(
+                idx,
+                xn.as_ptr(),
+                xd.as_ptr(),
+                yn.as_ptr(),
+                yd.as_ptr(),
+                3,
+                3,
+                rids.as_mut_ptr(),
+                cnts.as_mut_ptr(),
+                bnbrs.as_mut_ptr(),
+            );
+            assert_eq!(brc, 0);
+            assert_eq!(rids[0], 0);
+            assert_eq!(rids[1], 5);
+            assert_eq!(rids[2], -1);
+            assert_eq!(cnts[2], 0);
+
+            gl_index_free(idx);
+            gl_index_free(ptr::null_mut());
+            gl_string_free(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn ffi_alloc_rational_arrays_and_reject_raw_float_jsonl() {
+        let atlas = fixture_bytes("tiered-slo-atlas2d.json");
+        unsafe {
+            let p = gl_alloc(64);
+            assert!(!p.is_null());
+            gl_dealloc(p, 64);
+            gl_dealloc(ptr::null_mut(), 0);
+
+            let bad_jsonl = br#"{"id":"bad","x":12.5,"y":"10"}"#;
+            let bad = gl_index_new(
+                atlas.as_ptr(),
+                atlas.len(),
+                bad_jsonl.as_ptr(),
+                bad_jsonl.len(),
+            );
+            assert!(bad.is_null());
+            assert!(gl_last_error_len() > 0);
+
+            let xn = [10i64, 95, 52];
+            let xd = [1i64, 1, 1];
+            let yn = [10i64, 10, 174];
+            let yd = [1i64, 1, 7];
+            let ridx = gl_index_new_rational_arrays(
+                atlas.as_ptr(),
+                atlas.len(),
+                xn.as_ptr(),
+                xd.as_ptr(),
+                yn.as_ptr(),
+                yd.as_ptr(),
+                3,
+            );
+            assert!(!ridx.is_null());
+            assert_eq!(gl_index_locate_regime_rat(ridx, 52, 1, 174, 7), 3);
+            gl_index_free(ridx);
+
+            let bad_den = gl_index_new_rational_arrays(
+                atlas.as_ptr(),
+                atlas.len(),
+                xn.as_ptr(),
+                [1, 0, 1].as_ptr(),
+                yn.as_ptr(),
+                yd.as_ptr(),
+                3,
+            );
+            assert!(bad_den.is_null());
+            assert!(gl_last_error_len() > 0);
+        }
+    }
+}

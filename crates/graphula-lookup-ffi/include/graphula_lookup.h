@@ -1,0 +1,164 @@
+#ifndef GRAPHULA_LOOKUP_H
+#define GRAPHULA_LOOKUP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Opaque indexed 2D policy atlas handle. */
+typedef struct GlIndex GlIndex;
+
+/** Raw nearest-neighbor tuple returned by zero-alloc k-NN APIs. */
+typedef struct GlRawNeighbor {
+    double dist_sq;
+    uint32_t rec_idx;
+    uint32_t _pad;
+} GlRawNeighbor;
+
+/** Allocates an 8-byte aligned byte buffer (useful inside wasm32 guests). */
+uint8_t *gl_alloc(size_t len);
+
+/** Frees a byte buffer previously returned by gl_alloc. */
+void gl_dealloc(uint8_t *ptr, size_t len);
+
+/** Frees a NUL-terminated JSON string returned by gl_index_*_json APIs. */
+void gl_string_free(char *ptr);
+
+/** Returns the byte length (excluding NUL) of a C string, or 0 for NULL. */
+size_t gl_cstr_len(const char *ptr);
+
+/** Returns byte length (excluding NUL) of the last thread-local error, or 0 if none. */
+size_t gl_last_error_len(void);
+
+/** Returns a NUL-terminated thread-local error message pointer (empty string if none). */
+const char *gl_last_error_ptr(void);
+
+/**
+ * Builds a GlIndex from UTF-8 graphula/v1 atlas JSON bytes and optional UTF-8
+ * JSONL record bytes (records_len == 0 builds an empty-records index).
+ * Returns NULL on error (details in gl_last_error_ptr()).
+ */
+GlIndex *gl_index_new(
+    const uint8_t *atlas_ptr,
+    size_t atlas_len,
+    const uint8_t *records_ptr,
+    size_t records_len
+);
+
+/**
+ * Builds a GlIndex from UTF-8 atlas JSON bytes and parallel rational coordinate
+ * arrays (x_num[i]/x_den[i], y_num[i]/y_den[i]) with denominators > 0.
+ * Assigns synthetic r_<idx> record IDs. Returns NULL on error.
+ */
+GlIndex *gl_index_new_rational_arrays(
+    const uint8_t *atlas_ptr,
+    size_t atlas_len,
+    const int64_t *x_num,
+    const int64_t *x_den,
+    const int64_t *y_num,
+    const int64_t *y_den,
+    size_t n_records
+);
+
+/** Frees a GlIndex handle created by gl_index_new*. Safe to call with NULL. */
+void gl_index_free(GlIndex *handle);
+
+/**
+ * Exact rational classification without allocating.
+ * Returns >= 0 regime index, -1 for outsideScope, or -2 on invalid input.
+ */
+int32_t gl_index_locate_regime_rat(
+    const GlIndex *handle,
+    int64_t x_num,
+    int64_t x_den,
+    int64_t y_num,
+    int64_t y_den
+);
+
+/**
+ * Zero-allocation exact regime classification + same-regime k-NN.
+ * Returns >= 0 neighbor count written (<= out_cap), -1 for outsideScope, or -2 on error.
+ * When out_regime_id != NULL, writes the regime ID (>= 0) or -1 (outsideScope).
+ */
+int32_t gl_index_locate_knn_raw_rat(
+    const GlIndex *handle,
+    int64_t x_num,
+    int64_t x_den,
+    int64_t y_num,
+    int64_t y_den,
+    size_t k,
+    GlRawNeighbor *out_neighbors,
+    size_t out_cap,
+    int32_t *out_regime_id
+);
+
+/**
+ * Batch exact regime classification + same-regime k-NN across n_queries.
+ * out_regime_ids[i] receives >= 0 or -1 (outsideScope); out_counts[i] receives
+ * the number of neighbors written into out_neighbors[i * k .. i * k + count].
+ * Returns 0 on success or -2 on error.
+ */
+int32_t gl_index_batch_locate_knn_raw_rat(
+    const GlIndex *handle,
+    const int64_t *x_num,
+    const int64_t *x_den,
+    const int64_t *y_num,
+    const int64_t *y_den,
+    size_t n_queries,
+    size_t k,
+    int32_t *out_regime_ids,
+    uint32_t *out_counts,
+    GlRawNeighbor *out_neighbors
+);
+
+/** Full JSON locate report (caller frees with gl_string_free). NULL on error. */
+char *gl_index_locate_json(
+    const GlIndex *handle,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    size_t k,
+    const uint8_t *tag_ptr,
+    size_t tag_len
+);
+
+/** Full JSON partial-slice report (axis: 0 = x, 1 = y; free with gl_string_free). */
+char *gl_index_partial_json(
+    const GlIndex *handle,
+    uint8_t axis,
+    const uint8_t *val_ptr,
+    size_t val_len
+);
+
+/** Full JSON cliff-band report (free with gl_string_free). */
+char *gl_index_cliff_band_json(
+    const GlIndex *handle,
+    const uint8_t *eps_ptr,
+    size_t eps_len,
+    size_t limit
+);
+
+/** Full JSON certified counterfactual report (free with gl_string_free). */
+char *gl_index_counterfactual_json(
+    const GlIndex *handle,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *target_ptr,
+    size_t target_len,
+    size_t k
+);
+
+/** Full JSON index statistics report (free with gl_string_free). */
+char *gl_index_stats_json(const GlIndex *handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GRAPHULA_LOOKUP_H */

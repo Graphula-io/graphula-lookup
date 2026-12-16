@@ -404,7 +404,7 @@ impl RegimeIndex {
         )
     }
 
-    fn build_synthetic(atlas: Atlas2D, coords: &[(Rat, Rat)]) -> Self {
+    pub fn build_synthetic(atlas: Atlas2D, coords: &[(Rat, Rat)]) -> Self {
         Self::build_internal(atlas, coords, IdStore::Synthetic, HashMap::new())
     }
 
