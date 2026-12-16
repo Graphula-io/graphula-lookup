@@ -4,10 +4,16 @@ use std::time::Instant;
 use crate::atlas::{Atlas2D, PartialAxis};
 use crate::error::LookupError;
 use crate::json::{parse_json, JsonValue};
-use crate::rational::Rat;
+use crate::rational::{rat_to_string, Rat};
 
 pub const LOOKUP_SCHEMA_V1: &str = "graphula-lookup/v1";
-const REGIME_GRID: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct GridPoint {
+    xf: f64,
+    yf: f64,
+    rec_idx: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct RecordInput {
@@ -49,39 +55,67 @@ struct RegimeBucket {
     record_indices: Vec<u32>,
     /// Sorted ascending by `(cliff_dist, record_idx)`.
     cliff_sorted: Vec<(f64, u32)>,
-    /// `32 x 32` spatial grid over this regime's bounding box for `O(1)` same-regime `k`-NN.
-    grid: Vec<Vec<u32>>,
+    /// Adaptive `grid_n x grid_n` Compressed Sparse Row spatial index with inline coordinates.
+    grid_n: usize,
+    cell_offsets: Vec<u32>,
+    cell_points: Vec<GridPoint>,
     x_min_f: f64,
-    x_span_f: f64,
+    x_max_f: f64,
     y_min_f: f64,
-    y_span_f: f64,
+    y_max_f: f64,
+    step_x: f64,
+    step_y: f64,
+    inv_step_x: f64,
+    inv_step_y: f64,
+    pad_x: f64,
+    pad_y: f64,
+}
+
+#[inline]
+fn bin_coords(
+    xf: f64,
+    yf: f64,
+    x_min_f: f64,
+    y_min_f: f64,
+    inv_step_x: f64,
+    inv_step_y: f64,
+    grid_n: usize,
+) -> (usize, usize) {
+    let cx = (((xf - x_min_f) * inv_step_x).max(0.0) as usize).min(grid_n - 1);
+    let cy = (((yf - y_min_f) * inv_step_y).max(0.0) as usize).min(grid_n - 1);
+    (cx, cy)
 }
 
 impl RegimeBucket {
+    #[inline]
     fn cell_coords(&self, xf: f64, yf: f64) -> (usize, usize) {
-        let nx = if self.x_span_f > 0.0 {
-            ((xf - self.x_min_f) / self.x_span_f).clamp(0.0, 0.999_999)
-        } else {
-            0.0
-        };
-        let ny = if self.y_span_f > 0.0 {
-            ((yf - self.y_min_f) / self.y_span_f).clamp(0.0, 0.999_999)
-        } else {
-            0.0
-        };
-        (
-            (nx * (REGIME_GRID as f64)) as usize,
-            (ny * (REGIME_GRID as f64)) as usize,
+        bin_coords(
+            xf,
+            yf,
+            self.x_min_f,
+            self.y_min_f,
+            self.inv_step_x,
+            self.inv_step_y,
+            self.grid_n,
         )
     }
 
+    #[inline]
     fn cell_min_dist_sq(&self, qx: f64, qy: f64, cx: usize, cy: usize) -> f64 {
-        let step_x = self.x_span_f / (REGIME_GRID as f64);
-        let step_y = self.y_span_f / (REGIME_GRID as f64);
-        let x0 = self.x_min_f + (cx as f64) * step_x;
-        let x1 = x0 + step_x;
-        let y0 = self.y_min_f + (cy as f64) * step_y;
-        let y1 = y0 + step_y;
+        let x0 = self.x_min_f + (cx as f64) * self.step_x - self.pad_x;
+        let x1_base = if cx + 1 >= self.grid_n {
+            self.x_max_f
+        } else {
+            self.x_min_f + ((cx + 1) as f64) * self.step_x
+        };
+        let x1 = x1_base + self.pad_x;
+        let y0 = self.y_min_f + (cy as f64) * self.step_y - self.pad_y;
+        let y1_base = if cy + 1 >= self.grid_n {
+            self.y_max_f
+        } else {
+            self.y_min_f + ((cy + 1) as f64) * self.step_y
+        };
+        let y1 = y1_base + self.pad_y;
         let dx = if qx < x0 {
             x0 - qx
         } else if qx > x1 {
@@ -97,6 +131,102 @@ impl RegimeBucket {
             0.0
         };
         dx * dx + dy * dy
+    }
+}
+
+/// Stable 8-pass 8-bit LSD radix sort on `(cliff_dist >= 0, rec_idx)`.
+/// When `items` enters ordered by ascending `rec_idx`, stability preserves exact `(cliff_dist, rec_idx)` order.
+fn radix_sort_cliff_sorted(items: &mut Vec<(f64, u32)>) {
+    if items.len() < 256 {
+        items.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return;
+    }
+    let n = items.len();
+    let mut scratch = vec![(0.0f64, 0u32); n];
+    let mut in_items = true;
+
+    for pass in 0..8_usize {
+        let shift = pass * 8;
+        let mut counts = [0usize; 256];
+        {
+            let src = if in_items {
+                items.as_slice()
+            } else {
+                scratch.as_slice()
+            };
+            for &(d, _) in src {
+                let bits = if d <= 0.0 { 0u64 } else { d.to_bits() };
+                counts[((bits >> shift) & 0xff) as usize] += 1;
+            }
+        }
+        // Skip pass cleanly if every key shares the exact same byte.
+        if counts.contains(&n) {
+            continue;
+        }
+        let mut offsets = [0usize; 256];
+        let mut sum = 0usize;
+        for b in 0..256 {
+            offsets[b] = sum;
+            sum += counts[b];
+        }
+        if in_items {
+            for &item in items.iter() {
+                let bits = if item.0 <= 0.0 {
+                    0u64
+                } else {
+                    item.0.to_bits()
+                };
+                let bucket = ((bits >> shift) & 0xff) as usize;
+                scratch[offsets[bucket]] = item;
+                offsets[bucket] += 1;
+            }
+        } else {
+            for &item in scratch.iter() {
+                let bits = if item.0 <= 0.0 {
+                    0u64
+                } else {
+                    item.0.to_bits()
+                };
+                let bucket = ((bits >> shift) & 0xff) as usize;
+                items[offsets[bucket]] = item;
+                offsets[bucket] += 1;
+            }
+        }
+        in_items = !in_items;
+    }
+
+    if !in_items {
+        *items = scratch;
+    }
+}
+
+#[inline]
+fn insert_sorted_knn(
+    best: &mut Vec<(f64, u32)>,
+    kth_sq: &mut f64,
+    k: usize,
+    dsq: f64,
+    rec_idx: u32,
+) {
+    if best.len() < k || dsq < *kth_sq || (dsq == *kth_sq && rec_idx < best[k - 1].1) {
+        let mut pos = best.len();
+        while pos > 0 {
+            let prev = best[pos - 1];
+            if dsq < prev.0 || (dsq == prev.0 && rec_idx < prev.1) {
+                pos -= 1;
+            } else {
+                break;
+            }
+        }
+        if best.len() < k {
+            best.insert(pos, (dsq, rec_idx));
+        } else if pos < k {
+            best.copy_within(pos..k - 1, pos + 1);
+            best[pos] = (dsq, rec_idx);
+        }
+        if best.len() == k {
+            *kth_sq = best[k - 1].0;
+        }
     }
 }
 
@@ -202,6 +332,7 @@ pub struct BenchReport {
     pub locate_p50_us: f64,
     pub locate_p99_us: f64,
     pub neighbors_k5_avg_us: f64,
+    pub neighbors_k5_raw_avg_us: f64,
     pub cliff_violations: usize,
     pub partial_avg_us: f64,
     pub partial_early_exit_rate: f64,
@@ -210,6 +341,36 @@ pub struct BenchReport {
     pub cliff_band_avg_us: f64,
     pub cliff_band_hits: usize,
     pub counterfactual_avg_us: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegimeStatsOut {
+    pub regime_id: usize,
+    pub verdict: String,
+    pub crowd_k: usize,
+    pub grid_dim: usize,
+    pub cliff_edge_count: usize,
+    pub x_min: String,
+    pub x_max: String,
+    pub y_min: String,
+    pub y_max: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsReport {
+    pub graph_id: String,
+    pub axis_x: String,
+    pub axis_y: String,
+    pub x_min: String,
+    pub x_max: String,
+    pub y_min: String,
+    pub y_max: String,
+    pub n_records: usize,
+    pub in_domain_records: usize,
+    pub outside_scope_records: usize,
+    pub n_regimes: usize,
+    pub n_cliffs: usize,
+    pub regimes: Vec<RegimeStatsOut>,
 }
 
 pub struct RegimeIndex {
@@ -296,32 +457,112 @@ impl RegimeIndex {
 
         let mut buckets = Vec::with_capacity(n_reg);
         for (r_idx, r) in atlas.regimes.iter().enumerate() {
-            let x_min_f = r.x_min.to_f64();
-            let x_span_f = (r.x_max.to_f64() - x_min_f).max(0.0);
-            let y_min_f = r.y_min.to_f64();
-            let y_span_f = (r.y_max.to_f64() - y_min_f).max(0.0);
-            let mut bucket = RegimeBucket {
-                record_indices: std::mem::take(&mut bucket_lists[r_idx]),
-                cliff_sorted: Vec::new(),
-                grid: vec![Vec::new(); REGIME_GRID * REGIME_GRID],
-                x_min_f,
-                x_span_f,
-                y_min_f,
-                y_span_f,
+            let rec_indices = std::mem::take(&mut bucket_lists[r_idx]);
+            let len = rec_indices.len();
+            let grid_n = if len == 0 {
+                1
+            } else {
+                (((len as f64) / 4.5).sqrt().ceil() as usize).clamp(8, 384)
             };
-            bucket.cliff_sorted.reserve(bucket.record_indices.len());
-            for &rec_idx in &bucket.record_indices {
+            let x_min_f = r.x_min.to_f64();
+            let x_max_f = r.x_max.to_f64();
+            let x_span_f = (x_max_f - x_min_f).max(0.0);
+            let y_min_f = r.y_min.to_f64();
+            let y_max_f = r.y_max.to_f64();
+            let y_span_f = (y_max_f - y_min_f).max(0.0);
+            let step_x = x_span_f / (grid_n as f64);
+            let step_y = y_span_f / (grid_n as f64);
+            let inv_step_x = if step_x > 0.0 { 1.0 / step_x } else { 0.0 };
+            let inv_step_y = if step_y > 0.0 { 1.0 / step_y } else { 0.0 };
+            let x_abs_max = x_min_f.abs().max(x_max_f.abs()).max(x_span_f);
+            let y_abs_max = y_min_f.abs().max(y_max_f.abs()).max(y_span_f);
+            let mut pad_x = 16.0 * f64::EPSILON * x_abs_max;
+            let mut pad_y = 16.0 * f64::EPSILON * y_abs_max;
+
+            let n_cells = grid_n * grid_n;
+            let mut counts = vec![0u32; n_cells];
+            let mut cliff_sorted = Vec::with_capacity(len);
+            for &rec_idx in &rec_indices {
                 let rec = &records[rec_idx as usize];
                 if rec.cliff_edge_idx != usize::MAX {
-                    bucket.cliff_sorted.push((rec.cliff_dist, rec_idx));
+                    cliff_sorted.push((rec.cliff_dist, rec_idx));
                 }
-                let (cx, cy) = bucket.cell_coords(rec.xf, rec.yf);
-                bucket.grid[cy * REGIME_GRID + cx].push(rec_idx);
+                let (cx, cy) = bin_coords(
+                    rec.xf, rec.yf, x_min_f, y_min_f, inv_step_x, inv_step_y, grid_n,
+                );
+                counts[cy * grid_n + cx] += 1;
             }
-            bucket
-                .cliff_sorted
-                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            buckets.push(bucket);
+            radix_sort_cliff_sorted(&mut cliff_sorted);
+
+            let mut cell_offsets = Vec::with_capacity(n_cells + 1);
+            let mut cursors = Vec::with_capacity(n_cells);
+            let mut total = 0u32;
+            cell_offsets.push(0);
+            for &c in &counts {
+                cursors.push(total);
+                total += c;
+                cell_offsets.push(total);
+            }
+            let mut cell_points = vec![
+                GridPoint {
+                    xf: 0.0,
+                    yf: 0.0,
+                    rec_idx: 0,
+                };
+                len
+            ];
+            for &rec_idx in &rec_indices {
+                let rec = &records[rec_idx as usize];
+                let (cx, cy) = bin_coords(
+                    rec.xf, rec.yf, x_min_f, y_min_f, inv_step_x, inv_step_y, grid_n,
+                );
+                let x0_raw = x_min_f + (cx as f64) * step_x;
+                let x1_raw = if cx + 1 >= grid_n {
+                    x_max_f
+                } else {
+                    x_min_f + ((cx + 1) as f64) * step_x
+                };
+                let slip_x = (x0_raw - rec.xf).max(rec.xf - x1_raw);
+                if slip_x > 0.0 && slip_x * 1.125 >= pad_x {
+                    pad_x = slip_x * 1.125 + 8.0 * f64::EPSILON * x_abs_max;
+                }
+                let y0_raw = y_min_f + (cy as f64) * step_y;
+                let y1_raw = if cy + 1 >= grid_n {
+                    y_max_f
+                } else {
+                    y_min_f + ((cy + 1) as f64) * step_y
+                };
+                let slip_y = (y0_raw - rec.yf).max(rec.yf - y1_raw);
+                if slip_y > 0.0 && slip_y * 1.125 >= pad_y {
+                    pad_y = slip_y * 1.125 + 8.0 * f64::EPSILON * y_abs_max;
+                }
+                let flat = cy * grid_n + cx;
+                let dst = cursors[flat] as usize;
+                cell_points[dst] = GridPoint {
+                    xf: rec.xf,
+                    yf: rec.yf,
+                    rec_idx,
+                };
+                cursors[flat] += 1;
+            }
+
+            buckets.push(RegimeBucket {
+                record_indices: rec_indices,
+                cliff_sorted,
+                grid_n,
+                cell_offsets,
+                cell_points,
+                x_min_f,
+                x_max_f,
+                y_min_f,
+                y_max_f,
+                step_x,
+                step_y,
+                inv_step_x,
+                inv_step_y,
+                pad_x,
+                pad_y,
+            });
         }
 
         Self {
@@ -370,6 +611,166 @@ impl RegimeIndex {
         }
     }
 
+    /// Exact regime classification without materializing neighbor reports.
+    #[inline]
+    pub fn locate_regime(&self, x: Rat, y: Rat) -> Option<usize> {
+        self.atlas.classify_exact(x, y)
+    }
+
+    /// Zero-allocation exact regime classification + same-regime `k`-NN into caller-owned `out`
+    /// (populated with sorted `(dist_sq, record_idx)` pairs). Returns `None` outside domain.
+    pub fn locate_knn_raw(
+        &self,
+        x: Rat,
+        y: Rat,
+        k: usize,
+        out: &mut Vec<(f64, u32)>,
+    ) -> Option<usize> {
+        out.clear();
+        let r_idx = self.atlas.classify_exact(x, y)?;
+        if k > 0 {
+            self.regime_knn_raw(r_idx, x.to_f64(), y.to_f64(), k, out);
+        }
+        Some(r_idx)
+    }
+
+    /// Summarizes per-regime crowd counts, adaptive grid dimensions, and active cliff edges.
+    pub fn stats(&self) -> StatsReport {
+        let regimes = self
+            .atlas
+            .regimes
+            .iter()
+            .enumerate()
+            .map(|(r_idx, r)| RegimeStatsOut {
+                regime_id: r_idx,
+                verdict: r.verdict.clone(),
+                crowd_k: self.buckets[r_idx].record_indices.len(),
+                grid_dim: self.buckets[r_idx].grid_n,
+                cliff_edge_count: r.verdict_cliff_indices.len(),
+                x_min: rat_to_string(r.x_min),
+                x_max: rat_to_string(r.x_max),
+                y_min: rat_to_string(r.y_min),
+                y_max: rat_to_string(r.y_max),
+            })
+            .collect();
+        StatsReport {
+            graph_id: self.atlas.graph_id.clone(),
+            axis_x: self.atlas.axis_x.clone(),
+            axis_y: self.atlas.axis_y.clone(),
+            x_min: rat_to_string(self.atlas.x_min),
+            x_max: rat_to_string(self.atlas.x_max),
+            y_min: rat_to_string(self.atlas.y_min),
+            y_max: rat_to_string(self.atlas.y_max),
+            n_records: self.records.len(),
+            in_domain_records: self.records.len() - self.outside_scope_count,
+            outside_scope_records: self.outside_scope_count,
+            n_regimes: self.atlas.regimes.len(),
+            n_cliffs: self.atlas.cliffs.len(),
+            regimes,
+        }
+    }
+
+    fn regime_knn_raw(
+        &self,
+        r_idx: usize,
+        qx: f64,
+        qy: f64,
+        k: usize,
+        out: &mut Vec<(f64, u32)>,
+    ) -> usize {
+        out.clear();
+        let bucket = &self.buckets[r_idx];
+        let crowd = bucket.record_indices.len();
+        if k == 0 || crowd == 0 {
+            return crowd;
+        }
+        if out.capacity() < k {
+            out.reserve(k - out.capacity());
+        }
+
+        let (qcx, qcy) = bucket.cell_coords(qx, qy);
+        let gn = bucket.grid_n;
+        let gn_i = gn as isize;
+        let mut kth_sq = f64::INFINITY;
+
+        let scan_cell = |cx: usize,
+                         cy: usize,
+                         out: &mut Vec<(f64, u32)>,
+                         kth_sq: &mut f64,
+                         ring_min_lb: &mut f64| {
+            let cell_lb = bucket.cell_min_dist_sq(qx, qy, cx, cy);
+            if cell_lb < *ring_min_lb {
+                *ring_min_lb = cell_lb;
+            }
+            if out.len() >= k && cell_lb > *kth_sq {
+                return;
+            }
+            let flat = cy * gn + cx;
+            let start = bucket.cell_offsets[flat] as usize;
+            let end = bucket.cell_offsets[flat + 1] as usize;
+            for gp in &bucket.cell_points[start..end] {
+                let dx = gp.xf - qx;
+                let dy = gp.yf - qy;
+                let dsq = dx * dx + dy * dy;
+                insert_sorted_knn(out, kth_sq, k, dsq, gp.rec_idx);
+            }
+        };
+
+        // Ring 0: query cell
+        let mut ring0_lb = f64::INFINITY;
+        scan_cell(qcx, qcy, out, &mut kth_sq, &mut ring0_lb);
+
+        for ring in 1..gn_i {
+            let mut ring_min_lb = f64::INFINITY;
+            let mut any_cell = false;
+            let gx_min = (qcx as isize - ring).max(0) as usize;
+            let gx_max = (qcx as isize + ring).min(gn_i - 1) as usize;
+
+            let top_y = qcy as isize + ring;
+            if top_y >= 0 && top_y < gn_i {
+                any_cell = true;
+                let cy = top_y as usize;
+                for cx in gx_min..=gx_max {
+                    scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+                }
+            }
+            let bot_y = qcy as isize - ring;
+            if bot_y >= 0 && bot_y < gn_i {
+                any_cell = true;
+                let cy = bot_y as usize;
+                for cx in gx_min..=gx_max {
+                    scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+                }
+            }
+            let inner_y0 = (qcy as isize - ring + 1).max(0);
+            let inner_y1 = (qcy as isize + ring - 1).min(gn_i - 1);
+            if inner_y0 <= inner_y1 {
+                let left_x = qcx as isize - ring;
+                if left_x >= 0 && left_x < gn_i {
+                    any_cell = true;
+                    let cx = left_x as usize;
+                    for cy in (inner_y0 as usize)..=(inner_y1 as usize) {
+                        scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+                    }
+                }
+                let right_x = qcx as isize + ring;
+                if right_x >= 0 && right_x < gn_i {
+                    any_cell = true;
+                    let cx = right_x as usize;
+                    for cy in (inner_y0 as usize)..=(inner_y1 as usize) {
+                        scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+                    }
+                }
+            }
+
+            if !any_cell || (out.len() >= k && ring_min_lb > kth_sq) {
+                break;
+            }
+        }
+
+        crowd
+    }
+
     fn regime_knn(
         &self,
         r_idx: usize,
@@ -400,79 +801,12 @@ impl RegimeIndex {
             return (crowd, self.materialize_neighbors(r_idx, &cands));
         }
 
-        let bucket = &self.buckets[r_idx];
-        let crowd = bucket.record_indices.len();
-        if k == 0 || crowd == 0 {
+        let mut raw = Vec::with_capacity(k);
+        let crowd = self.regime_knn_raw(r_idx, qx, qy, k, &mut raw);
+        if raw.is_empty() {
             return (crowd, Vec::new());
         }
-
-        let (qcx, qcy) = bucket.cell_coords(qx, qy);
-        let mut best: Vec<(f64, u32)> = Vec::with_capacity(k + 1);
-        let mut kth_sq = f64::INFINITY;
-
-        let max_ring = REGIME_GRID as isize;
-        for ring in 0..max_ring {
-            let mut ring_min_lb = f64::INFINITY;
-            let cx0 = (qcx as isize - ring).max(0) as usize;
-            let cx1 = (qcx as isize + ring).min(max_ring - 1) as usize;
-            let cy0 = (qcy as isize - ring).max(0) as usize;
-            let cy1 = (qcy as isize + ring).min(max_ring - 1) as usize;
-
-            for cy in cy0..=cy1 {
-                for cx in cx0..=cx1 {
-                    if ring > 0 && cx > cx0 && cx < cx1 && cy > cy0 && cy < cy1 {
-                        // Already checked in an inner ring when clamping wasn't active;
-                        // check exact Chebyshev distance to avoid duplicates:
-                        let d_cheb = (cx as isize - qcx as isize)
-                            .abs()
-                            .max((cy as isize - qcy as isize).abs());
-                        if d_cheb != ring {
-                            continue;
-                        }
-                    } else if ring > 0 {
-                        let d_cheb = (cx as isize - qcx as isize)
-                            .abs()
-                            .max((cy as isize - qcy as isize).abs());
-                        if d_cheb != ring {
-                            continue;
-                        }
-                    }
-
-                    let cell_lb = bucket.cell_min_dist_sq(qx, qy, cx, cy);
-                    if cell_lb < ring_min_lb {
-                        ring_min_lb = cell_lb;
-                    }
-                    if best.len() >= k && cell_lb > kth_sq {
-                        continue;
-                    }
-                    for &rec_idx in &bucket.grid[cy * REGIME_GRID + cx] {
-                        let rec = &self.records[rec_idx as usize];
-                        let dx = rec.xf - qx;
-                        let dy = rec.yf - qy;
-                        let dsq = dx * dx + dy * dy;
-                        if best.len() < k
-                            || dsq < kth_sq
-                            || (dsq == kth_sq && rec_idx < best[k - 1].1)
-                        {
-                            best.push((dsq, rec_idx));
-                            best.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                            if best.len() > k {
-                                best.pop();
-                            }
-                            if best.len() == k {
-                                kth_sq = best[k - 1].0;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if best.len() >= k && ring_min_lb > kth_sq {
-                break;
-            }
-        }
-
-        (crowd, self.materialize_neighbors(r_idx, &best))
+        (crowd, self.materialize_neighbors(r_idx, &raw))
     }
 
     fn materialize_neighbors(&self, r_idx: usize, items: &[(f64, u32)]) -> Vec<NeighborMatch> {
@@ -483,8 +817,8 @@ impl RegimeIndex {
                 let rec = &self.records[rec_idx as usize];
                 NeighborMatch {
                     id: self.ids.get(rec_idx as usize),
-                    x: rec.x.to_string(),
-                    y: rec.y.to_string(),
+                    x: rat_to_string(rec.x),
+                    y: rat_to_string(rec.y),
                     regime_id: r_idx,
                     verdict: verdict.clone(),
                     dist_l2: dsq.sqrt(),
@@ -542,7 +876,7 @@ impl RegimeIndex {
                 status: "outsideScope".to_string(),
                 early_exit: false,
                 known_axis: known_name,
-                known_value: val.to_string(),
+                known_value: rat_to_string(val),
                 missing_axis: Some(missing_name),
                 verdict: None,
                 possible_verdicts: Vec::new(),
@@ -573,8 +907,8 @@ impl RegimeIndex {
             crossing_intervals.push(PartialIntervalOut {
                 regime_id: iv.regime_idx,
                 verdict: iv.verdict.clone(),
-                lo: iv.lo.to_string(),
-                hi: iv.hi.to_string(),
+                lo: rat_to_string(iv.lo),
+                hi: rat_to_string(iv.hi),
                 crowd_k: ck,
             });
         }
@@ -584,7 +918,7 @@ impl RegimeIndex {
         for pair in intervals.windows(2) {
             if pair[0].verdict != pair[1].verdict {
                 cliff_thresholds.push(CliffThresholdOut {
-                    at: pair[0].hi.to_string(),
+                    at: rat_to_string(pair[0].hi),
                     from_verdict: pair[0].verdict.clone(),
                     to_verdict: pair[1].verdict.clone(),
                 });
@@ -596,7 +930,7 @@ impl RegimeIndex {
                 status: "determined".to_string(),
                 early_exit: true,
                 known_axis: known_name,
-                known_value: val.to_string(),
+                known_value: rat_to_string(val),
                 missing_axis: None,
                 verdict: possible_verdicts.into_iter().next(),
                 possible_verdicts: vec![self.atlas.regimes[intervals[0].regime_idx]
@@ -624,7 +958,7 @@ impl RegimeIndex {
             status: "unresolved".to_string(),
             early_exit: false,
             known_axis: known_name,
-            known_value: val.to_string(),
+            known_value: rat_to_string(val),
             missing_axis: Some(missing_name),
             verdict: None,
             possible_verdicts,
@@ -643,7 +977,21 @@ impl RegimeIndex {
         let dom_scale = (self.atlas.x_max_f - self.atlas.x_min_f)
             .abs()
             .max((self.atlas.y_max_f - self.atlas.y_min_f).abs());
-        let tol = 1e-6_f64.max(eps_f * 1e-6).max(dom_scale * 1e-9);
+        let coord_scale = self
+            .atlas
+            .x_min_f
+            .abs()
+            .max(self.atlas.x_max_f.abs())
+            .max(self.atlas.y_min_f.abs())
+            .max(self.atlas.y_max_f.abs())
+            .max(dom_scale);
+        let dsq_err = 64.0 * f64::EPSILON * (dom_scale * dom_scale).max(1.0);
+        let linear_err = 64.0 * f64::EPSILON * (coord_scale + eps_f);
+        let tol = if eps_f > 0.0 {
+            (dsq_err / (2.0 * eps_f)).max((eps_f + dom_scale) * 1e-11) + linear_err + 1e-10
+        } else {
+            (dsq_err.sqrt() + linear_err).max(1e-7)
+        };
         let search_hi = eps_f + tol;
         let exact_gate_lo = (eps_f - tol).max(0.0);
 
@@ -712,8 +1060,8 @@ impl RegimeIndex {
                 };
                 CliffBandHit {
                     id: self.ids.get(rec_idx as usize),
-                    x: rec.x.to_string(),
-                    y: rec.y.to_string(),
+                    x: rat_to_string(rec.x),
+                    y: rat_to_string(rec.y),
                     regime_id: r_idx,
                     verdict: r_verdict.clone(),
                     target_verdict,
@@ -724,7 +1072,7 @@ impl RegimeIndex {
 
         Ok(CliffBandReport {
             status: "determined".to_string(),
-            eps: eps.to_string(),
+            eps: rat_to_string(eps),
             total_hits,
             hits,
         })
@@ -1038,7 +1386,7 @@ pub fn run_benchmark(
     let loc_p50_us = (loc_ns[(n_queries - 1) / 2] as f64) / 1000.0;
     let loc_p99_us = (loc_ns[((n_queries - 1) * 99 / 100).min(n_queries - 1)] as f64) / 1000.0;
 
-    // 2. Locate + k=5 cliff-safe neighbors latency + brute-force exact neighbor verification
+    // 2. Locate + k=5 cliff-safe neighbors latency (full report vs zero-alloc raw) + brute-force exact neighbor verification
     let mut cliff_violations = 0usize;
     let t_knn = Instant::now();
     for &(qx, qy) in &queries {
@@ -1047,6 +1395,16 @@ pub fn run_benchmark(
         loc_sink += r.neighbors.len();
     }
     let neighbors_k5_avg_us = t_knn.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
+
+    let mut raw_buf: Vec<(f64, u32)> = Vec::with_capacity(8);
+    let t_knn_raw = Instant::now();
+    for &(qx, qy) in &queries {
+        if idx.locate_knn_raw(qx, qy, 5, &mut raw_buf).is_some() {
+            loc_sink += raw_buf.len();
+        }
+    }
+    let neighbors_k5_raw_avg_us =
+        t_knn_raw.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
 
     // Non-vacuous geometric verification pass (outside timed loop): verify every returned neighbor's
     // raw coordinates (n.x, n.y) against classify_exact_bruteforce on a uniform subsample + tail.
@@ -1145,6 +1503,7 @@ pub fn run_benchmark(
         locate_p50_us: loc_p50_us,
         locate_p99_us: loc_p99_us,
         neighbors_k5_avg_us,
+        neighbors_k5_raw_avg_us,
         cliff_violations,
         partial_avg_us,
         partial_early_exit_rate: (early_exits as f64) / (n_queries as f64),
@@ -1476,6 +1835,10 @@ impl BenchReport {
             json_f64(self.neighbors_k5_avg_us),
         );
         m.insert(
+            "neighbors_k5_raw_avg_us".to_string(),
+            json_f64(self.neighbors_k5_raw_avg_us),
+        );
+        m.insert(
             "cliff_violations".to_string(),
             JsonValue::Int(self.cliff_violations as i128),
         );
@@ -1503,6 +1866,75 @@ impl BenchReport {
         m.insert(
             "counterfactual_avg_us".to_string(),
             json_f64(self.counterfactual_avg_us),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl StatsReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("stats".to_string()));
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert("axis_x".to_string(), JsonValue::Str(self.axis_x.clone()));
+        m.insert("axis_y".to_string(), JsonValue::Str(self.axis_y.clone()));
+        m.insert("x_min".to_string(), JsonValue::Str(self.x_min.clone()));
+        m.insert("x_max".to_string(), JsonValue::Str(self.x_max.clone()));
+        m.insert("y_min".to_string(), JsonValue::Str(self.y_min.clone()));
+        m.insert("y_max".to_string(), JsonValue::Str(self.y_max.clone()));
+        m.insert(
+            "n_records".to_string(),
+            JsonValue::Int(self.n_records as i128),
+        );
+        m.insert(
+            "in_domain_records".to_string(),
+            JsonValue::Int(self.in_domain_records as i128),
+        );
+        m.insert(
+            "outside_scope_records".to_string(),
+            JsonValue::Int(self.outside_scope_records as i128),
+        );
+        m.insert(
+            "n_regimes".to_string(),
+            JsonValue::Int(self.n_regimes as i128),
+        );
+        m.insert(
+            "n_cliffs".to_string(),
+            JsonValue::Int(self.n_cliffs as i128),
+        );
+        m.insert(
+            "regimes".to_string(),
+            JsonValue::Array(
+                self.regimes
+                    .iter()
+                    .map(|rs| {
+                        let mut rm = BTreeMap::new();
+                        rm.insert(
+                            "regime_id".to_string(),
+                            JsonValue::Int(rs.regime_id as i128),
+                        );
+                        rm.insert("verdict".to_string(), JsonValue::Str(rs.verdict.clone()));
+                        rm.insert("crowd_k".to_string(), JsonValue::Int(rs.crowd_k as i128));
+                        rm.insert("grid_dim".to_string(), JsonValue::Int(rs.grid_dim as i128));
+                        rm.insert(
+                            "cliff_edge_count".to_string(),
+                            JsonValue::Int(rs.cliff_edge_count as i128),
+                        );
+                        rm.insert("x_min".to_string(), JsonValue::Str(rs.x_min.clone()));
+                        rm.insert("x_max".to_string(), JsonValue::Str(rs.x_max.clone()));
+                        rm.insert("y_min".to_string(), JsonValue::Str(rs.y_min.clone()));
+                        rm.insert("y_max".to_string(), JsonValue::Str(rs.y_max.clone()));
+                        JsonValue::Object(rm)
+                    })
+                    .collect(),
+            ),
         );
         JsonValue::Object(m)
     }
@@ -1753,5 +2185,259 @@ mod tests {
     fn jsonl_rejects_raw_floats_fail_closed() {
         let err = parse_records_jsonl("{\"id\":\"bad\",\"x\":12.5,\"y\":\"10\"}\n").unwrap_err();
         assert!(err.to_string().contains("raw IEEE-754 float"));
+    }
+
+    #[test]
+    fn radix_sort_matches_total_cmp_with_ties() {
+        let mut st = 0x1234_5678_u64;
+        let mut a = Vec::with_capacity(2000);
+        for rec_idx in 0..2000_u32 {
+            let v = if rec_idx % 7 == 0 {
+                0.0f64
+            } else if rec_idx % 5 == 0 {
+                12.5f64
+            } else {
+                ((splitmix64(&mut st) % 50_000) as f64) / 100.0
+            };
+            a.push((v, rec_idx));
+        }
+        let mut b = a.clone();
+        radix_sort_cliff_sorted(&mut a);
+        b.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.0.to_bits(),
+                y.0.to_bits(),
+                "mismatch at {}: {:?} vs {:?}",
+                i,
+                x,
+                y
+            );
+            assert_eq!(x.1, y.1, "tie-break mismatch at {}", i);
+        }
+    }
+
+    #[test]
+    fn adaptive_csr_knn_matches_bruteforce_exact_top_k() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let mut st = 0xCAFE_BABEu64;
+        let mut records = Vec::with_capacity(4500);
+        for i in 0..4500_usize {
+            let rx = (splitmix64(&mut st) % 100_001) as i128;
+            let ry = (splitmix64(&mut st) % 100_001) as i128;
+            // Deliberately add some coordinate ties too
+            let x = Rat::new(if i % 31 == 0 { 50_000 } else { rx }, 1000).unwrap();
+            let y = Rat::new(if i % 37 == 0 { 50_000 } else { ry }, 1000).unwrap();
+            records.push(RecordInput {
+                id: format!("r_{}", i),
+                x,
+                y,
+                tags: vec![],
+            });
+        }
+        let idx = RegimeIndex::build(atlas, &records);
+
+        let mut raw_buf = Vec::new();
+        for qi in 0..100_usize {
+            let (qx, qy) = match qi {
+                0 => (Rat::ZERO, Rat::ZERO),
+                1 => (Rat::from_int(100), Rat::from_int(100)),
+                2 => (Rat::from_int(90), Rat::new(180, 7).unwrap()),
+                3 => (Rat::from_int(45), Rat::from_int(75)),
+                _ => {
+                    let rx = (splitmix64(&mut st) % 100_001) as i128;
+                    let ry = (splitmix64(&mut st) % 100_001) as i128;
+                    (Rat::new(rx, 1000).unwrap(), Rat::new(ry, 1000).unwrap())
+                }
+            };
+            let k = match qi % 3 {
+                0 => 1,
+                1 => 5,
+                _ => 20,
+            };
+            let r_idx = idx.locate_knn_raw(qx, qy, k, &mut raw_buf).unwrap();
+            assert_eq!(idx.locate_regime(qx, qy), Some(r_idx));
+
+            let qxf = qx.to_f64();
+            let qyf = qy.to_f64();
+            let mut bf: Vec<(f64, u32)> = idx.buckets[r_idx]
+                .record_indices
+                .iter()
+                .map(|&rec_idx| {
+                    let rec = &idx.records[rec_idx as usize];
+                    let dx = rec.xf - qxf;
+                    let dy = rec.yf - qyf;
+                    (dx * dx + dy * dy, rec_idx)
+                })
+                .collect();
+            bf.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            bf.truncate(k);
+
+            assert_eq!(raw_buf.len(), bf.len(), "qi={}", qi);
+            for (g, w) in raw_buf.iter().zip(bf.iter()) {
+                assert_eq!(g.0.to_bits(), w.0.to_bits(), "dist mismatch qi={}", qi);
+                assert_eq!(g.1, w.1, "id mismatch qi={}", qi);
+            }
+        }
+    }
+
+    #[test]
+    fn stats_report_matches_index_counts() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let records = vec![
+            RecordInput {
+                id: "a".to_string(),
+                x: Rat::from_int(10),
+                y: Rat::from_int(10),
+                tags: vec![],
+            },
+            RecordInput {
+                id: "b".to_string(),
+                x: Rat::from_int(95),
+                y: Rat::from_int(10),
+                tags: vec![],
+            },
+            RecordInput {
+                id: "oos".to_string(),
+                x: Rat::from_int(150),
+                y: Rat::from_int(10),
+                tags: vec![],
+            },
+        ];
+        let idx = RegimeIndex::build(atlas, &records);
+        let st = idx.stats();
+        assert_eq!(st.n_records, 3);
+        assert_eq!(st.in_domain_records, 2);
+        assert_eq!(st.outside_scope_records, 1);
+        assert_eq!(st.n_regimes, 6);
+        let sum_crowd: usize = st.regimes.iter().map(|r| r.crowd_k).sum();
+        assert_eq!(sum_crowd, 2);
+        for rs in &st.regimes {
+            assert!(rs.grid_dim >= 1);
+        }
+        let j = st.to_json();
+        assert_eq!(
+            j.as_obj().unwrap().get("kind").unwrap().as_str().unwrap(),
+            "stats"
+        );
+    }
+
+    #[test]
+    fn grid_cell_pruning_never_drops_closer_neighbor_on_ulp_seam() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let mut records = Vec::with_capacity(2400);
+        records.push(RecordInput {
+            id: "rec_0_closer".to_string(),
+            x: Rat::parse("62.5").unwrap(),
+            y: Rat::parse("75.1").unwrap(),
+            tags: vec![],
+        });
+        records.push(RecordInput {
+            id: "rec_1_farther".to_string(),
+            x: Rat::from_int(61),
+            y: Rat::parse("87.55993579437713").unwrap(),
+            tags: vec![],
+        });
+        for i in 2..2400 {
+            let x = Rat::from_int(80 + (i % 20) as i128);
+            let y = Rat::from_int(76 + ((i / 20) % 24) as i128);
+            records.push(RecordInput {
+                id: format!("pad_{}", i),
+                x,
+                y,
+                tags: vec![],
+            });
+        }
+        let idx = RegimeIndex::build(atlas, &records);
+        let qx = Rat::from_int(10);
+        let qy = Rat::parse("75.1").unwrap();
+        let rep = idx.locate(qx, qy, 1, None);
+        assert_eq!(rep.neighbors[0].id, "rec_0_closer");
+
+        let mut raw = Vec::new();
+        let r_idx = idx.locate_knn_raw(qx, qy, 1, &mut raw).unwrap();
+        assert_eq!(idx.buckets[r_idx].grid_n, 24);
+        assert_eq!(idx.ids.get(raw[0].1 as usize), "rec_0_closer");
+    }
+
+    #[test]
+    fn cliff_band_handles_shifted_large_coordinate_domain_exactly() {
+        use crate::atlas::Atlas2D;
+        let base: i128 = 1_000_000_000_000;
+        let raw = format!(
+            r#"{{
+  "schema": "graphula/v1",
+  "graph_id": "shifted-domain-test",
+  "axis_x": "x",
+  "axis_y": "y",
+  "regimes": [
+    {{
+      "index": 0,
+      "outputs": {{"verdict": {{"at_witness": {{"status": "determined", "sym": "LOW", "type": "sym"}}}}}},
+      "vertices": [
+        {{"x": "{0}", "y": "0"}},
+        {{"x": "{1}", "y": "0"}},
+        {{"x": "{1}", "y": "100"}},
+        {{"x": "{0}", "y": "100"}}
+      ]
+    }},
+    {{
+      "index": 1,
+      "outputs": {{"verdict": {{"at_witness": {{"status": "determined", "sym": "HIGH", "type": "sym"}}}}}},
+      "vertices": [
+        {{"x": "{1}", "y": "0"}},
+        {{"x": "{2}", "y": "0"}},
+        {{"x": "{2}", "y": "100"}},
+        {{"x": "{1}", "y": "100"}}
+      ]
+    }}
+  ],
+  "adjacencies": [
+    {{
+      "left_regime": 0,
+      "right_regime": 1,
+      "kind": "label_flip",
+      "edge": [{{"x": "{1}", "y": "0"}}, {{"x": "{1}", "y": "100"}}]
+    }}
+  ]
+}}"#,
+            base,
+            base + 50,
+            base + 100
+        );
+        let atlas = Atlas2D::from_json_str(&raw).unwrap();
+        let rec_in = RecordInput {
+            id: "just_inside".to_string(),
+            x: Rat::parse("1000000000054.99995").unwrap(),
+            y: Rat::from_int(50),
+            tags: vec![],
+        };
+        let rec_out = RecordInput {
+            id: "just_outside".to_string(),
+            x: Rat::parse("1000000000055.00005").unwrap(),
+            y: Rat::from_int(50),
+            tags: vec![],
+        };
+
+        let eps_in = Rat::new(499_999, 100_000).unwrap(); // 4.99999 >= 4.99995
+        let eps_out = Rat::new(250_001, 50_000).unwrap(); // 5.00002 < 5.00005
+
+        let idx_in = RegimeIndex::build(atlas.clone(), std::slice::from_ref(&rec_in));
+        let band_only_in = idx_in.cliff_band(eps_in, 10).unwrap();
+        assert_eq!(band_only_in.total_hits, 1);
+        assert_eq!(band_only_in.hits[0].id, "just_inside");
+
+        let idx_out = RegimeIndex::build(atlas.clone(), std::slice::from_ref(&rec_out));
+        let band_only_out = idx_out.cliff_band(eps_out, 10).unwrap();
+        assert_eq!(band_only_out.total_hits, 0);
+
+        let idx_both = RegimeIndex::build(atlas, &[rec_in, rec_out]);
+        let band_both_in = idx_both.cliff_band(eps_in, 10).unwrap();
+        assert_eq!(band_both_in.total_hits, 1);
+        assert_eq!(band_both_in.hits[0].id, "just_inside");
+        let band_both_out = idx_both.cliff_band(eps_out, 10).unwrap();
+        assert_eq!(band_both_out.total_hits, 1);
+        assert_eq!(band_both_out.hits[0].id, "just_inside");
     }
 }

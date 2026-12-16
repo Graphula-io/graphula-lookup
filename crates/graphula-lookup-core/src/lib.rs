@@ -11,9 +11,9 @@ pub use error::LookupError;
 pub use index::{
     parse_records_jsonl, run_benchmark, BenchReport, CliffBandHit, CliffBandReport,
     CliffThresholdOut, CounterfactualReport, LocateReport, NeighborMatch, PartialIntervalOut,
-    PartialReport, RecordInput, RegimeIndex, LOOKUP_SCHEMA_V1,
+    PartialReport, RecordInput, RegimeIndex, RegimeStatsOut, StatsReport, LOOKUP_SCHEMA_V1,
 };
 pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
-pub use rational::{BigInt, BigRat, BigUInt, Rat, I512, U512};
+pub use rational::{rat_to_string, BigInt, BigRat, BigUInt, Rat, I512, U512};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
