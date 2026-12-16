@@ -35,6 +35,30 @@ class TestGraphulaLookupPython(unittest.TestCase):
         self.assertEqual(cf["status"], "determined")
         self.assertTrue(cf["certified_target_regime"])
 
+        st = self.client.stats(ATLAS, records=RECORDS)
+        self.assertEqual(st["kind"], "stats")
+        self.assertEqual(st["n_regimes"], 6)
+        self.assertGreater(st["in_domain_records"], 0)
+
+    def test_persistent_session_and_error_recovery(self) -> None:
+        with self.client.open_session(ATLAS, records=RECORDS) as sess:
+            loc = sess.locate("95", "10", k=3)
+            self.assertEqual(loc["verdict"], "shed")
+            part = sess.partial("y", "80")
+            self.assertTrue(part["early_exit"])
+            cb = sess.cliff_band("5", limit=10)
+            self.assertGreater(cb["total_hits"], 0)
+            cf = sess.counterfactual("5", "5", "shed", k=3)
+            self.assertTrue(cf["certified_target_regime"])
+            st = sess.stats()
+            self.assertEqual(st["n_regimes"], 6)
+
+            with self.assertRaises(RuntimeError):
+                sess.locate("10", "10", k=-1)
+            # Worker remains alive after structured error response
+            ok_loc = sess.locate("10", "10", k=3)
+            self.assertEqual(ok_loc["verdict"], "healthy")
+
     def test_raw_float_rejected_fail_closed(self) -> None:
         with self.assertRaises(TypeError):
             self.client.locate(ATLAS, 12.5, "10")

@@ -21,6 +21,7 @@ fn usage() {
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
            graphula-lookup bench --atlas <atlas.json> --n-records <N> --n-queries <Q> [--eps <q>] [--json]",
         VERSION
@@ -491,8 +492,50 @@ fn handle_serve_line(
                 .map(|r| r.to_json())
                 .map_err(|e| e.to_string())
         }
+        "stats" => Ok(idx.stats().to_json()),
         other => Err(format!("line {}: unknown op '{}'", line_no + 1, other)),
     }
+}
+
+fn cmd_stats(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("stats requires --atlas")?;
+    let idx = load_index(&ap, records_path.as_deref())?;
+    let st = idx.stats();
+    if as_json {
+        println!("{}", st.to_json().to_json_string());
+    } else {
+        println!(
+            "stats ({}) — records={} in_domain={} outside_scope={} regimes={} cliffs={}",
+            st.graph_id,
+            st.n_records,
+            st.in_domain_records,
+            st.outside_scope_records,
+            st.n_regimes,
+            st.n_cliffs
+        );
+        for r in &st.regimes {
+            println!(
+                "  regime {} ({}) crowd_k={} grid={}x{} cliffs={}",
+                r.regime_id, r.verdict, r.crowd_k, r.grid_dim, r.grid_dim, r.cliff_edge_count
+            );
+        }
+    }
+    Ok(())
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -579,11 +622,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             rep.graph_id, rep.n_records, rep.n_queries, rep.n_regimes
         );
         println!(
-            "  build={:.2} ms  locate={:.2} us (p99={:.2} us)  knn5={:.2} us (cliff_violations={})",
+            "  build={:.2} ms  locate={:.2} us (p99={:.2} us)  knn5={:.2} us (raw={:.2} us, cliff_violations={})",
             rep.build_ms,
             rep.locate_avg_us,
             rep.locate_p99_us,
             rep.neighbors_k5_avg_us,
+            rep.neighbors_k5_raw_avg_us,
             rep.cliff_violations
         );
         println!(
@@ -613,6 +657,7 @@ fn main() {
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
+        "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "-h" | "--help" | "help" => {

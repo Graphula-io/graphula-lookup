@@ -134,6 +134,7 @@ type BenchReport struct {
 	LocateP50Us           float64 `json:"locate_p50_us"`
 	LocateP99Us           float64 `json:"locate_p99_us"`
 	NeighborsK5AvgUs      float64 `json:"neighbors_k5_avg_us"`
+	NeighborsK5RawAvgUs   float64 `json:"neighbors_k5_raw_avg_us"`
 	CliffViolations       int     `json:"cliff_violations"`
 	PartialAvgUs          float64 `json:"partial_avg_us"`
 	PartialEarlyExitRate  float64 `json:"partial_early_exit_rate"`
@@ -142,6 +143,36 @@ type BenchReport struct {
 	CliffBandAvgUs        float64 `json:"cliff_band_avg_us"`
 	CliffBandHits         int     `json:"cliff_band_hits"`
 	CounterfactualAvgUs   float64 `json:"counterfactual_avg_us"`
+}
+
+type RegimeStats struct {
+	RegimeID       int    `json:"regime_id"`
+	Verdict        string `json:"verdict"`
+	CrowdK         int    `json:"crowd_k"`
+	GridDim        int    `json:"grid_dim"`
+	CliffEdgeCount int    `json:"cliff_edge_count"`
+	XMin           string `json:"x_min"`
+	XMax           string `json:"x_max"`
+	YMin           string `json:"y_min"`
+	YMax           string `json:"y_max"`
+}
+
+type StatsReport struct {
+	Schema              string        `json:"schema"`
+	Kind                string        `json:"kind"`
+	GraphID             string        `json:"graph_id"`
+	AxisX               string        `json:"axis_x"`
+	AxisY               string        `json:"axis_y"`
+	XMin                string        `json:"x_min"`
+	XMax                string        `json:"x_max"`
+	YMin                string        `json:"y_min"`
+	YMax                string        `json:"y_max"`
+	NRecords            int           `json:"n_records"`
+	InDomainRecords     int           `json:"in_domain_records"`
+	OutsideScopeRecords int           `json:"outside_scope_records"`
+	NRegimes            int           `json:"n_regimes"`
+	NCliffs             int           `json:"n_cliffs"`
+	Regimes             []RegimeStats `json:"regimes"`
 }
 
 func (c *Client) runJSON(args []string, dst any) error {
@@ -217,6 +248,18 @@ func (c *Client) Bench(atlasPath string, nRecords, nQueries int, eps string) (*B
 		"--eps", eps, "--json",
 	}
 	var rep BenchReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Stats(atlasPath, recordsPath string) (*StatsReport, error) {
+	args := []string{"stats", "--atlas", atlasPath, "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	var rep StatsReport
 	if err := c.runJSON(args, &rep); err != nil {
 		return nil, err
 	}
@@ -342,6 +385,33 @@ func (s *Session) Partial(knownAxis, val string) (*PartialReport, error) {
 	req := map[string]any{"op": "partial"}
 	req[knownAxis] = val
 	var rep PartialReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) CliffBand(eps string, limit int) (*CliffBandReport, error) {
+	req := map[string]any{"op": "cliff_band", "eps": eps, "limit": limit}
+	var rep CliffBandReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) Counterfactual(x, y, target string, k int) (*CounterfactualReport, error) {
+	req := map[string]any{"op": "counterfactual", "x": x, "y": y, "target": target, "k": k}
+	var rep CounterfactualReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) Stats() (*StatsReport, error) {
+	req := map[string]any{"op": "stats"}
+	var rep StatsReport
 	if err := s.call(req, &rep); err != nil {
 		return nil, err
 	}

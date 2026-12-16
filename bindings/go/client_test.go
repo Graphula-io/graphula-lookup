@@ -79,8 +79,25 @@ func TestLocatePartialCliffBandCounterfactualAndSession(t *testing.T) {
 	if !spart.EarlyExit || *spart.Verdict != "shed" {
 		t.Fatalf("unexpected session partial: %+v", spart)
 	}
+	scb, err := sess.CliffBand("5", 10)
+	if err != nil || scb.TotalHits == 0 {
+		t.Fatalf("Session.CliffBand failed: cb=%+v err=%v", scb, err)
+	}
+	scf, err := sess.Counterfactual("5", "5", "shed", 3)
+	if err != nil || !scf.CertifiedTargetRegime {
+		t.Fatalf("Session.Counterfactual failed: cf=%+v err=%v", scf, err)
+	}
+	sst, err := sess.Stats()
+	if err != nil || sst.Kind != "stats" || sst.NRegimes != 6 {
+		t.Fatalf("Session.Stats failed: st=%+v err=%v", sst, err)
+	}
 	if err := sess.Close(); err != nil {
 		t.Fatalf("Session.Close failed: %v", err)
+	}
+
+	st, err := c.Stats(atlas, records)
+	if err != nil || st.NRegimes != 6 || st.InDomainRecords == 0 {
+		t.Fatalf("Client.Stats failed: st=%+v err=%v", st, err)
 	}
 
 	// Fail-closed negative check: out-of-scope query returns outsideScope
