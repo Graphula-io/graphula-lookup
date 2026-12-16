@@ -154,3 +154,70 @@ func TestSessionErrorRecoveryAndRace(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionBatchOpsAndAtomicReload(t *testing.T) {
+	c := NewClient("")
+	tieredAtlas := fixturePath("tiered-slo-atlas2d.json")
+	obliqueAtlas := fixturePath("oblique-risk-atlas2d.json")
+	records := fixturePath("sample-records.jsonl")
+
+	sess, err := c.OpenSession(tieredAtlas, records)
+	if err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	k1 := 1
+	bl, err := sess.BatchLocate([]BatchLocateQuery{
+		{X: "10", Y: "10"},
+		{X: "95", Y: "10", K: &k1},
+		{X: "150", Y: "50"},
+	}, 3)
+	if err != nil {
+		t.Fatalf("BatchLocate failed: %v", err)
+	}
+	if bl.Kind != "batch_locate" || bl.Count != 3 || len(bl.Results) != 3 {
+		t.Fatalf("unexpected batch_locate envelope: %+v", bl)
+	}
+	if *bl.Results[0].Verdict != "healthy" || *bl.Results[1].Verdict != "shed" || len(bl.Results[1].Neighbors) > 1 || bl.Results[2].Status != "outsideScope" {
+		t.Fatalf("unexpected batch_locate results: %+v", bl.Results)
+	}
+
+	bp, err := sess.BatchPartial([]BatchPartialQuery{
+		{Axis: "y", Val: "80"},
+		{Axis: "x", Val: "50"},
+	})
+	if err != nil {
+		t.Fatalf("BatchPartial failed: %v", err)
+	}
+	if bp.Kind != "batch_partial" || bp.Count != 2 || !bp.Results[0].EarlyExit || *bp.Results[0].Verdict != "shed" || bp.Results[1].EarlyExit {
+		t.Fatalf("unexpected batch_partial results: %+v", bp)
+	}
+
+	// Failed reload must leave prior live index intact
+	if _, err := sess.Reload(fixturePath("missing-atlas.json"), ""); err == nil || !strings.Contains(err.Error(), "failed to read atlas") {
+		t.Fatalf("expected missing-atlas reload error, got: %v", err)
+	}
+	stillAlive, err := sess.Stats()
+	if err != nil || stillAlive.NRegimes != 6 || stillAlive.InDomainRecords == 0 {
+		t.Fatalf("expected original 6-regime index to stay alive after failed reload: st=%+v err=%v", stillAlive, err)
+	}
+
+	// Valid reload onto oblique-risk atlas with empty records swaps atomically
+	reloaded, err := sess.Reload(obliqueAtlas, "")
+	if err != nil {
+		t.Fatalf("Reload to oblique-risk failed: %v", err)
+	}
+	if reloaded.Kind != "reload" || reloaded.Status != "ok" || reloaded.Stats.NRegimes != 3 || reloaded.Stats.NRecords != 0 {
+		t.Fatalf("unexpected reload report: %+v", reloaded)
+	}
+
+	// Subsequent queries see the newly reloaded oblique atlas
+	reloc, err := sess.Locate("50", "50", 2, "")
+	if err != nil || reloc.Status != "determined" {
+		t.Fatalf("expected determined locate after reload, got loc=%+v err=%v", reloc, err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+}

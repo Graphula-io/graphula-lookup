@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
 
+_UNSET = object()
+
+
 def _exact_str(val: Any) -> str:
     if isinstance(val, bool):
         raise TypeError("boolean is not an exact rational scalar")
@@ -105,6 +108,41 @@ class GraphulaLookupSession:
 
     def stats(self) -> Dict[str, Any]:
         return self._call({"op": "stats"})
+
+    def batch_locate(self, queries: Sequence[Dict[str, Any]], default_k: int = 5) -> Dict[str, Any]:
+        wire: list[Dict[str, Any]] = []
+        for q in queries:
+            item: Dict[str, Any] = {"x": _exact_str(q["x"]), "y": _exact_str(q["y"])}
+            if q.get("k") is not None:
+                item["k"] = int(q["k"])
+            if q.get("tag"):
+                item["tag"] = str(q["tag"])
+            wire.append(item)
+        return self._call({"op": "batch_locate", "k": int(default_k), "queries": wire})
+
+    def batch_partial(self, queries: Sequence[tuple[str, Any]]) -> Dict[str, Any]:
+        wire: list[Dict[str, Any]] = []
+        for axis, val in queries:
+            if axis not in ("x", "y"):
+                raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
+            wire.append({axis: _exact_str(val)})
+        return self._call({"op": "batch_partial", "queries": wire})
+
+    def reload(
+        self,
+        atlas: Optional[str | Path] = None,
+        records: Any = _UNSET,
+    ) -> Dict[str, Any]:
+        """Atomically reload atlas and/or records inside the live worker.
+
+        Pass `records=None` (or `""`) to clear records; omit `records` to reuse the current path.
+        """
+        req: Dict[str, Any] = {"op": "reload"}
+        if atlas is not None:
+            req["atlas"] = str(atlas)
+        if records is not _UNSET:
+            req["records"] = None if records in (None, "") else str(records)
+        return self._call(req)
 
     def _close_pipes_and_wait(self) -> tuple[str, int]:
         if self._closed:

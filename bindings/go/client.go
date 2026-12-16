@@ -175,6 +175,39 @@ type StatsReport struct {
 	Regimes             []RegimeStats `json:"regimes"`
 }
 
+type BatchLocateQuery struct {
+	X   string `json:"x"`
+	Y   string `json:"y"`
+	K   *int   `json:"k,omitempty"`
+	Tag string `json:"tag,omitempty"`
+}
+
+type BatchLocateReport struct {
+	Schema  string         `json:"schema"`
+	Kind    string         `json:"kind"`
+	Count   int            `json:"count"`
+	Results []LocateReport `json:"results"`
+}
+
+type BatchPartialQuery struct {
+	Axis string
+	Val  string
+}
+
+type BatchPartialReport struct {
+	Schema  string          `json:"schema"`
+	Kind    string          `json:"kind"`
+	Count   int             `json:"count"`
+	Results []PartialReport `json:"results"`
+}
+
+type ReloadReport struct {
+	Schema string      `json:"schema"`
+	Kind   string      `json:"kind"`
+	Status string      `json:"status"`
+	Stats  StatsReport `json:"stats"`
+}
+
 func (c *Client) runJSON(args []string, dst any) error {
 	cmd := exec.Command(c.Bin, args...)
 	var stdout, stderr bytes.Buffer
@@ -412,6 +445,51 @@ func (s *Session) Counterfactual(x, y, target string, k int) (*CounterfactualRep
 func (s *Session) Stats() (*StatsReport, error) {
 	req := map[string]any{"op": "stats"}
 	var rep StatsReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) BatchLocate(queries []BatchLocateQuery, defaultK int) (*BatchLocateReport, error) {
+	req := map[string]any{"op": "batch_locate", "k": defaultK, "queries": queries}
+	var rep BatchLocateReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) BatchPartial(queries []BatchPartialQuery) (*BatchPartialReport, error) {
+	wire := make([]map[string]any, len(queries))
+	for i, q := range queries {
+		if q.Axis != "x" && q.Axis != "y" {
+			return nil, fmt.Errorf("queries[%d].Axis must be \"x\" or \"y\", got %q", i, q.Axis)
+		}
+		wire[i] = map[string]any{q.Axis: q.Val}
+	}
+	req := map[string]any{"op": "batch_partial", "queries": wire}
+	var rep BatchPartialReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+// Reload atomically replaces the worker index. An empty atlasPath reuses the
+// current atlas; an empty recordsPath clears records (passing JSON null). On any
+// error the prior live index stays active.
+func (s *Session) Reload(atlasPath, recordsPath string) (*ReloadReport, error) {
+	req := map[string]any{"op": "reload"}
+	if atlasPath != "" {
+		req["atlas"] = atlasPath
+	}
+	if recordsPath == "" {
+		req["records"] = nil
+	} else {
+		req["records"] = recordsPath
+	}
+	var rep ReloadReport
 	if err := s.call(req, &rep); err != nil {
 		return nil, err
 	}

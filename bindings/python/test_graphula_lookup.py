@@ -59,6 +59,33 @@ class TestGraphulaLookupPython(unittest.TestCase):
             ok_loc = sess.locate("10", "10", k=3)
             self.assertEqual(ok_loc["verdict"], "healthy")
 
+            bl = sess.batch_locate(
+                [{"x": "10", "y": "10"}, {"x": "95", "y": "10", "k": 1}, {"x": "150", "y": "50"}],
+                default_k=3,
+            )
+            self.assertEqual(bl["kind"], "batch_locate")
+            self.assertEqual(bl["count"], 3)
+            self.assertEqual(bl["results"][0]["verdict"], "healthy")
+            self.assertEqual(bl["results"][1]["verdict"], "shed")
+            self.assertEqual(bl["results"][2]["status"], "outsideScope")
+
+            bp = sess.batch_partial([("y", "80"), ("x", "50")])
+            self.assertEqual(bp["count"], 2)
+            self.assertTrue(bp["results"][0]["early_exit"])
+            self.assertFalse(bp["results"][1]["early_exit"])
+
+            with self.assertRaises(TypeError):
+                sess.batch_locate([{"x": 12.5, "y": "10"}])
+
+            with self.assertRaises(RuntimeError):
+                sess.reload(atlas=ROOT / "fixtures" / "missing-atlas.json", records=None)
+            self.assertEqual(sess.stats()["n_regimes"], 6)
+
+            rel = sess.reload(atlas=ROOT / "fixtures" / "oblique-risk-atlas2d.json", records=None)
+            self.assertEqual(rel["status"], "ok")
+            self.assertEqual(rel["stats"]["n_regimes"], 3)
+            self.assertEqual(rel["stats"]["n_records"], 0)
+
     def test_raw_float_rejected_fail_closed(self) -> None:
         with self.assertRaises(TypeError):
             self.client.locate(ATLAS, 12.5, "10")

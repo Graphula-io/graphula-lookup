@@ -370,6 +370,8 @@ fn cmd_counterfactual(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_BATCH_QUERIES: usize = 100_000;
+
 fn json_as_usize(v: &JsonValue, field: &str) -> Result<usize, String> {
     let raw = v.as_i128().map_err(|e| format!("{}: {}", field, e))?;
     usize::try_from(raw).map_err(|_| format!("{} integer {} out of valid usize range", field, raw))
@@ -387,8 +389,63 @@ fn serve_error_json(msg: &str) -> JsonValue {
     JsonValue::Object(m)
 }
 
+fn parse_locate_obj(
+    obj: &BTreeMap<String, JsonValue>,
+    default_k: usize,
+) -> Result<(Rat, Rat, usize, Option<&str>), String> {
+    let x = obj
+        .get("x")
+        .ok_or("locate missing 'x'")?
+        .as_exact_rat()
+        .map_err(|e| e.to_string())?;
+    let y = obj
+        .get("y")
+        .ok_or("locate missing 'y'")?
+        .as_exact_rat()
+        .map_err(|e| e.to_string())?;
+    let k = obj
+        .get("k")
+        .and_then(|v| match v {
+            JsonValue::Null => None,
+            other => Some(other),
+        })
+        .map(|v| json_as_usize(v, "k"))
+        .transpose()?
+        .unwrap_or(default_k);
+    let tag = obj
+        .get("tag")
+        .and_then(|v| match v {
+            JsonValue::Null => None,
+            other => Some(other.as_str()),
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    Ok((x, y, k, tag))
+}
+
+fn parse_partial_obj(
+    obj: &BTreeMap<String, JsonValue>,
+    ctx: &str,
+) -> Result<(PartialAxis, Rat), String> {
+    let x_opt = obj.get("x").filter(|v| !matches!(v, JsonValue::Null));
+    let y_opt = obj.get("y").filter(|v| !matches!(v, JsonValue::Null));
+    match (x_opt, y_opt) {
+        (Some(xv), None) => Ok((
+            PartialAxis::X,
+            xv.as_exact_rat().map_err(|e| e.to_string())?,
+        )),
+        (None, Some(yv)) => Ok((
+            PartialAxis::Y,
+            yv.as_exact_rat().map_err(|e| e.to_string())?,
+        )),
+        _ => Err(format!("{}: partial needs exactly one of 'x' or 'y'", ctx)),
+    }
+}
+
 fn handle_serve_line(
-    idx: &RegimeIndex,
+    idx: &mut RegimeIndex,
+    atlas_path: &mut String,
+    records_path: &mut Option<String>,
     line_no: usize,
     trimmed: &str,
 ) -> Result<JsonValue, String> {
@@ -404,53 +461,104 @@ fn handle_serve_line(
 
     match op {
         "locate" => {
-            let x = obj
-                .get("x")
-                .ok_or("locate missing 'x'")?
-                .as_exact_rat()
-                .map_err(|e| e.to_string())?;
-            let y = obj
-                .get("y")
-                .ok_or("locate missing 'y'")?
-                .as_exact_rat()
-                .map_err(|e| e.to_string())?;
-            let k = obj
+            let (x, y, k, tag) = parse_locate_obj(obj, 5)?;
+            Ok(idx.locate(x, y, k, tag).to_json())
+        }
+        "batch_locate" => {
+            let default_k = obj
                 .get("k")
+                .and_then(|v| match v {
+                    JsonValue::Null => None,
+                    other => Some(other),
+                })
                 .map(|v| json_as_usize(v, "k"))
                 .transpose()?
                 .unwrap_or(5);
-            let tag = obj
-                .get("tag")
-                .and_then(|v| match v {
-                    JsonValue::Null => None,
-                    other => Some(other.as_str()),
-                })
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            Ok(idx.locate(x, y, k, tag).to_json())
+            let queries = obj
+                .get("queries")
+                .ok_or("batch_locate missing 'queries'")?
+                .as_arr()
+                .map_err(|e| format!("batch_locate 'queries': {}", e))?;
+            if queries.len() > MAX_BATCH_QUERIES {
+                return Err(format!(
+                    "batch_locate exceeds MAX_BATCH_QUERIES ({} > {})",
+                    queries.len(),
+                    MAX_BATCH_QUERIES
+                ));
+            }
+            let mut parsed = Vec::with_capacity(queries.len());
+            for (qi, qv) in queries.iter().enumerate() {
+                let qobj = qv
+                    .as_obj()
+                    .map_err(|e| format!("batch_locate queries[{}]: {}", qi, e))?;
+                let params = parse_locate_obj(qobj, default_k)
+                    .map_err(|e| format!("batch_locate queries[{}]: {}", qi, e))?;
+                parsed.push(params);
+            }
+            let results: Vec<JsonValue> = parsed
+                .into_iter()
+                .map(|(x, y, k, tag)| idx.locate(x, y, k, tag).to_json())
+                .collect();
+            let mut m = BTreeMap::new();
+            m.insert(
+                "schema".to_string(),
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+            );
+            m.insert(
+                "kind".to_string(),
+                JsonValue::Str("batch_locate".to_string()),
+            );
+            m.insert("count".to_string(), JsonValue::Int(results.len() as i128));
+            m.insert("results".to_string(), JsonValue::Array(results));
+            Ok(JsonValue::Object(m))
         }
         "partial" => {
-            let x_opt = obj.get("x").filter(|v| !matches!(v, JsonValue::Null));
-            let y_opt = obj.get("y").filter(|v| !matches!(v, JsonValue::Null));
-            let (axis, val) = match (x_opt, y_opt) {
-                (Some(xv), None) => (
-                    PartialAxis::X,
-                    xv.as_exact_rat().map_err(|e| e.to_string())?,
-                ),
-                (None, Some(yv)) => (
-                    PartialAxis::Y,
-                    yv.as_exact_rat().map_err(|e| e.to_string())?,
-                ),
-                _ => {
-                    return Err(format!(
-                        "line {}: partial needs exactly one of 'x' or 'y'",
-                        line_no + 1
-                    ))
-                }
-            };
+            let ctx = format!("line {}", line_no + 1);
+            let (axis, val) = parse_partial_obj(obj, &ctx)?;
             idx.partial(axis, val)
                 .map(|r| r.to_json())
                 .map_err(|e| e.to_string())
+        }
+        "batch_partial" => {
+            let queries = obj
+                .get("queries")
+                .ok_or("batch_partial missing 'queries'")?
+                .as_arr()
+                .map_err(|e| format!("batch_partial 'queries': {}", e))?;
+            if queries.len() > MAX_BATCH_QUERIES {
+                return Err(format!(
+                    "batch_partial exceeds MAX_BATCH_QUERIES ({} > {})",
+                    queries.len(),
+                    MAX_BATCH_QUERIES
+                ));
+            }
+            let mut parsed = Vec::with_capacity(queries.len());
+            for (qi, qv) in queries.iter().enumerate() {
+                let qobj = qv
+                    .as_obj()
+                    .map_err(|e| format!("batch_partial queries[{}]: {}", qi, e))?;
+                let ctx = format!("batch_partial queries[{}]", qi);
+                parsed.push(parse_partial_obj(qobj, &ctx)?);
+            }
+            let mut results = Vec::with_capacity(parsed.len());
+            for (qi, (axis, val)) in parsed.into_iter().enumerate() {
+                let rep = idx
+                    .partial(axis, val)
+                    .map_err(|e| format!("batch_partial queries[{}]: {}", qi, e))?;
+                results.push(rep.to_json());
+            }
+            let mut m = BTreeMap::new();
+            m.insert(
+                "schema".to_string(),
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+            );
+            m.insert(
+                "kind".to_string(),
+                JsonValue::Str("batch_partial".to_string()),
+            );
+            m.insert("count".to_string(), JsonValue::Int(results.len() as i128));
+            m.insert("results".to_string(), JsonValue::Array(results));
+            Ok(JsonValue::Object(m))
         }
         "cliff_band" => {
             let eps = obj
@@ -493,6 +601,41 @@ fn handle_serve_line(
                 .map_err(|e| e.to_string())
         }
         "stats" => Ok(idx.stats().to_json()),
+        "reload" => {
+            let next_atlas = match obj.get("atlas") {
+                None | Some(JsonValue::Null) => atlas_path.clone(),
+                Some(v) => v
+                    .as_str()
+                    .map_err(|e| format!("reload 'atlas': {}", e))?
+                    .to_string(),
+            };
+            let next_records = match obj.get("records") {
+                None => records_path.clone(),
+                Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().map_err(|e| format!("reload 'records': {}", e))?;
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                }
+            };
+            let new_idx = load_index(&next_atlas, next_records.as_deref())?;
+            let stats_json = new_idx.stats().to_json();
+            *idx = new_idx;
+            *atlas_path = next_atlas;
+            *records_path = next_records;
+            let mut m = BTreeMap::new();
+            m.insert(
+                "schema".to_string(),
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+            );
+            m.insert("kind".to_string(), JsonValue::Str("reload".to_string()));
+            m.insert("status".to_string(), JsonValue::Str("ok".to_string()));
+            m.insert("stats".to_string(), stats_json);
+            Ok(JsonValue::Object(m))
+        }
         other => Err(format!("line {}: unknown op '{}'", line_no + 1, other)),
     }
 }
@@ -556,8 +699,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if !jsonl {
         return Err("serve requires --jsonl".to_string());
     }
-    let ap = atlas_path.ok_or("serve requires --atlas")?;
-    let idx = load_index(&ap, records_path.as_deref())?;
+    let mut ap = atlas_path.ok_or("serve requires --atlas")?;
+    let mut rp = records_path;
+    let mut idx = load_index(&ap, rp.as_deref())?;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -568,7 +712,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let resp_json = match handle_serve_line(&idx, line_no, trimmed) {
+        let resp_json = match handle_serve_line(&mut idx, &mut ap, &mut rp, line_no, trimmed) {
             Ok(resp) => resp,
             Err(err_msg) => serve_error_json(&err_msg),
         };
