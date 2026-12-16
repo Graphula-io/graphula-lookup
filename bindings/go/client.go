@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -208,6 +209,115 @@ type ReloadReport struct {
 	Stats  StatsReport `json:"stats"`
 }
 
+type FlippedRecord struct {
+	ID           string   `json:"id"`
+	X            string   `json:"x"`
+	Y            string   `json:"y"`
+	OldRegimeID  int      `json:"old_regime_id"`
+	NewRegimeID  int      `json:"new_regime_id"`
+	OldVerdict   string   `json:"old_verdict"`
+	NewVerdict   string   `json:"new_verdict"`
+	OldCliffDist *float64 `json:"old_cliff_dist"`
+	NewCliffDist *float64 `json:"new_cliff_dist"`
+}
+
+type FragileRecord struct {
+	ID            string   `json:"id"`
+	X             string   `json:"x"`
+	Y             string   `json:"y"`
+	RegimeID      int      `json:"regime_id"`
+	Verdict       string   `json:"verdict"`
+	TargetVerdict string   `json:"target_verdict"`
+	OldCliffDist  *float64 `json:"old_cliff_dist"`
+	NewCliffDist  *float64 `json:"new_cliff_dist"`
+}
+
+type AtlasDiffReport struct {
+	Schema              string          `json:"schema"`
+	Kind                string          `json:"kind"`
+	OldGraphID          string          `json:"old_graph_id"`
+	NewGraphID          string          `json:"new_graph_id"`
+	Eps                 string          `json:"eps"`
+	NRecords            int             `json:"n_records"`
+	FlippedCount        int             `json:"flipped_count"`
+	FlipRate            float64         `json:"flip_rate"`
+	UnchangedCount      int             `json:"unchanged_count"`
+	EnteredDomainCount  int             `json:"entered_domain_count"`
+	ExitedDomainCount   int             `json:"exited_domain_count"`
+	OutsideBothCount    int             `json:"outside_both_count"`
+	NewlyNearCliffCount int             `json:"newly_near_cliff_count"`
+	LeftCliffBandCount  int             `json:"left_cliff_band_count"`
+	StillNearCliffCount int             `json:"still_near_cliff_count"`
+	TransitionMatrix    map[string]int  `json:"transition_matrix"`
+	FlippedSample       []FlippedRecord `json:"flipped_sample"`
+	NewlyFragileSample  []FragileRecord `json:"newly_fragile_sample"`
+}
+
+type MultiSliceResult struct {
+	SliceID          string   `json:"slice_id"`
+	AxisX            string   `json:"axis_x"`
+	AxisY            string   `json:"axis_y"`
+	Status           string   `json:"status"`
+	EarlyExit        bool     `json:"early_exit"`
+	RegimeID         *int     `json:"regime_id"`
+	Verdict          *string  `json:"verdict"`
+	PossibleVerdicts []string `json:"possible_verdicts"`
+	MissingAxes      []string `json:"missing_axes"`
+}
+
+type MultiNeighborMatch struct {
+	ID          string            `json:"id"`
+	Axes        map[string]string `json:"axes"`
+	Verdict     *string           `json:"verdict"`
+	RegimeTuple map[string]int    `json:"regime_tuple"`
+	DistL2      float64           `json:"dist_l2"`
+}
+
+type MultiLocateReport struct {
+	Schema               string               `json:"schema"`
+	Kind                 string               `json:"kind"`
+	MultiID              string               `json:"multi_id"`
+	CombineMode          string               `json:"combine_mode"`
+	Status               string               `json:"status"`
+	EarlyExit            bool                 `json:"early_exit"`
+	Verdict              *string              `json:"verdict"`
+	PossibleVerdicts     []string             `json:"possible_verdicts"`
+	ActiveSlices         int                  `json:"active_slices"`
+	MissingAxes          []string             `json:"missing_axes"`
+	MissingCircumstances []string             `json:"missing_circumstances"`
+	CrowdKJoint          int                  `json:"crowd_k_joint"`
+	CliffViolations      int                  `json:"cliff_violations"`
+	Slices               []MultiSliceResult   `json:"slices"`
+	Neighbors            []MultiNeighborMatch `json:"neighbors"`
+}
+
+type BoundaryMiningItem struct {
+	Schema                  string            `json:"schema"`
+	ID                      string            `json:"id"`
+	Params                  map[string]string `json:"params"`
+	RegimeID                int               `json:"regime_id"`
+	Verdict                 string            `json:"verdict"`
+	TargetVerdict           string            `json:"target_verdict"`
+	CliffDist               float64           `json:"cliff_dist"`
+	CertifiedTargetRegime   bool              `json:"certified_target_regime"`
+	CounterfactualParams    map[string]string `json:"counterfactual_params"`
+	L2Dist                  *float64          `json:"l2_dist"`
+	L1Dist                  *float64          `json:"l1_dist"`
+	SameRegimeNeighborIDs   []string          `json:"same_regime_neighbor_ids"`
+	TargetRegimeNeighborIDs []string          `json:"target_regime_neighbor_ids"`
+}
+
+type BoundaryMiningReport struct {
+	Schema         string               `json:"schema"`
+	Kind           string               `json:"kind"`
+	GraphID        string               `json:"graph_id"`
+	Eps            string               `json:"eps"`
+	TotalBandHits  int                  `json:"total_band_hits"`
+	MinedCount     int                  `json:"mined_count"`
+	CertifiedCount int                  `json:"certified_count"`
+	Items          []BoundaryMiningItem `json:"items"`
+}
+
 func (c *Client) runJSON(args []string, dst any) error {
 	cmd := exec.Command(c.Bin, args...)
 	var stdout, stderr bytes.Buffer
@@ -293,6 +403,86 @@ func (c *Client) Stats(atlasPath, recordsPath string) (*StatsReport, error) {
 		args = append(args, "--records", recordsPath)
 	}
 	var rep StatsReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func appendSortedKVFlags(args []string, flag string, kv map[string]string) []string {
+	if len(kv) == 0 {
+		return args
+	}
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, flag, fmt.Sprintf("%s=%s", k, kv[k]))
+	}
+	return args
+}
+
+func (c *Client) DiffAtlas(oldAtlasPath, newAtlasPath, recordsPath, eps string, limit int, outHTML string) (*AtlasDiffReport, error) {
+	args := []string{
+		"diff-atlas",
+		"--old-atlas", oldAtlasPath,
+		"--new-atlas", newAtlasPath,
+		"--records", recordsPath,
+		"--eps", eps,
+		"--limit", fmt.Sprintf("%d", limit),
+		"--json",
+	}
+	if outHTML != "" {
+		args = append(args, "--out-html", outHTML)
+	}
+	var rep AtlasDiffReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) MultiLocate(manifestPath, recordsPath string, axes, circumstances map[string]string, k int) (*MultiLocateReport, error) {
+	args := []string{"multi-locate", "--manifest", manifestPath, "--k", fmt.Sprintf("%d", k), "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	args = appendSortedKVFlags(args, "--axis", axes)
+	args = appendSortedKVFlags(args, "--circumstance", circumstances)
+	var rep MultiLocateReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) MultiPartial(manifestPath string, axes, circumstances map[string]string) (*MultiLocateReport, error) {
+	args := []string{"multi-partial", "--manifest", manifestPath, "--json"}
+	args = appendSortedKVFlags(args, "--axis", axes)
+	args = appendSortedKVFlags(args, "--circumstance", circumstances)
+	var rep MultiLocateReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) MineBoundary(atlasPath, recordsPath, eps string, limit int, target string, k int) (*BoundaryMiningReport, error) {
+	args := []string{
+		"mine-boundary",
+		"--atlas", atlasPath,
+		"--records", recordsPath,
+		"--eps", eps,
+		"--limit", fmt.Sprintf("%d", limit),
+		"--k", fmt.Sprintf("%d", k),
+		"--json",
+	}
+	if target != "" {
+		args = append(args, "--target", target)
+	}
+	var rep BoundaryMiningReport
 	if err := c.runJSON(args, &rep); err != nil {
 		return nil, err
 	}

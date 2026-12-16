@@ -117,6 +117,12 @@ class TestGraphulaLookupPython(unittest.TestCase):
             st_ffi = native.stats()
             self.assertEqual(st_ffi, st_cli)
 
+            mb_cli = self.client.mine_boundary(ATLAS, RECORDS, eps="5", limit=5, k=2)
+            mb_ffi = native.mine_boundary("5", limit=5, k=2)
+            self.assertEqual(mb_ffi, mb_cli)
+            self.assertGreater(mb_ffi["mined_count"], 0)
+            self.assertEqual(mb_ffi["certified_count"], mb_ffi["mined_count"])
+
             self.assertEqual(native.locate_regime_rat(52, 1, 174, 7), 3)
             self.assertIsNone(native.locate_regime_rat(150, 1, 10, 1))
             rid, nbrs = native.locate_knn_raw_rat(10, 1, 10, 1, k=3)
@@ -155,6 +161,42 @@ class TestGraphulaLookupPython(unittest.TestCase):
             NativeRegimeIndex.from_rational_arrays(
                 ATLAS.read_bytes(), [10], [0], [10], [1]
             )
+
+    def test_m2_diff_multi_and_raw_float_fail_closed(self) -> None:
+        v2 = ROOT / "fixtures" / "tiered-slo-v2-atlas2d.json"
+        diff = self.client.diff_atlas(ATLAS, v2, RECORDS, eps="5", limit=10)
+        self.assertEqual(diff["kind"], "diff_atlas")
+        self.assertGreater(diff["flipped_count"], 0)
+
+        manifest = ROOT / "fixtures" / "multi-4d-fleet.json"
+        multi_recs = ROOT / "fixtures" / "multi-4d-records.jsonl"
+        ml = self.client.multi_locate(
+            manifest,
+            axes={
+                "load_pct": "11",
+                "error_rate_bps": "11",
+                "queue_depth": "11",
+                "retry_rate_bps": "11",
+            },
+            circumstances={"service_tier": "standard"},
+            records=multi_recs,
+            k=3,
+        )
+        self.assertEqual(ml["status"], "determined")
+        self.assertEqual(ml["verdict"], "healthy")
+        self.assertEqual(ml["cliff_violations"], 0)
+
+        mp = self.client.multi_partial(
+            manifest,
+            axes={"error_rate_bps": "80"},
+            circumstances={"service_tier": "standard"},
+        )
+        self.assertEqual(mp["status"], "determined")
+        self.assertTrue(mp["early_exit"])
+        self.assertEqual(mp["verdict"], "shed")
+
+        with self.assertRaises(TypeError):
+            self.client.multi_partial(manifest, axes={"error_rate_bps": 80.5})
 
 
 if __name__ == "__main__":

@@ -335,6 +335,17 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     lib.gl_index_stats_json.argtypes = [ctypes.c_void_p]
     lib.gl_index_stats_json.restype = ctypes.c_void_p
 
+    lib.gl_index_mine_boundary_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_mine_boundary_json.restype = ctypes.c_void_p
+
     _FFI_LIB_CACHE[resolved] = lib
     return lib
 
@@ -582,6 +593,20 @@ class NativeRegimeIndex:
         h = self._require_handle()
         return self._take_json(self._lib.gl_index_stats_json(h))
 
+    def mine_boundary(
+        self,
+        eps: Any,
+        limit: int = 20,
+        target: Optional[str] = None,
+        k: int = 3,
+    ) -> Dict[str, Any]:
+        h = self._require_handle()
+        eb, el = _bytes_view(_exact_str(eps).encode("utf-8"))
+        tb, tl = _bytes_view(target.encode("utf-8") if target else b"")
+        return self._take_json(
+            self._lib.gl_index_mine_boundary_json(h, eb, el, int(limit), tb, tl, int(k))
+        )
+
 
 class GraphulaLookupClient:
     def __init__(self, binary: Optional[str] = None) -> None:
@@ -663,6 +688,90 @@ class GraphulaLookupClient:
         args = ["stats", "--atlas", str(atlas), "--json"]
         if records is not None:
             args.extend(["--records", str(records)])
+        return self._run_json(args)
+
+    def diff_atlas(
+        self,
+        old_atlas: str | Path,
+        new_atlas: str | Path,
+        records: str | Path,
+        eps: Any = "5",
+        limit: int = 25,
+        out_html: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        args = [
+            "diff-atlas",
+            "--old-atlas",
+            str(old_atlas),
+            "--new-atlas",
+            str(new_atlas),
+            "--records",
+            str(records),
+            "--eps",
+            _exact_str(eps),
+            "--limit",
+            str(int(limit)),
+            "--json",
+        ]
+        if out_html is not None:
+            args.extend(["--out-html", str(out_html)])
+        return self._run_json(args)
+
+    def multi_locate(
+        self,
+        manifest: str | Path,
+        axes: Dict[str, Any],
+        circumstances: Optional[Dict[str, str]] = None,
+        records: Optional[str | Path] = None,
+        k: int = 5,
+    ) -> Dict[str, Any]:
+        args = ["multi-locate", "--manifest", str(manifest), "--k", str(int(k)), "--json"]
+        if records is not None:
+            args.extend(["--records", str(records)])
+        for ax_name, ax_val in sorted(axes.items()):
+            args.extend(["--axis", f"{ax_name}={_exact_str(ax_val)}"])
+        for ck, cv in sorted((circumstances or {}).items()):
+            args.extend(["--circumstance", f"{ck}={cv}"])
+        return self._run_json(args)
+
+    def multi_partial(
+        self,
+        manifest: str | Path,
+        axes: Dict[str, Any],
+        circumstances: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        args = ["multi-partial", "--manifest", str(manifest), "--json"]
+        for ax_name, ax_val in sorted(axes.items()):
+            args.extend(["--axis", f"{ax_name}={_exact_str(ax_val)}"])
+        for ck, cv in sorted((circumstances or {}).items()):
+            args.extend(["--circumstance", f"{ck}={cv}"])
+        return self._run_json(args)
+
+    def mine_boundary(
+        self,
+        atlas: str | Path,
+        records: str | Path,
+        eps: Any = "5",
+        limit: int = 20,
+        target: Optional[str] = None,
+        k: int = 3,
+    ) -> Dict[str, Any]:
+        args = [
+            "mine-boundary",
+            "--atlas",
+            str(atlas),
+            "--records",
+            str(records),
+            "--eps",
+            _exact_str(eps),
+            "--limit",
+            str(int(limit)),
+            "--k",
+            str(int(k)),
+            "--json",
+        ]
+        if target:
+            args.extend(["--target", target])
         return self._run_json(args)
 
     def bench(

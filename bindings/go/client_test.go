@@ -226,3 +226,69 @@ func TestSessionBatchOpsAndAtomicReload(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 }
+
+func TestDiffMultiAndMineBoundary(t *testing.T) {
+	c := NewClient("")
+	v1 := fixturePath("tiered-slo-atlas2d.json")
+	v2 := fixturePath("tiered-slo-v2-atlas2d.json")
+	recs := fixturePath("sample-records.jsonl")
+
+	diffRep, err := c.DiffAtlas(v1, v2, recs, "5", 10, "")
+	if err != nil {
+		t.Fatalf("DiffAtlas failed: %v", err)
+	}
+	if diffRep.Kind != "diff_atlas" || diffRep.FlippedCount == 0 || len(diffRep.TransitionMatrix) == 0 {
+		t.Fatalf("unexpected diff report: %+v", diffRep)
+	}
+
+	manifest := fixturePath("multi-4d-fleet.json")
+	multiRecs := fixturePath("multi-4d-records.jsonl")
+	ml, err := c.MultiLocate(
+		manifest,
+		multiRecs,
+		map[string]string{
+			"load_pct":       "11",
+			"error_rate_bps": "11",
+			"queue_depth":    "11",
+			"retry_rate_bps": "11",
+		},
+		map[string]string{"service_tier": "standard"},
+		3,
+	)
+	if err != nil {
+		t.Fatalf("MultiLocate failed: %v", err)
+	}
+	if ml.Status != "determined" || ml.Verdict == nil || *ml.Verdict != "healthy" || ml.CliffViolations != 0 || len(ml.Neighbors) == 0 {
+		t.Fatalf("unexpected multi_locate report: %+v", ml)
+	}
+
+	mp, err := c.MultiPartial(
+		manifest,
+		map[string]string{"error_rate_bps": "80"},
+		map[string]string{"service_tier": "standard"},
+	)
+	if err != nil {
+		t.Fatalf("MultiPartial failed: %v", err)
+	}
+	if mp.Status != "determined" || !mp.EarlyExit || mp.Verdict == nil || *mp.Verdict != "shed" {
+		t.Fatalf("expected early-exit shed from MultiPartial, got: %+v", mp)
+	}
+
+	// Unknown circumstance fails closed as outsideScope
+	oos, err := c.MultiPartial(
+		manifest,
+		map[string]string{"error_rate_bps": "80"},
+		map[string]string{"service_tier": "maintenance"},
+	)
+	if err != nil || oos.Status != "outsideScope" {
+		t.Fatalf("expected outsideScope for maintenance circumstance, got rep=%+v err=%v", oos, err)
+	}
+
+	mb, err := c.MineBoundary(v1, recs, "5", 5, "", 2)
+	if err != nil {
+		t.Fatalf("MineBoundary failed: %v", err)
+	}
+	if mb.Kind != "mine_boundary" || mb.MinedCount == 0 || mb.CertifiedCount != mb.MinedCount {
+		t.Fatalf("unexpected mine_boundary report: %+v", mb)
+	}
+}
