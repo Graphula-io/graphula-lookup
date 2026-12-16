@@ -715,7 +715,17 @@ impl Rat {
 }
 
 impl Ord for Rat {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
+        if let (Some(lhs), Some(rhs)) = (
+            self.num.checked_mul(other.den),
+            other.num.checked_mul(self.den),
+        ) {
+            return lhs.cmp(&rhs);
+        }
         let lhs = I512::mul_i128(self.num, other.den);
         let rhs = I512::mul_i128(other.num, self.den);
         lhs.cmp(&rhs)
@@ -723,9 +733,44 @@ impl Ord for Rat {
 }
 
 impl PartialOrd for Rat {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Formats a `Rat` into a `String` using a stack `[u8; 96]` buffer without `std::fmt` overhead.
+#[inline]
+pub fn rat_to_string(r: Rat) -> String {
+    #[inline]
+    fn write_u128_dec(buf: &mut [u8], mut pos: usize, mut v: u128) -> usize {
+        if v == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+            return pos;
+        }
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        pos
+    }
+
+    let mut buf = [0u8; 96];
+    let mut pos = buf.len();
+    if r.den != 1 {
+        pos = write_u128_dec(&mut buf, pos, r.den as u128);
+        pos -= 1;
+        buf[pos] = b'/';
+    }
+    pos = write_u128_dec(&mut buf, pos, r.num.unsigned_abs());
+    if r.num < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // Safety: all written bytes are ASCII digits, '-', or '/'.
+    String::from_utf8(buf[pos..].to_vec()).unwrap()
 }
 
 impl fmt::Display for Rat {
@@ -738,14 +783,39 @@ impl fmt::Display for Rat {
     }
 }
 
-/// Evaluates `a * (x.num / x.den) + b * (y.num / y.den) - c` exactly in `I512` (never wraps for
-/// any `i128` coefficients or denominators; returns `<= 0` when `(x, y)` satisfies `a*x + b*y <= c`).
 #[inline]
-pub fn halfspace_eval_sign(a: i128, b: i128, c: i128, x: Rat, y: Rat) -> Ordering {
+pub fn halfspace_eval_sign_i512(a: i128, b: i128, c: i128, x: Rat, y: Rat) -> Ordering {
     let ax = I512::mul_i128(a, x.num).scale_u128(y.den as u128);
     let by = I512::mul_i128(b, y.num).scale_u128(x.den as u128);
     let rhs = I512::mul_i128(c, x.den).scale_u128(y.den as u128);
     ax.add_i512(by).cmp(&rhs)
+}
+
+/// Evaluates `a * (x.num / x.den) + b * (y.num / y.den) - c` exactly with checked `i128` fast
+/// paths and `I512` fallback (never wraps for any `i128` inputs; `<= 0` means `a*x + b*y <= c`).
+#[inline]
+pub fn halfspace_eval_sign(a: i128, b: i128, c: i128, x: Rat, y: Rat) -> Ordering {
+    if x.den == y.den {
+        if let (Some(ax), Some(by), Some(rhs)) = (
+            a.checked_mul(x.num),
+            b.checked_mul(y.num),
+            c.checked_mul(x.den),
+        ) {
+            if let Some(lhs) = ax.checked_add(by) {
+                return lhs.cmp(&rhs);
+            }
+        }
+    }
+    if let (Some(ax), Some(by), Some(rhs)) = (
+        a.checked_mul(x.num).and_then(|v| v.checked_mul(y.den)),
+        b.checked_mul(y.num).and_then(|v| v.checked_mul(x.den)),
+        c.checked_mul(x.den).and_then(|v| v.checked_mul(y.den)),
+    ) {
+        if let Some(lhs) = ax.checked_add(by) {
+            return lhs.cmp(&rhs);
+        }
+    }
+    halfspace_eval_sign_i512(a, b, c, x, y)
 }
 
 #[cfg(test)]
@@ -794,5 +864,45 @@ mod tests {
         let b = BigRat::from_rat(Rat::new(5 * d2 + 2, d2).unwrap());
         // 5 + 1/d1 < 5 + 2/d2 because d1 and d2 differ by only 4 out of 1e37
         assert_eq!(a.cmp_br(&b), Ordering::Less);
+    }
+
+    #[test]
+    fn fast_paths_match_i512_and_std_fmt_differential() {
+        for r in [
+            Rat::ZERO,
+            Rat::ONE,
+            Rat::from_int(-1),
+            Rat::new(440, 9).unwrap(),
+            Rat::new(-49, 4).unwrap(),
+            Rat::from_int(i128::MAX),
+            Rat::from_int(i128::MIN),
+            Rat::new(i128::MIN + 1, i128::MAX).unwrap(),
+        ] {
+            assert_eq!(rat_to_string(r), format!("{}", r));
+        }
+
+        let vals = [
+            Rat::ZERO,
+            Rat::from_int(10),
+            Rat::new(440, 9).unwrap(),
+            Rat::new(-123, 1000).unwrap(),
+            Rat::new(
+                10_000_000_000_000_000_000_003_i128,
+                1_000_000_000_000_000_000_007_i128,
+            )
+            .unwrap(),
+            Rat::new(i128::MAX / 4, 1_000_000_000_000_000_001_i128).unwrap(),
+        ];
+        let coeffs = [(-3, 7, 240), (3, 7, 240), (0, 1, 75), (9, -4, -17)];
+        for &(a, b, c) in &coeffs {
+            for &x in &vals {
+                for &y in &vals {
+                    assert_eq!(
+                        halfspace_eval_sign(a, b, c, x, y),
+                        halfspace_eval_sign_i512(a, b, c, x, y)
+                    );
+                }
+            }
+        }
     }
 }

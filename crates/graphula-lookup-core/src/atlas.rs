@@ -100,17 +100,112 @@ pub struct CliffEdge {
     pub p1: [Rat; 2],
     pub p0f: [f64; 2],
     pub p1f: [f64; 2],
+    pub dxf: f64,
+    pub dyf: f64,
+    pub inv_len_sq_f: f64,
 }
 
 impl CliffEdge {
-    #[inline]
-    pub fn dist_sq_f64(&self, qx: f64, qy: f64) -> f64 {
-        seg_dist_sq_f64(qx, qy, self.p0f, self.p1f).0
+    pub fn new(
+        index: usize,
+        left_regime: usize,
+        right_regime: usize,
+        left_verdict: String,
+        right_verdict: String,
+        p0: [Rat; 2],
+        p1: [Rat; 2],
+    ) -> Self {
+        let p0f = [p0[0].to_f64(), p0[1].to_f64()];
+        let p1f = [p1[0].to_f64(), p1[1].to_f64()];
+        let dxf = p1f[0] - p0f[0];
+        let dyf = p1f[1] - p0f[1];
+        let len_sq = dxf * dxf + dyf * dyf;
+        let inv_len_sq_f = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
+        Self {
+            index,
+            left_regime,
+            right_regime,
+            left_verdict,
+            right_verdict,
+            p0,
+            p1,
+            p0f,
+            p1f,
+            dxf,
+            dyf,
+            inv_len_sq_f,
+        }
     }
 
-    /// Overflow-free exact check whether squared distance from `(qx, qy)` to segment `[p0, p1]`
-    /// is `<= eps^2` (using `BigRat` so any `i128` denominators compare without wrapping).
-    pub fn dist_sq_le_exact(&self, qx: Rat, qy: Rat, eps: Rat) -> bool {
+    #[inline]
+    pub fn dist_sq_f64(&self, qx: f64, qy: f64) -> f64 {
+        let wx = qx - self.p0f[0];
+        let wy = qy - self.p0f[1];
+        if self.inv_len_sq_f == 0.0 {
+            return wx * wx + wy * wy;
+        }
+        let t = ((wx * self.dxf + wy * self.dyf) * self.inv_len_sq_f).clamp(0.0, 1.0);
+        let ex = wx - t * self.dxf;
+        let ey = wy - t * self.dyf;
+        ex * ex + ey * ey
+    }
+
+    #[inline]
+    fn dist_sq_le_exact_fast(&self, qx: Rat, qy: Rat, eps: Rat) -> Option<bool> {
+        let eps_sq = eps.checked_mul(eps).ok()?;
+        let dx = self.p1[0].checked_sub(self.p0[0]).ok()?;
+        let dy = self.p1[1].checked_sub(self.p0[1]).ok()?;
+        let len_sq = dx
+            .checked_mul(dx)
+            .ok()?
+            .checked_add(dy.checked_mul(dy).ok()?)
+            .ok()?;
+        let wx = qx.checked_sub(self.p0[0]).ok()?;
+        let wy = qy.checked_sub(self.p0[1]).ok()?;
+
+        if len_sq.is_zero() {
+            let d2 = wx
+                .checked_mul(wx)
+                .ok()?
+                .checked_add(wy.checked_mul(wy).ok()?)
+                .ok()?;
+            return Some(d2 <= eps_sq);
+        }
+        let dot = wx
+            .checked_mul(dx)
+            .ok()?
+            .checked_add(wy.checked_mul(dy).ok()?)
+            .ok()?;
+        if dot <= Rat::ZERO {
+            let d2 = wx
+                .checked_mul(wx)
+                .ok()?
+                .checked_add(wy.checked_mul(wy).ok()?)
+                .ok()?;
+            return Some(d2 <= eps_sq);
+        }
+        if dot >= len_sq {
+            let ex = qx.checked_sub(self.p1[0]).ok()?;
+            let ey = qy.checked_sub(self.p1[1]).ok()?;
+            let d2 = ex
+                .checked_mul(ex)
+                .ok()?
+                .checked_add(ey.checked_mul(ey).ok()?)
+                .ok()?;
+            return Some(d2 <= eps_sq);
+        }
+        let cross = wx
+            .checked_mul(dy)
+            .ok()?
+            .checked_sub(wy.checked_mul(dx).ok()?)
+            .ok()?;
+        let cross_sq = cross.checked_mul(cross).ok()?;
+        let rhs = eps_sq.checked_mul(len_sq).ok()?;
+        Some(cross_sq <= rhs)
+    }
+
+    /// Arbitrary-precision `BigRat` fallback for squared distance `<= eps^2`.
+    pub fn dist_sq_le_exact_bigrat(&self, qx: Rat, qy: Rat, eps: Rat) -> bool {
         let p0x = BigRat::from_rat(self.p0[0]);
         let p0y = BigRat::from_rat(self.p0[1]);
         let p1x = BigRat::from_rat(self.p1[0]);
@@ -141,12 +236,21 @@ impl CliffEdge {
             let d2 = ex.mul_br(&ex).add_br(&ey.mul_br(&ey));
             return d2.cmp_br(&eps_sq) != Ordering::Greater;
         }
-        // Perpendicular foot lies strictly on segment:
-        // dist_sq = cross^2 / len_sq <= eps_sq  <=>  cross^2 <= eps_sq * len_sq
         let cross = wx.mul_br(&dy).sub_br(&wy.mul_br(&dx));
         let cross_sq = cross.mul_br(&cross);
         let rhs = eps_sq.mul_br(&len_sq);
         cross_sq.cmp_br(&rhs) != Ordering::Greater
+    }
+
+    /// Overflow-free exact check whether squared distance from `(qx, qy)` to segment `[p0, p1]`
+    /// is `<= eps^2` (checked `i128` rational fast path with `BigRat` fallback).
+    #[inline]
+    pub fn dist_sq_le_exact(&self, qx: Rat, qy: Rat, eps: Rat) -> bool {
+        if let Some(ans) = self.dist_sq_le_exact_fast(qx, qy, eps) {
+            ans
+        } else {
+            self.dist_sq_le_exact_bigrat(qx, qy, eps)
+        }
     }
 }
 
@@ -542,17 +646,15 @@ impl Atlas2D {
                 let p0 = parse_vertex(&edge_arr[0])?;
                 let p1 = parse_vertex(&edge_arr[1])?;
                 let c_idx = cliffs.len();
-                cliffs.push(CliffEdge {
-                    index: c_idx,
-                    left_regime: left,
-                    right_regime: right,
-                    left_verdict: lv.clone(),
-                    right_verdict: rv.clone(),
+                cliffs.push(CliffEdge::new(
+                    c_idx,
+                    left,
+                    right,
+                    lv.clone(),
+                    rv.clone(),
                     p0,
                     p1,
-                    p0f: [p0[0].to_f64(), p0[1].to_f64()],
-                    p1f: [p1[0].to_f64(), p1[1].to_f64()],
-                });
+                ));
             }
         }
         for r in &mut regimes {
@@ -957,23 +1059,43 @@ mod tests {
 
     #[test]
     fn cliff_edge_dist_sq_le_exact_handles_large_denominators() {
-        let ce = CliffEdge {
-            index: 0,
-            left_regime: 0,
-            right_regime: 1,
-            left_verdict: "a".to_string(),
-            right_verdict: "b".to_string(),
-            p0: [Rat::from_int(0), Rat::from_int(0)],
-            p1: [Rat::from_int(10), Rat::from_int(10)],
-            p0f: [0.0, 0.0],
-            p1f: [10.0, 10.0],
-        };
+        let ce = CliffEdge::new(
+            0,
+            0,
+            1,
+            "a".to_string(),
+            "b".to_string(),
+            [Rat::from_int(0), Rat::from_int(0)],
+            [Rat::from_int(10), Rat::from_int(10)],
+        );
         let d = 1_000_000_000_003_i128;
         let qx = Rat::new(5 * d + 1, d).unwrap();
         let qy = Rat::new(5 * d, d).unwrap();
         // Exact perpendicular distance is (1/d) / sqrt(2)
         assert!(ce.dist_sq_le_exact(qx, qy, Rat::new(1, d).unwrap()));
         assert!(!ce.dist_sq_le_exact(qx, qy, Rat::new(1, 2 * d).unwrap()));
+
+        // Differential check: fast path matches pure BigRat across endpoints, interior, and overflow
+        let ce_diag = CliffEdge::new(
+            1,
+            0,
+            1,
+            "a".to_string(),
+            "b".to_string(),
+            [Rat::from_int(0), Rat::new(240, 7).unwrap()],
+            [Rat::from_int(80), Rat::from_int(0)],
+        );
+        let eps = Rat::from_int(5);
+        for &px in &[-5, 0, 40, 79, 80, 85] {
+            for &py in &[-5, 0, 17, 34, 40] {
+                let rx = Rat::new(px * 1000 + 3, 1000).unwrap();
+                let ry = Rat::new(py * 1000 + 7, 1000).unwrap();
+                assert_eq!(
+                    ce_diag.dist_sq_le_exact(rx, ry, eps),
+                    ce_diag.dist_sq_le_exact_bigrat(rx, ry, eps)
+                );
+            }
+        }
     }
 
     #[test]
