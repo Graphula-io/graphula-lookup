@@ -1,0 +1,32 @@
+# `graphula-lookup/v1` — Exact Regime & Cliff-Aware Lookup Contract
+
+Status: **Draft v1.0 (2026-12-15)** — governs `crates/graphula-lookup-core`, `crates/graphula-lookup-cli`, `bindings/go/`, and `bindings/python/`.
+
+## 1. Exact Rational Inputs
+
+Exact coordinates (`x`, `y`) and cliff tolerances (`eps`) follow `graphula/v1` exact rational rules:
+
+- Integer JSON numbers (`10`, `0`) or strings (`"440/9"`, `"12.5"`, `"-3/4"`).
+- **Raw IEEE-754 JSON floats on exact rational fields are rejected fail-closed** in JSONL ingestion (`parse_records_jsonl`), `serve --jsonl`, and language SDKs.
+
+## 2. Compiled Atlas Input (`graphula/v1` `atlas2d`)
+
+Consumes the canonical JSON output of `graphula atlas2d --json`:
+- `schema`: `"graphula/v1"`
+- `graph_id`, `axis_x`, `axis_y`
+- `regimes[]`: contiguous `0..R-1` convex polygons with `vertices` and `outputs.<node>.at_witness`
+- `adjacencies[]`: shared edges; edges with differing left/right verdicts or non-empty `label_flips` form the active `CliffEdge` set.
+
+## 3. Lookup Outputs (`graphula-lookup/v1`)
+
+Every query emits `"schema": "graphula-lookup/v1"` and explicit 3-valued epistemic status (`determined` | `unresolved` | `outsideScope`):
+
+1. **`locate`:** `status` (`determined` | `outsideScope`), `regime_id`, `verdict`, `crowd_k`, `nearest_cliff_dist`, `nearest_cliff_target_verdict`, `cliff_violations` (always `0`), and `neighbors[]` (strictly same-regime `k`-NN).
+2. **`partial`:** Evaluates affine slice `x = val` or `y = val` in exact rational arithmetic:
+   - `outsideScope`: known coordinate outside domain box.
+   - `determined` (`early_exit: true`): all intersected regimes yield one unique verdict; names `verdict` and `crowd_k_union`.
+   - `unresolved` (`early_exit: false`): names `missing_axis`, `possible_verdicts`, `crossing_intervals[]`, exact `cliff_thresholds[]`, and `conditional_entropy_bits`.
+3. **`cliff_band`:** Binary-searches per-regime sorted cliff-distance arrays with exact `Rat` verification on boundary candidates (`dist_sq <= eps^2`), returning `total_hits` and top `hits[]`.
+4. **`counterfactual`:** Computes minimum-L2 projection onto `target_verdict` regimes, certifies exact rational witness membership (`certified_target_regime: true`), and returns `target_point`, `delta`, `l2_dist`, `l1_dist`, and nearest real target-regime `neighbors[]`.
+5. **`bench`:** Deterministic synthetic throughput & accuracy benchmark (`build_ms`, `locate_avg_us`, `locate_p50_us`, `locate_p99_us`, `neighbors_k5_avg_us`, `cliff_violations`, `partial_avg_us`, `partial_early_exit_rate`, `partial_false_certainty`, `cliff_band_avg_us`, `counterfactual_avg_us`).
+6. **`serve --jsonl` streaming:** Persistent line-delimited JSON worker supporting `"locate"`, `"partial"`, `"cliff_band"`, and `"counterfactual"` ops. Malformed or invalid request lines emit a structured per-line JSON error object (`{"schema":"graphula-lookup/v1","kind":"error","status":"error","error":"..."}`) and keep the session open for subsequent requests.
