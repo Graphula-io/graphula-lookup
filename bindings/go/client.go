@@ -1,0 +1,364 @@
+// Package lookup provides a zero-dependency CGO_ENABLED=0 Go SDK
+// wrapping the standalone graphula-lookup CLI's canonical JSON contract.
+package lookup
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+)
+
+// Client invokes a graphula-lookup binary.
+type Client struct {
+	Bin string
+}
+
+// NewClient returns a client using GRAPHULA_LOOKUP_BIN if set, otherwise "graphula-lookup".
+func NewClient(bin string) *Client {
+	if bin == "" {
+		if envBin := os.Getenv("GRAPHULA_LOOKUP_BIN"); envBin != "" {
+			bin = envBin
+		} else {
+			bin = "graphula-lookup"
+		}
+	}
+	return &Client{Bin: bin}
+}
+
+type NeighborMatch struct {
+	ID        string  `json:"id"`
+	X         string  `json:"x"`
+	Y         string  `json:"y"`
+	RegimeID  int     `json:"regime_id"`
+	Verdict   string  `json:"verdict"`
+	DistL2    float64 `json:"dist_l2"`
+	CliffDist float64 `json:"cliff_dist"`
+}
+
+type LocateReport struct {
+	Schema                    string          `json:"schema"`
+	Kind                      string          `json:"kind"`
+	Status                    string          `json:"status"`
+	RegimeID                  *int            `json:"regime_id"`
+	Verdict                   *string         `json:"verdict"`
+	CrowdK                    int             `json:"crowd_k"`
+	NearestCliffDist          *float64        `json:"nearest_cliff_dist"`
+	NearestCliffTargetVerdict *string         `json:"nearest_cliff_target_verdict"`
+	CliffViolations           int             `json:"cliff_violations"`
+	Neighbors                 []NeighborMatch `json:"neighbors"`
+}
+
+type PartialInterval struct {
+	RegimeID int    `json:"regime_id"`
+	Verdict  string `json:"verdict"`
+	Lo       string `json:"lo"`
+	Hi       string `json:"hi"`
+	CrowdK   int    `json:"crowd_k"`
+}
+
+type CliffThreshold struct {
+	At          string `json:"at"`
+	FromVerdict string `json:"from_verdict"`
+	ToVerdict   string `json:"to_verdict"`
+}
+
+type PartialReport struct {
+	Schema                 string            `json:"schema"`
+	Kind                   string            `json:"kind"`
+	Status                 string            `json:"status"`
+	EarlyExit              bool              `json:"early_exit"`
+	KnownAxis              string            `json:"known_axis"`
+	KnownValue             string            `json:"known_value"`
+	MissingAxis            *string           `json:"missing_axis"`
+	Verdict                *string           `json:"verdict"`
+	PossibleVerdicts       []string          `json:"possible_verdicts"`
+	CrowdKUnion            int               `json:"crowd_k_union"`
+	ConditionalEntropyBits float64           `json:"conditional_entropy_bits"`
+	CrossingIntervals      []PartialInterval `json:"crossing_intervals"`
+	CliffThresholds        []CliffThreshold  `json:"cliff_thresholds"`
+}
+
+type CliffBandHit struct {
+	ID            string  `json:"id"`
+	X             string  `json:"x"`
+	Y             string  `json:"y"`
+	RegimeID      int     `json:"regime_id"`
+	Verdict       string  `json:"verdict"`
+	TargetVerdict string  `json:"target_verdict"`
+	CliffDist     float64 `json:"cliff_dist"`
+}
+
+type CliffBandReport struct {
+	Schema    string         `json:"schema"`
+	Kind      string         `json:"kind"`
+	Status    string         `json:"status"`
+	Eps       string         `json:"eps"`
+	TotalHits int            `json:"total_hits"`
+	Hits      []CliffBandHit `json:"hits"`
+}
+
+type CounterfactualReport struct {
+	Schema                string          `json:"schema"`
+	Kind                  string          `json:"kind"`
+	Status                string          `json:"status"`
+	AlreadyInTarget       bool            `json:"already_in_target"`
+	SourceRegimeID        *int            `json:"source_regime_id"`
+	SourceVerdict         *string         `json:"source_verdict"`
+	TargetRegimeID        *int            `json:"target_regime_id"`
+	TargetVerdict         string          `json:"target_verdict"`
+	TargetPoint           []string        `json:"target_point"`
+	Delta                 []float64       `json:"delta"`
+	L2Dist                *float64        `json:"l2_dist"`
+	L1Dist                *float64        `json:"l1_dist"`
+	CertifiedTargetRegime bool            `json:"certified_target_regime"`
+	Neighbors             []NeighborMatch `json:"neighbors"`
+}
+
+type BenchReport struct {
+	Schema                string  `json:"schema"`
+	Kind                  string  `json:"kind"`
+	GraphID               string  `json:"graph_id"`
+	NRecords              int     `json:"n_records"`
+	NQueries              int     `json:"n_queries"`
+	NRegimes              int     `json:"n_regimes"`
+	InDomainRecords       int     `json:"in_domain_records"`
+	OutsideScopeRecords   int     `json:"outside_scope_records"`
+	BuildMs               float64 `json:"build_ms"`
+	LocateAvgUs           float64 `json:"locate_avg_us"`
+	LocateP50Us           float64 `json:"locate_p50_us"`
+	LocateP99Us           float64 `json:"locate_p99_us"`
+	NeighborsK5AvgUs      float64 `json:"neighbors_k5_avg_us"`
+	CliffViolations       int     `json:"cliff_violations"`
+	PartialAvgUs          float64 `json:"partial_avg_us"`
+	PartialEarlyExitRate  float64 `json:"partial_early_exit_rate"`
+	PartialFalseCertainty int     `json:"partial_false_certainty"`
+	CliffBandEps          string  `json:"cliff_band_eps"`
+	CliffBandAvgUs        float64 `json:"cliff_band_avg_us"`
+	CliffBandHits         int     `json:"cliff_band_hits"`
+	CounterfactualAvgUs   float64 `json:"counterfactual_avg_us"`
+}
+
+func (c *Client) runJSON(args []string, dst any) error {
+	cmd := exec.Command(c.Bin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("graphula-lookup %v failed: %w: %s", args, err, stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), dst); err != nil {
+		return fmt.Errorf("failed decoding JSON from graphula-lookup %v: %w", args, err)
+	}
+	return nil
+}
+
+func (c *Client) Locate(atlasPath, recordsPath, x, y string, k int, tag string) (*LocateReport, error) {
+	args := []string{"locate", "--atlas", atlasPath, "--x", x, "--y", y, "--k", fmt.Sprintf("%d", k), "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	if tag != "" {
+		args = append(args, "--tag", tag)
+	}
+	var rep LocateReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Partial(atlasPath, recordsPath, axisFlag, val string) (*PartialReport, error) {
+	if axisFlag != "--x" && axisFlag != "--y" {
+		return nil, fmt.Errorf("axisFlag must be --x or --y, got %q", axisFlag)
+	}
+	args := []string{"partial", "--atlas", atlasPath, axisFlag, val, "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	var rep PartialReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) CliffBand(atlasPath, recordsPath, eps string, limit int) (*CliffBandReport, error) {
+	args := []string{"cliff-band", "--atlas", atlasPath, "--records", recordsPath, "--eps", eps, "--limit", fmt.Sprintf("%d", limit), "--json"}
+	var rep CliffBandReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Counterfactual(atlasPath, recordsPath, x, y, target string, k int) (*CounterfactualReport, error) {
+	args := []string{"counterfactual", "--atlas", atlasPath, "--x", x, "--y", y, "--target", target, "--k", fmt.Sprintf("%d", k), "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	var rep CounterfactualReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Bench(atlasPath string, nRecords, nQueries int, eps string) (*BenchReport, error) {
+	args := []string{
+		"bench", "--atlas", atlasPath,
+		"--n-records", fmt.Sprintf("%d", nRecords),
+		"--n-queries", fmt.Sprintf("%d", nQueries),
+		"--eps", eps, "--json",
+	}
+	var rep BenchReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Session maintains a persistent `graphula-lookup serve --jsonl` worker for low-latency Go calls.
+type Session struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	reader  *bufio.Reader
+	stderr  lockedBuffer
+	waitErr error
+	closed  bool
+}
+
+func (c *Client) OpenSession(atlasPath, recordsPath string) (*Session, error) {
+	args := []string{"serve", "--atlas", atlasPath, "--jsonl"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	cmd := exec.Command(c.Bin, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	s := &Session{
+		cmd:    cmd,
+		stdin:  stdin,
+		reader: bufio.NewReader(stdout),
+	}
+	cmd.Stderr = &s.stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("failed starting graphula-lookup serve: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Session) reapLocked() string {
+	if !s.closed {
+		s.closed = true
+		_ = s.stdin.Close()
+		s.waitErr = s.cmd.Wait()
+	}
+	return strings.TrimSpace(s.stderr.String())
+}
+
+type sessionErrorEnvelope struct {
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+	Error  string `json:"error"`
+}
+
+func (s *Session) call(req any, dst any) error {
+	line, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("lookup session is closed")
+	}
+	if _, err := s.stdin.Write(line); err != nil {
+		stderrMsg := s.reapLocked()
+		return fmt.Errorf("write failed: %w (%s)", err, stderrMsg)
+	}
+	resp, err := s.reader.ReadBytes('\n')
+	if err != nil {
+		stderrMsg := s.reapLocked()
+		return fmt.Errorf("read failed: %w (%s)", err, stderrMsg)
+	}
+	trimmed := bytes.TrimSpace(resp)
+	var env sessionErrorEnvelope
+	if err := json.Unmarshal(trimmed, &env); err == nil && (env.Kind == "error" || env.Status == "error") {
+		return fmt.Errorf("lookup request failed: %s", env.Error)
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func (s *Session) Locate(x, y string, k int, tag string) (*LocateReport, error) {
+	req := map[string]any{"op": "locate", "x": x, "y": y, "k": k}
+	if tag != "" {
+		req["tag"] = tag
+	}
+	var rep LocateReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) Partial(knownAxis, val string) (*PartialReport, error) {
+	if knownAxis != "x" && knownAxis != "y" {
+		return nil, fmt.Errorf("knownAxis must be \"x\" or \"y\", got %q", knownAxis)
+	}
+	req := map[string]any{"op": "partial"}
+	req[knownAxis] = val
+	var rep PartialReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	_ = s.stdin.Close()
+	if err := s.cmd.Wait(); err != nil {
+		s.waitErr = err
+		return fmt.Errorf("session exited with error: %w (%s)", err, strings.TrimSpace(s.stderr.String()))
+	}
+	return nil
+}
