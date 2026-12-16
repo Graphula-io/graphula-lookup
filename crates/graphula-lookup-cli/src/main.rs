@@ -1,0 +1,628 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::{self, Command};
+
+use graphula_lookup_core::{
+    parse_json, parse_records_jsonl, run_benchmark, Atlas2D, JsonValue, PartialAxis, Rat,
+    RegimeIndex, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
+};
+
+fn usage() {
+    eprintln!(
+        "graphula-lookup {} — exact regime, cliff-band, partial-query & counterfactual lookup\n\
+         \n\
+         Usage:\n\
+           graphula-lookup version [--json]\n\
+           graphula-lookup compile-atlas --graph <graph.json> --axis-x <name> --min-x <q> --max-x <q> --axis-y <name> --min-y <q> --max-y <q> --output <node> [--param k=v]... [--graphula-bin <bin>] --out <atlas.json>\n\
+           graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
+           graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
+           graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
+           graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
+           graphula-lookup bench --atlas <atlas.json> --n-records <N> --n-queries <Q> [--eps <q>] [--json]",
+        VERSION
+    );
+}
+
+fn load_atlas(path: &str) -> Result<Atlas2D, String> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read atlas '{}': {}", path, e))?;
+    Atlas2D::from_json_str(&raw).map_err(|e| format!("failed to parse atlas '{}': {}", path, e))
+}
+
+fn load_index(atlas_path: &str, records_path: Option<&str>) -> Result<RegimeIndex, String> {
+    let atlas = load_atlas(atlas_path)?;
+    let records = match records_path {
+        Some(p) => {
+            let raw = fs::read_to_string(p)
+                .map_err(|e| format!("failed to read records '{}': {}", p, e))?;
+            parse_records_jsonl(&raw).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    Ok(RegimeIndex::build(atlas, &records))
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{} requires a value", flag))
+}
+
+fn cmd_version(args: &[String]) -> Result<(), String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    if as_json {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "name".to_string(),
+            JsonValue::Str("graphula-lookup".to_string()),
+        );
+        m.insert("version".to_string(), JsonValue::Str(VERSION.to_string()));
+        m.insert(
+            "schemas".to_string(),
+            JsonValue::Array(vec![
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+                JsonValue::Str(GRAPHULA_SCHEMA_V1.to_string()),
+            ]),
+        );
+        println!("{}", JsonValue::Object(m).to_json_string());
+    } else {
+        println!(
+            "graphula-lookup {} (schemas: {}, {})",
+            VERSION, LOOKUP_SCHEMA_V1, GRAPHULA_SCHEMA_V1
+        );
+    }
+    Ok(())
+}
+
+fn cmd_compile_atlas(args: &[String]) -> Result<(), String> {
+    let mut graph: Option<String> = None;
+    let mut axis_x: Option<String> = None;
+    let mut min_x: Option<String> = None;
+    let mut max_x: Option<String> = None;
+    let mut axis_y: Option<String> = None;
+    let mut min_y: Option<String> = None;
+    let mut max_y: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut graphula_bin = env::var("GRAPHULA_BIN").unwrap_or_else(|_| "graphula".to_string());
+    let mut params: Vec<String> = Vec::new();
+    let mut max_cells: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--graph" => graph = Some(next_arg(args, &mut i, "--graph")?.to_string()),
+            "--axis-x" => axis_x = Some(next_arg(args, &mut i, "--axis-x")?.to_string()),
+            "--min-x" => min_x = Some(next_arg(args, &mut i, "--min-x")?.to_string()),
+            "--max-x" => max_x = Some(next_arg(args, &mut i, "--max-x")?.to_string()),
+            "--axis-y" => axis_y = Some(next_arg(args, &mut i, "--axis-y")?.to_string()),
+            "--min-y" => min_y = Some(next_arg(args, &mut i, "--min-y")?.to_string()),
+            "--max-y" => max_y = Some(next_arg(args, &mut i, "--max-y")?.to_string()),
+            "--output" => output = Some(next_arg(args, &mut i, "--output")?.to_string()),
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--graphula-bin" => {
+                graphula_bin = next_arg(args, &mut i, "--graphula-bin")?.to_string()
+            }
+            "--param" => params.push(next_arg(args, &mut i, "--param")?.to_string()),
+            "--max-cells" => max_cells = Some(next_arg(args, &mut i, "--max-cells")?.to_string()),
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let g = graph.ok_or("compile-atlas requires --graph")?;
+    let ax = axis_x.ok_or("compile-atlas requires --axis-x")?;
+    let mx0 = min_x.ok_or("compile-atlas requires --min-x")?;
+    let mx1 = max_x.ok_or("compile-atlas requires --max-x")?;
+    let ay = axis_y.ok_or("compile-atlas requires --axis-y")?;
+    let my0 = min_y.ok_or("compile-atlas requires --min-y")?;
+    let my1 = max_y.ok_or("compile-atlas requires --max-y")?;
+    let out_node = output.ok_or("compile-atlas requires --output")?;
+    let dest = out_path.ok_or("compile-atlas requires --out")?;
+
+    let mut cmd = Command::new(&graphula_bin);
+    cmd.args([
+        "atlas2d", &g, "--axis-x", &ax, "--min-x", &mx0, "--max-x", &mx1, "--axis-y", &ay,
+        "--min-y", &my0, "--max-y", &my1, "--output", &out_node, "--json",
+    ]);
+    if let Some(mc) = max_cells {
+        cmd.args(["--max-cells", &mc]);
+    }
+    for p in params {
+        cmd.args(["--param", &p]);
+    }
+    let res = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke '{}': {}", graphula_bin, e))?;
+    if !res.status.success() {
+        return Err(format!(
+            "graphula atlas2d failed ({}): {}",
+            res.status,
+            String::from_utf8_lossy(&res.stderr).trim()
+        ));
+    }
+    let stdout_str = String::from_utf8(res.stdout)
+        .map_err(|_| "graphula atlas2d emitted non-UTF-8 output".to_string())?;
+    // Validate parsed atlas before persisting
+    let atlas = Atlas2D::from_json_str(&stdout_str).map_err(|e| e.to_string())?;
+    if let Some(parent) = Path::new(&dest).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&dest, stdout_str).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+    println!(
+        "compiled {} ({} regimes, {} cliffs) -> {}",
+        atlas.graph_id,
+        atlas.regimes.len(),
+        atlas.cliffs.len(),
+        dest
+    );
+    Ok(())
+}
+
+fn cmd_locate(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut k: usize = 5;
+    let mut tag: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--tag" => tag = Some(next_arg(args, &mut i, "--tag")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("locate requires --atlas")?;
+    let x = Rat::parse(&x_str.ok_or("locate requires --x")?).map_err(|e| e.to_string())?;
+    let y = Rat::parse(&y_str.ok_or("locate requires --y")?).map_err(|e| e.to_string())?;
+    let idx = load_index(&ap, records_path.as_deref())?;
+    let rep = idx.locate(x, y, k, tag.as_deref());
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "locate ({}, {}) -> status={} regime={:?} verdict={:?} crowd_k={} cliff_dist={:?}",
+            x, y, rep.status, rep.regime_id, rep.verdict, rep.crowd_k, rep.nearest_cliff_dist
+        );
+        for n in &rep.neighbors {
+            println!(
+                "  neighbor {} ({}, {}) verdict={} l2={:.4} cliff_dist={:.4}",
+                n.id, n.x, n.y, n.verdict, n.dist_l2, n.cliff_dist
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_partial(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("partial requires --atlas")?;
+    let (axis, val) = match (x_str, y_str) {
+        (Some(xs), None) => (PartialAxis::X, Rat::parse(&xs).map_err(|e| e.to_string())?),
+        (None, Some(ys)) => (PartialAxis::Y, Rat::parse(&ys).map_err(|e| e.to_string())?),
+        (Some(_), Some(_)) => return Err("partial accepts exactly one of --x or --y".to_string()),
+        (None, None) => return Err("partial requires --x <q> or --y <q>".to_string()),
+    };
+
+    let idx = load_index(&ap, records_path.as_deref())?;
+    let rep = idx.partial(axis, val).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "partial {}={} -> status={} early_exit={} verdict={:?} possible={:?} entropy={:.3} bits",
+            rep.known_axis,
+            rep.known_value,
+            rep.status,
+            rep.early_exit,
+            rep.verdict,
+            rep.possible_verdicts,
+            rep.conditional_entropy_bits
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cliff_band(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut eps_str: Option<String> = None;
+    let mut limit: usize = 20;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--eps" => eps_str = Some(next_arg(args, &mut i, "--eps")?.to_string()),
+            "--limit" => {
+                let raw = next_arg(args, &mut i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("cliff-band requires --atlas")?;
+    let rp = records_path.ok_or("cliff-band requires --records")?;
+    let eps =
+        Rat::parse(&eps_str.ok_or("cliff-band requires --eps")?).map_err(|e| e.to_string())?;
+    let idx = load_index(&ap, Some(&rp))?;
+    let rep = idx.cliff_band(eps, limit).map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cliff-band eps={} -> {} total hits",
+            rep.eps, rep.total_hits
+        );
+        for h in &rep.hits {
+            println!(
+                "  {} ({}, {}) {} -> {} dist={:.4}",
+                h.id, h.x, h.y, h.verdict, h.target_verdict, h.cliff_dist
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_counterfactual(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut k: usize = 5;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--target" => target = Some(next_arg(args, &mut i, "--target")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("counterfactual requires --atlas")?;
+    let x = Rat::parse(&x_str.ok_or("counterfactual requires --x")?).map_err(|e| e.to_string())?;
+    let y = Rat::parse(&y_str.ok_or("counterfactual requires --y")?).map_err(|e| e.to_string())?;
+    let tgt = target.ok_or("counterfactual requires --target")?;
+    let idx = load_index(&ap, records_path.as_deref())?;
+    let rep = idx
+        .counterfactual(x, y, &tgt, k)
+        .map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "counterfactual ({}, {}) -> {} status={} target_pt={:?} l2={:?} certified={}",
+            x,
+            y,
+            rep.target_verdict,
+            rep.status,
+            rep.target_point,
+            rep.l2_dist,
+            rep.certified_target_regime
+        );
+    }
+    Ok(())
+}
+
+fn json_as_usize(v: &JsonValue, field: &str) -> Result<usize, String> {
+    let raw = v.as_i128().map_err(|e| format!("{}: {}", field, e))?;
+    usize::try_from(raw).map_err(|_| format!("{} integer {} out of valid usize range", field, raw))
+}
+
+fn serve_error_json(msg: &str) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "schema".to_string(),
+        JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+    );
+    m.insert("kind".to_string(), JsonValue::Str("error".to_string()));
+    m.insert("status".to_string(), JsonValue::Str("error".to_string()));
+    m.insert("error".to_string(), JsonValue::Str(msg.to_string()));
+    JsonValue::Object(m)
+}
+
+fn handle_serve_line(
+    idx: &RegimeIndex,
+    line_no: usize,
+    trimmed: &str,
+) -> Result<JsonValue, String> {
+    let val = parse_json(trimmed).map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+    let obj = val
+        .as_obj()
+        .map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+    let op = obj
+        .get("op")
+        .ok_or_else(|| format!("line {}: missing 'op'", line_no + 1))?
+        .as_str()
+        .map_err(|e| e.to_string())?;
+
+    match op {
+        "locate" => {
+            let x = obj
+                .get("x")
+                .ok_or("locate missing 'x'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let y = obj
+                .get("y")
+                .ok_or("locate missing 'y'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let k = obj
+                .get("k")
+                .map(|v| json_as_usize(v, "k"))
+                .transpose()?
+                .unwrap_or(5);
+            let tag = obj
+                .get("tag")
+                .and_then(|v| match v {
+                    JsonValue::Null => None,
+                    other => Some(other.as_str()),
+                })
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            Ok(idx.locate(x, y, k, tag).to_json())
+        }
+        "partial" => {
+            let x_opt = obj.get("x").filter(|v| !matches!(v, JsonValue::Null));
+            let y_opt = obj.get("y").filter(|v| !matches!(v, JsonValue::Null));
+            let (axis, val) = match (x_opt, y_opt) {
+                (Some(xv), None) => (
+                    PartialAxis::X,
+                    xv.as_exact_rat().map_err(|e| e.to_string())?,
+                ),
+                (None, Some(yv)) => (
+                    PartialAxis::Y,
+                    yv.as_exact_rat().map_err(|e| e.to_string())?,
+                ),
+                _ => {
+                    return Err(format!(
+                        "line {}: partial needs exactly one of 'x' or 'y'",
+                        line_no + 1
+                    ))
+                }
+            };
+            idx.partial(axis, val)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "cliff_band" => {
+            let eps = obj
+                .get("eps")
+                .ok_or("cliff_band missing 'eps'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let limit = obj
+                .get("limit")
+                .map(|v| json_as_usize(v, "limit"))
+                .transpose()?
+                .unwrap_or(20);
+            idx.cliff_band(eps, limit)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "counterfactual" => {
+            let x = obj
+                .get("x")
+                .ok_or("counterfactual missing 'x'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let y = obj
+                .get("y")
+                .ok_or("counterfactual missing 'y'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let tgt = obj
+                .get("target")
+                .ok_or("counterfactual missing 'target'")?
+                .as_str()
+                .map_err(|e| e.to_string())?;
+            let k = obj
+                .get("k")
+                .map(|v| json_as_usize(v, "k"))
+                .transpose()?
+                .unwrap_or(5);
+            idx.counterfactual(x, y, tgt, k)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!("line {}: unknown op '{}'", line_no + 1, other)),
+    }
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut jsonl = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--jsonl" => jsonl = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    if !jsonl {
+        return Err("serve requires --jsonl".to_string());
+    }
+    let ap = atlas_path.ok_or("serve requires --atlas")?;
+    let idx = load_index(&ap, records_path.as_deref())?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for (line_no, line_res) in stdin.lock().lines().enumerate() {
+        let line = line_res.map_err(|e| format!("stdin read error: {}", e))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp_json = match handle_serve_line(&idx, line_no, trimmed) {
+            Ok(resp) => resp,
+            Err(err_msg) => serve_error_json(&err_msg),
+        };
+        writeln!(out, "{}", resp_json.to_json_string())
+            .map_err(|e| format!("stdout write error: {}", e))?;
+        out.flush()
+            .map_err(|e| format!("stdout flush error: {}", e))?;
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut n_records: usize = 100_000;
+    let mut n_queries: usize = 2_000;
+    let mut eps_str = "5".to_string();
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--n-records" => {
+                let raw = next_arg(args, &mut i, "--n-records")?;
+                n_records = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --n-records '{}'", raw))?;
+            }
+            "--n-queries" => {
+                let raw = next_arg(args, &mut i, "--n-queries")?;
+                n_queries = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --n-queries '{}'", raw))?;
+            }
+            "--eps" => eps_str = next_arg(args, &mut i, "--eps")?.to_string(),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("bench requires --atlas")?;
+    let atlas = load_atlas(&ap)?;
+    let eps = Rat::parse(&eps_str).map_err(|e| e.to_string())?;
+    let rep = run_benchmark(atlas, n_records, n_queries, eps).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "graphula-lookup bench ({}) — N={} Q={} regimes={}",
+            rep.graph_id, rep.n_records, rep.n_queries, rep.n_regimes
+        );
+        println!(
+            "  build={:.2} ms  locate={:.2} us (p99={:.2} us)  knn5={:.2} us (cliff_violations={})",
+            rep.build_ms,
+            rep.locate_avg_us,
+            rep.locate_p99_us,
+            rep.neighbors_k5_avg_us,
+            rep.cliff_violations
+        );
+        println!(
+            "  partial={:.2} us (early_exit={:.1}%, false_certainty={})  cliff_band(eps={})={:.2} us ({} hits)  counterfactual={:.2} us",
+            rep.partial_avg_us,
+            rep.partial_early_exit_rate * 100.0,
+            rep.partial_false_certainty,
+            rep.cliff_band_eps,
+            rep.cliff_band_avg_us,
+            rep.cliff_band_hits,
+            rep.counterfactual_avg_us
+        );
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+        process::exit(1);
+    }
+    let res = match args[1].as_str() {
+        "version" => cmd_version(&args[2..]),
+        "compile-atlas" => cmd_compile_atlas(&args[2..]),
+        "locate" => cmd_locate(&args[2..]),
+        "partial" => cmd_partial(&args[2..]),
+        "cliff-band" => cmd_cliff_band(&args[2..]),
+        "counterfactual" => cmd_counterfactual(&args[2..]),
+        "serve" => cmd_serve(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "-h" | "--help" | "help" => {
+            usage();
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand '{}'", other)),
+    };
+    if let Err(err) = res {
+        eprintln!("error: {}", err);
+        process::exit(1);
+    }
+}

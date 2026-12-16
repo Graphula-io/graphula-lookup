@@ -1,0 +1,16 @@
+[package]
+name = "graphula-lookup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+authors.workspace = true
+repository.workspace = true
+description = "Standalone CLI for exact regime, cliff-band, partial-query early-exit, and counterfactual lookup over graphula/v1 atlases"
+
+[[bin]]
+name = "graphula-lookup"
+path = "src/main.rs"
+
+[dependencies]
+graphula-lookup-core = { path = "../graphula-lookup-core" }
