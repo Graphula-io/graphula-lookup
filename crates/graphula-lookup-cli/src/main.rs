@@ -6,10 +6,10 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, export_diff_html, export_explorer_html, parse_json, parse_multi_records_jsonl,
-    parse_records_jsonl, run_benchmark, Atlas2D, CombineMode, ExplorerOptions, JsonValue,
-    MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, SliceSpec, GRAPHULA_SCHEMA_V1,
-    LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    diff_atlases, export_diff_html, export_explorer_html, mine_boundary, parse_json,
+    parse_multi_records_jsonl, parse_records_jsonl, run_benchmark, Atlas2D, CombineMode,
+    ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, SliceSpec,
+    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -26,6 +26,7 @@ fn usage() {
            graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
            graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl>] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
            graphula-lookup multi-partial --manifest <multi.json> [--axis k=v]... [--circumstance k=v]... [--json]\n\
+           graphula-lookup mine-boundary --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--target <verdict>] [--k N] [--jsonl | --json] [--out <file>]\n\
            graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl>] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
@@ -931,6 +932,69 @@ fn cmd_multi_query(args: &[String], is_partial: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_mine_boundary(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut eps_str: Option<String> = None;
+    let mut limit: usize = 20;
+    let mut target: Option<String> = None;
+    let mut k_context: usize = 3;
+    let mut as_jsonl = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--eps" => eps_str = Some(next_arg(args, &mut i, "--eps")?.to_string()),
+            "--limit" => {
+                let raw = next_arg(args, &mut i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit '{}'", raw))?;
+            }
+            "--target" => target = Some(next_arg(args, &mut i, "--target")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k_context = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--jsonl" => as_jsonl = true,
+            "--json" => as_jsonl = false,
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("mine-boundary requires --atlas")?;
+    let rp = records_path.ok_or("mine-boundary requires --records")?;
+    let eps =
+        Rat::parse(&eps_str.ok_or("mine-boundary requires --eps")?).map_err(|e| e.to_string())?;
+    let idx = load_index(&ap, Some(&rp))?;
+    let rep =
+        mine_boundary(&idx, eps, limit, target.as_deref(), k_context).map_err(|e| e.to_string())?;
+
+    let payload = if as_jsonl {
+        rep.to_jsonl()
+    } else {
+        format!("{}\n", rep.to_json().to_json_string())
+    };
+    if let Some(dest) = out_path {
+        if let Some(parent) = Path::new(&dest).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(&dest, &payload).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+    } else {
+        print!("{}", payload);
+    }
+    Ok(())
+}
+
 fn cmd_export_html(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -1182,6 +1246,7 @@ fn main() {
         "diff-atlas" => cmd_diff_atlas(&args[2..]),
         "multi-locate" => cmd_multi_query(&args[2..], false),
         "multi-partial" => cmd_multi_query(&args[2..], true),
+        "mine-boundary" => cmd_mine_boundary(&args[2..]),
         "export-html" => cmd_export_html(&args[2..]),
         "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),

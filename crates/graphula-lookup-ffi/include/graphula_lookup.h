@@ -157,6 +157,30 @@ char *gl_index_counterfactual_json(
 /** Full JSON index statistics report (free with gl_string_free). */
 char *gl_index_stats_json(const GlIndex *handle);
 
+/** Full JSON policy blast-radius diff comparing old vs new compiled atlases. */
+char *gl_diff_atlases_json(
+    const uint8_t *old_atlas_ptr,
+    size_t old_atlas_len,
+    const uint8_t *new_atlas_ptr,
+    size_t new_atlas_len,
+    const uint8_t *records_ptr,
+    size_t records_len,
+    const uint8_t *eps_ptr,
+    size_t eps_len,
+    size_t limit
+);
+
+/** Full JSON boundary-mining report for graphula-ml workflows. */
+char *gl_index_mine_boundary_json(
+    const GlIndex *handle,
+    const uint8_t *eps_ptr,
+    size_t eps_len,
+    size_t limit,
+    const uint8_t *target_ptr,
+    size_t target_len,
+    size_t k_context
+);
+
 #ifdef __cplusplus
 }
 #endif

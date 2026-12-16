@@ -1,4 +1,5 @@
 pub mod atlas;
+pub mod bridge;
 pub mod diff;
 pub mod error;
 pub mod explorer;
@@ -10,6 +11,7 @@ pub mod rational;
 pub use atlas::{
     Atlas2D, CliffEdge, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
 };
+pub use bridge::{mine_boundary, BoundaryMiningItem, BoundaryMiningReport, BOUNDARY_SCHEMA_V1};
 pub use diff::{diff_atlases, AtlasDiffReport, FlippedRecord, FragileRecord};
 pub use error::LookupError;
 pub use explorer::{export_diff_html, export_explorer_html, ExplorerOptions};

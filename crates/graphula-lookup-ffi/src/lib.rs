@@ -8,7 +8,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-use graphula_lookup_core::{parse_records_jsonl, Atlas2D, PartialAxis, Rat, RegimeIndex};
+use graphula_lookup_core::{
+    diff_atlases, mine_boundary, parse_records_jsonl, Atlas2D, PartialAxis, Rat, RegimeIndex,
+};
 
 const ALLOC_ALIGN: usize = 8;
 
@@ -565,6 +567,80 @@ pub unsafe extern "C" fn gl_index_stats_json(handle: *const GlIndex) -> *mut c_c
     })
 }
 
+/// Full JSON blast-radius diff comparing two compiled atlases across JSONL records.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_diff_atlases_json(
+    old_atlas_ptr: *const u8,
+    old_atlas_len: usize,
+    new_atlas_ptr: *const u8,
+    new_atlas_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+    eps_ptr: *const u8,
+    eps_len: usize,
+    limit: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if old_atlas_len == 0 || new_atlas_len == 0 {
+            return Err("old and new atlas payloads must be non-empty".to_string());
+        }
+        let old_str = utf8_from_raw(old_atlas_ptr, old_atlas_len, "old_atlas")?;
+        let new_str = utf8_from_raw(new_atlas_ptr, new_atlas_len, "new_atlas")?;
+        let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+        let eps_str = utf8_from_raw(eps_ptr, eps_len, "eps")?;
+
+        let old_atlas = Atlas2D::from_json_str(old_str).map_err(|e| e.to_string())?;
+        let new_atlas = Atlas2D::from_json_str(new_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            parse_records_jsonl(rec_str).map_err(|e| e.to_string())?
+        };
+        let eps = Rat::parse(eps_str).map_err(|e| e.to_string())?;
+        let rep = diff_atlases(&old_atlas, &new_atlas, &records, eps, limit)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Full JSON boundary-mining bridge report (`graphula-lookup.boundary/v1`).
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_mine_boundary_json(
+    handle: *const GlIndex,
+    eps_ptr: *const u8,
+    eps_len: usize,
+    limit: usize,
+    target_ptr: *const u8,
+    target_len: usize,
+    k_context: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let es = utf8_from_raw(eps_ptr, eps_len, "eps")?;
+        let eps = Rat::parse(es).map_err(|e| e.to_string())?;
+        let target = if target_len == 0 {
+            None
+        } else {
+            let t = utf8_from_raw(target_ptr, target_len, "target")?;
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        };
+        let rep = mine_boundary(idx, eps, limit, target, k_context).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,6 +822,56 @@ mod tests {
             );
             assert!(bad_den.is_null());
             assert!(gl_last_error_len() > 0);
+        }
+    }
+
+    #[test]
+    fn ffi_diff_atlases_and_mine_boundary_work_and_fail_closed() {
+        let v1 = fixture_bytes("tiered-slo-atlas2d.json");
+        let v2 = fixture_bytes("tiered-slo-v2-atlas2d.json");
+        let records = fixture_bytes("sample-records.jsonl");
+
+        unsafe {
+            let diff = take_cstr(gl_diff_atlases_json(
+                v1.as_ptr(),
+                v1.len(),
+                v2.as_ptr(),
+                v2.len(),
+                records.as_ptr(),
+                records.len(),
+                b"5".as_ptr(),
+                1,
+                10,
+            ));
+            assert!(diff.contains("\"kind\":\"diff_atlas\""));
+            assert!(diff.contains("\"flipped_count\":6"));
+
+            let idx = gl_index_new(v1.as_ptr(), v1.len(), records.as_ptr(), records.len());
+            assert!(!idx.is_null());
+            let mined = take_cstr(gl_index_mine_boundary_json(
+                idx,
+                b"5".as_ptr(),
+                1,
+                5,
+                ptr::null(),
+                0,
+                2,
+            ));
+            assert!(mined.contains("\"kind\":\"mine_boundary\""));
+            assert!(mined.contains("\"certified_count\":5"));
+
+            assert!(gl_index_mine_boundary_json(
+                idx,
+                b"5".as_ptr(),
+                1,
+                5,
+                b"unknown_verdict".as_ptr(),
+                15,
+                2,
+            )
+            .is_null());
+            assert!(gl_last_error_len() > 0);
+            gl_index_free(idx);
         }
     }
 }
