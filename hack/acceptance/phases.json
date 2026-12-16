@@ -1,0 +1,19 @@
+{
+  "phases": [
+    {
+      "id": "M0",
+      "status": "done",
+      "gate": "hack/acceptance/m0.sh"
+    },
+    {
+      "id": "M1",
+      "status": "planned",
+      "gate": "hack/acceptance/m1.sh"
+    },
+    {
+      "id": "M2",
+      "status": "planned",
+      "gate": "hack/acceptance/m2.sh"
+    }
+  ]
+}
