@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::atlas::PartialAxis;
+use crate::atlas::{Atlas2D, PartialAxis};
+use crate::diff::{diff_atlases, evaluate_point_cliff, CliffBandWindow};
 use crate::error::LookupError;
-use crate::index::RegimeIndex;
+use crate::index::{RecordInput, RegimeIndex};
 use crate::json::JsonValue;
 use crate::rational::{rat_to_string, Rat};
 
@@ -783,6 +784,432 @@ pub fn export_explorer_html(
     Ok(html)
 }
 
+/// Renders a standalone zero-dependency offline HTML+SVG blast-radius diff view
+/// comparing `old_atlas` and `new_atlas` across `records`.
+pub fn export_diff_html(
+    old_atlas: &Atlas2D,
+    new_atlas: &Atlas2D,
+    records: &[RecordInput],
+    eps: Rat,
+    max_points: usize,
+) -> Result<String, LookupError> {
+    if eps < Rat::ZERO {
+        return Err(LookupError("export-diff --eps must be >= 0".to_string()));
+    }
+    let report = diff_atlases(old_atlas, new_atlas, records, eps, 50)?;
+    let tf = PlotTransform {
+        x_min: new_atlas.x_min_f.min(old_atlas.x_min_f),
+        x_span: (new_atlas.x_max_f.max(old_atlas.x_max_f)
+            - new_atlas.x_min_f.min(old_atlas.x_min_f))
+        .abs()
+        .max(1e-12),
+        y_min: new_atlas.y_min_f.min(old_atlas.y_min_f),
+        y_span: (new_atlas.y_max_f.max(old_atlas.y_max_f)
+            - new_atlas.y_min_f.min(old_atlas.y_min_f))
+        .abs()
+        .max(1e-12),
+    };
+
+    let mut verdict_colors: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    for r in new_atlas.regimes.iter().chain(old_atlas.regimes.iter()) {
+        if !verdict_colors.contains_key(&r.verdict) {
+            let ci = verdict_colors.len() % VERDICT_PALETTE.len();
+            verdict_colors.insert(r.verdict.clone(), VERDICT_PALETTE[ci]);
+        }
+    }
+
+    let old_win = CliffBandWindow::new(old_atlas, eps);
+    let new_win = CliffBandWindow::new(new_atlas, eps);
+
+    let mut flipped_dots = Vec::new();
+    let mut fragile_dots = Vec::new();
+    let mut unchanged_dots = Vec::new();
+    for (rec_idx, rec) in records.iter().enumerate() {
+        let xf = rec.x.to_f64();
+        let yf = rec.y.to_f64();
+        let old_e = evaluate_point_cliff(old_atlas, rec.x, rec.y, xf, yf, &old_win);
+        let new_e = evaluate_point_cliff(new_atlas, rec.x, rec.y, xf, yf, &new_win);
+        let is_flip = old_e.verdict != new_e.verdict;
+        let is_fragile = !is_flip && !old_e.in_band && new_e.in_band;
+        let item = (rec_idx, old_e, new_e);
+        if is_flip {
+            flipped_dots.push(item);
+        } else if is_fragile {
+            fragile_dots.push(item);
+        } else {
+            unchanged_dots.push(item);
+        }
+    }
+
+    let cap = max_points.max(1);
+    let mut plotted_count = 0usize;
+    let mut svg = String::with_capacity(32_768);
+    let _ = writeln!(
+        svg,
+        r##"<svg id="diff-svg" viewBox="0 0 {SVG_W:.0} {SVG_H:.0}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Graphula-Lookup policy blast-radius diff">"##
+    );
+    svg.push_str(
+        r##"<defs>
+  <clipPath id="diff-clip">
+    <rect x="72" y="36" width="756" height="566"/>
+  </clipPath>
+</defs>
+<rect x="0" y="0" width="860" height="660" rx="12" fill="#0b1120"/>
+<rect x="72" y="36" width="756" height="566" fill="#0f172a" stroke="#334155" stroke-width="1"/>"##,
+    );
+
+    let ticks = 5usize;
+    let _ = writeln!(svg, r##"<g id="layer-grid">"##);
+    for ti in 0..=ticks {
+        let frac = (ti as f64) / (ticks as f64);
+        let x_val = tf.x_min + frac * tf.x_span;
+        let sx = tf.sx(x_val);
+        let y_val = tf.y_min + frac * tf.y_span;
+        let sy = tf.sy(y_val);
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{sx:.2}" y1="{PAD_T:.2}" x2="{sx:.2}" y2="{:.2}" stroke="#1e293b" stroke-width="1"/>"##,
+            PAD_T + PLOT_H
+        );
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{PAD_L:.2}" y1="{sy:.2}" x2="{:.2}" y2="{sy:.2}" stroke="#1e293b" stroke-width="1"/>"##,
+            PAD_L + PLOT_W
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{sx:.2}" y="{:.2}" fill="#94a3b8" font-size="11" text-anchor="middle">{x_val:.1}</text>"##,
+            PAD_T + PLOT_H + 18.0
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" fill="#94a3b8" font-size="11" text-anchor="end">{y_val:.1}</text>"##,
+            PAD_L - 8.0,
+            sy + 4.0
+        );
+    }
+    let _ = writeln!(
+        svg,
+        r##"<text x="{:.2}" y="{:.2}" fill="#cbd5e1" font-size="12" font-weight="600" text-anchor="middle">{}</text>"##,
+        PAD_L + PLOT_W * 0.5,
+        SVG_H - 12.0,
+        escape_html(&new_atlas.axis_x)
+    );
+    let _ = writeln!(
+        svg,
+        r##"<text x="18" y="{:.2}" fill="#cbd5e1" font-size="12" font-weight="600" text-anchor="middle" transform="rotate(-90 18 {:.2})">{}</text>"##,
+        PAD_T + PLOT_H * 0.5,
+        PAD_T + PLOT_H * 0.5,
+        escape_html(&new_atlas.axis_y)
+    );
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-new-polygons" clip-path="url(#diff-clip)">"##
+    );
+    for (r_idx, r) in new_atlas.regimes.iter().enumerate() {
+        let (stroke_c, fill_c) = verdict_colors
+            .get(&r.verdict)
+            .copied()
+            .unwrap_or(VERDICT_PALETTE[0]);
+        let mut pts_attr = String::new();
+        let mut cx = 0.0f64;
+        let mut cy = 0.0f64;
+        for (vi, v) in r.vertices.iter().enumerate() {
+            let px = tf.sx(v[0].to_f64());
+            let py = tf.sy(v[1].to_f64());
+            cx += px;
+            cy += py;
+            if vi > 0 {
+                pts_attr.push(' ');
+            }
+            let _ = write!(pts_attr, "{px:.2},{py:.2}");
+        }
+        let vn = r.vertices.len().max(1) as f64;
+        let label = format!("v2 R{} · {}", r_idx, r.verdict);
+        let _ = writeln!(
+            svg,
+            r##"<polygon points="{pts_attr}" fill="{fill_c}" stroke="{stroke_c}" stroke-width="1.1" stroke-opacity="0.7"><title>{}</title></polygon>"##,
+            escape_html(&label)
+        );
+        let _ = writeln!(
+            svg,
+            r##"<text x="{:.2}" y="{:.2}" fill="{stroke_c}" font-size="11" font-weight="700" text-anchor="middle" opacity="0.9">{}</text>"##,
+            cx / vn,
+            cy / vn,
+            escape_html(&label)
+        );
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-old-cliffs" clip-path="url(#diff-clip)">"##
+    );
+    for ce in &old_atlas.cliffs {
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,4"><title>{}</title></line>"##,
+            tf.sx(ce.p0f[0]),
+            tf.sy(ce.p0f[1]),
+            tf.sx(ce.p1f[0]),
+            tf.sy(ce.p1f[1]),
+            escape_html(&format!(
+                "Old cliff: {} <-> {}",
+                ce.left_verdict, ce.right_verdict
+            ))
+        );
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-new-cliffs" clip-path="url(#diff-clip)">"##
+    );
+    for ce in &new_atlas.cliffs {
+        let _ = writeln!(
+            svg,
+            r##"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="#f43f5e" stroke-width="2.5" stroke-linecap="round"><title>{}</title></line>"##,
+            tf.sx(ce.p0f[0]),
+            tf.sy(ce.p0f[1]),
+            tf.sx(ce.p1f[0]),
+            tf.sy(ce.p1f[1]),
+            escape_html(&format!(
+                "New cliff: {} <-> {}",
+                ce.left_verdict, ce.right_verdict
+            ))
+        );
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let emit_dot = |svg: &mut String,
+                    rec: &RecordInput,
+                    old_e: &crate::diff::PointCliffEval,
+                    new_e: &crate::diff::PointCliffEval,
+                    radius: &str,
+                    fill: &str,
+                    stroke: &str,
+                    stroke_w: &str,
+                    opacity: &str| {
+        let sx = tf.sx(rec.x.to_f64());
+        let sy = tf.sy(rec.y.to_f64());
+        let old_d = if old_e.cliff_dist.is_finite() {
+            format!("{:.4}", old_e.cliff_dist)
+        } else {
+            "inf".to_string()
+        };
+        let new_d = if new_e.cliff_dist.is_finite() {
+            format!("{:.4}", new_e.cliff_dist)
+        } else {
+            "inf".to_string()
+        };
+        let tip = format!(
+            "{} ({}, {}) {} -> {} (old_d={}, new_d={})",
+            rec.id, rec.x, rec.y, old_e.verdict, new_e.verdict, old_d, new_d
+        );
+        let _ = writeln!(
+            svg,
+            r##"<circle class="diff-dot" cx="{sx:.2}" cy="{sy:.2}" r="{radius}" fill="{fill}" fill-opacity="{opacity}" stroke="{stroke}" stroke-width="{stroke_w}" data-id="{}" data-x="{}" data-y="{}" data-old="{}" data-new="{}" data-old-d="{}" data-new-d="{}" tabindex="0"><title>{}</title></circle>"##,
+            escape_html(&rec.id),
+            escape_html(&rat_to_string(rec.x)),
+            escape_html(&rat_to_string(rec.y)),
+            escape_html(&old_e.verdict),
+            escape_html(&new_e.verdict),
+            escape_html(&old_d),
+            escape_html(&new_d),
+            escape_html(&tip)
+        );
+    };
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-unchanged" clip-path="url(#diff-clip)">"##
+    );
+    let rem_after_priority = cap.saturating_sub(flipped_dots.len() + fragile_dots.len());
+    if rem_after_priority > 0 && !unchanged_dots.is_empty() {
+        let stride = (unchanged_dots.len() / rem_after_priority).max(1);
+        for (ri, old_e, new_e) in unchanged_dots
+            .iter()
+            .step_by(stride)
+            .take(rem_after_priority)
+        {
+            emit_dot(
+                &mut svg,
+                &records[*ri],
+                old_e,
+                new_e,
+                "2.4",
+                "#64748b",
+                "none",
+                "0",
+                "0.55",
+            );
+            plotted_count += 1;
+        }
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-newly-fragile" clip-path="url(#diff-clip)">"##
+    );
+    let frag_budget = cap.saturating_sub(flipped_dots.len().min(cap));
+    for (ri, old_e, new_e) in fragile_dots.iter().take(frag_budget) {
+        emit_dot(
+            &mut svg,
+            &records[*ri],
+            old_e,
+            new_e,
+            "4.2",
+            "#fbbf24",
+            "#0b1120",
+            "1.2",
+            "0.92",
+        );
+        plotted_count += 1;
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+
+    let _ = writeln!(
+        svg,
+        r##"<g id="layer-flipped" clip-path="url(#diff-clip)">"##
+    );
+    for (ri, old_e, new_e) in flipped_dots.iter().take(cap) {
+        emit_dot(
+            &mut svg,
+            &records[*ri],
+            old_e,
+            new_e,
+            "4.8",
+            "#f43f5e",
+            "#f8fafc",
+            "1.5",
+            "0.96",
+        );
+        plotted_count += 1;
+    }
+    let _ = writeln!(svg, r##"</g>"##);
+    let _ = writeln!(svg, r##"</svg>"##);
+
+    let mut tm_rows = String::new();
+    if report.transition_matrix.is_empty() {
+        tm_rows.push_str("<tr><td colspan=\"2\">No transitions</td></tr>");
+    } else {
+        for (k, v) in &report.transition_matrix {
+            let _ = writeln!(
+                tm_rows,
+                "<tr><td>{}</td><td style=\"text-align:right;font-weight:700\">{}</td></tr>",
+                escape_html(k),
+                v
+            );
+        }
+    }
+
+    let meta_json = escape_json_for_script(&report.to_json().to_json_string());
+    let html = format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{old_id} -> {new_id} — Blast-Radius Diff</title>
+<style>
+  :root {{ color-scheme: dark; --bg: #020617; --card: #0f172a; --border: #1e293b; --text: #e2e8f0; --muted: #94a3b8; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 20px; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.45; }}
+  .header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 16px; }}
+  .header h1 {{ margin: 0; font-size: 20px; font-weight: 700; }}
+  .subtitle {{ color: var(--muted); font-size: 13px; }}
+  .grid {{ display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }}
+  @media (max-width: 980px) {{ .grid {{ grid-template-columns: 1fr; }} }}
+  .panel {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }}
+  #diff-svg {{ width: 100%; height: auto; display: block; border-radius: 8px; }}
+  .kpi-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }}
+  .kpi {{ background: #0b1120; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }}
+  .kpi-label {{ font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }}
+  .kpi-val {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
+  .section-title {{ font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin: 14px 0 8px; }}
+  table.tm {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+  table.tm td {{ padding: 4px 6px; border-bottom: 1px solid var(--border); }}
+  .toggles label {{ display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 5px 0; cursor: pointer; }}
+  pre#inspector {{ margin: 0; background: #0b1120; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; }}
+  circle.diff-dot {{ cursor: pointer; }}
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>Policy Blast-Radius Diff: {old_id} &rarr; {new_id}</h1>
+  <div class="subtitle">Total: {n_rec} · Plotted: {plotted} · eps={eps_s}</div>
+</div>
+<div class="grid">
+  <div class="panel">{svg}</div>
+  <div class="panel">
+    <div class="kpi-row">
+      <div class="kpi"><div class="kpi-label">Flipped Verdicts</div><div class="kpi-val" style="color:#fb7185">{flips} ({rate:.2}%)</div></div>
+      <div class="kpi"><div class="kpi-label">Newly Near Cliff</div><div class="kpi-val" style="color:#fbbf24">{frag}</div></div>
+      <div class="kpi"><div class="kpi-label">Left Cliff-Band</div><div class="kpi-val" style="color:#2dd4bf">{left_b}</div></div>
+      <div class="kpi"><div class="kpi-label">Unchanged</div><div class="kpi-val">{unchanged}</div></div>
+    </div>
+    <div class="section-title">Transition Matrix</div>
+    <table class="tm">{tm_rows}</table>
+    <div class="section-title">Layers</div>
+    <div class="toggles">
+      <label><input type="checkbox" data-layer="layer-new-polygons" checked/> v2 Regime Polygons</label>
+      <label><input type="checkbox" data-layer="layer-old-cliffs" checked/> Old Cliff Walls (dashed)</label>
+      <label><input type="checkbox" data-layer="layer-new-cliffs" checked/> New Cliff Walls (solid)</label>
+      <label><input type="checkbox" data-layer="layer-flipped" checked/> Flipped Verdicts (crimson)</label>
+      <label><input type="checkbox" data-layer="layer-newly-fragile" checked/> Newly Near Cliff (gold)</label>
+      <label><input type="checkbox" data-layer="layer-unchanged" checked/> Unchanged Records (slate)</label>
+    </div>
+    <div class="section-title">Record Inspector</div>
+    <pre id="inspector">Hover or click any record dot to inspect verdict transitions and cliff-distance shift.</pre>
+  </div>
+</div>
+<script type="application/json" id="diff-meta">{meta_json}</script>
+<script>
+(function() {{
+  document.querySelectorAll('input[data-layer]').forEach(function(cb) {{
+    cb.addEventListener('change', function() {{
+      var el = document.getElementById(cb.getAttribute('data-layer'));
+      if (el) el.style.display = cb.checked ? '' : 'none';
+    }});
+  }});
+  var insp = document.getElementById('inspector');
+  document.querySelectorAll('circle.diff-dot').forEach(function(dot) {{
+    var show = function() {{
+      insp.textContent =
+        'id: ' + dot.getAttribute('data-id') + '\n' +
+        'x: ' + dot.getAttribute('data-x') + ', y: ' + dot.getAttribute('data-y') + '\n' +
+        'verdict: ' + dot.getAttribute('data-old') + ' -> ' + dot.getAttribute('data-new') + '\n' +
+        'cliff_dist: ' + dot.getAttribute('data-old-d') + ' -> ' + dot.getAttribute('data-new-d');
+    }};
+    dot.addEventListener('mouseenter', show);
+    dot.addEventListener('click', show);
+    dot.addEventListener('focus', show);
+  }});
+}})();
+</script>
+</body>
+</html>
+"##,
+        old_id = escape_html(&old_atlas.graph_id),
+        new_id = escape_html(&new_atlas.graph_id),
+        n_rec = report.n_records,
+        plotted = plotted_count,
+        eps_s = escape_html(&rat_to_string(eps)),
+        svg = svg,
+        flips = report.flipped_count,
+        rate = report.flip_rate * 100.0,
+        frag = report.newly_near_cliff_count,
+        left_b = report.left_cliff_band_count,
+        unchanged = report.unchanged_count,
+        tm_rows = tm_rows,
+        meta_json = meta_json,
+    );
+    Ok(html)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +1277,47 @@ mod tests {
         let html = export_explorer_html(&idx, &ExplorerOptions::default()).unwrap();
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn diff_html_renders_layers_and_escapes_xss() {
+        let p2 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("tiered-slo-v2-atlas2d.json");
+        let v1 = load_tiered_atlas();
+        let v2 =
+            crate::atlas::Atlas2D::from_json_str(&std::fs::read_to_string(p2).unwrap()).unwrap();
+        let records = vec![
+            RecordInput {
+                id: "<img src=x onerror=alert(1)>".to_string(),
+                x: Rat::from_int(87),
+                y: Rat::from_int(10),
+                tags: vec![],
+            },
+            RecordInput {
+                id: "frag".to_string(),
+                x: Rat::from_int(81),
+                y: Rat::from_int(10),
+                tags: vec![],
+            },
+        ];
+        let html = export_diff_html(&v1, &v2, &records, Rat::from_int(5), 500).unwrap();
+        assert!(html.contains("<svg id=\"diff-svg\""));
+        for layer in [
+            "layer-new-polygons",
+            "layer-old-cliffs",
+            "layer-new-cliffs",
+            "layer-flipped",
+            "layer-newly-fragile",
+            "layer-unchanged",
+        ] {
+            assert!(html.contains(layer));
+        }
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        let stripped = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+        assert!(!stripped.contains("http://") && !stripped.contains("https://"));
     }
 }

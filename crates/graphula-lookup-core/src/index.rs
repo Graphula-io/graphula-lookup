@@ -382,6 +382,26 @@ pub struct RegimeIndex {
     outside_scope_count: usize,
 }
 
+pub(crate) fn cliff_band_tol(atlas: &Atlas2D, eps_f: f64) -> f64 {
+    let dom_scale = (atlas.x_max_f - atlas.x_min_f)
+        .abs()
+        .max((atlas.y_max_f - atlas.y_min_f).abs());
+    let coord_scale = atlas
+        .x_min_f
+        .abs()
+        .max(atlas.x_max_f.abs())
+        .max(atlas.y_min_f.abs())
+        .max(atlas.y_max_f.abs())
+        .max(dom_scale);
+    let dsq_err = 64.0 * f64::EPSILON * (dom_scale * dom_scale).max(1.0);
+    let linear_err = 64.0 * f64::EPSILON * (coord_scale + eps_f);
+    if eps_f > 0.0 {
+        (dsq_err / (2.0 * eps_f)).max((eps_f + dom_scale) * 1e-11) + linear_err + 1e-10
+    } else {
+        (dsq_err.sqrt() + linear_err).max(1e-7)
+    }
+}
+
 impl RegimeIndex {
     pub fn build(atlas: Atlas2D, inputs: &[RecordInput]) -> Self {
         let explicit_ids: Vec<String> = inputs.iter().map(|r| r.id.clone()).collect();
@@ -974,24 +994,7 @@ impl RegimeIndex {
             return Err(LookupError("cliff-band --eps must be >= 0".to_string()));
         }
         let eps_f = eps.to_f64();
-        let dom_scale = (self.atlas.x_max_f - self.atlas.x_min_f)
-            .abs()
-            .max((self.atlas.y_max_f - self.atlas.y_min_f).abs());
-        let coord_scale = self
-            .atlas
-            .x_min_f
-            .abs()
-            .max(self.atlas.x_max_f.abs())
-            .max(self.atlas.y_min_f.abs())
-            .max(self.atlas.y_max_f.abs())
-            .max(dom_scale);
-        let dsq_err = 64.0 * f64::EPSILON * (dom_scale * dom_scale).max(1.0);
-        let linear_err = 64.0 * f64::EPSILON * (coord_scale + eps_f);
-        let tol = if eps_f > 0.0 {
-            (dsq_err / (2.0 * eps_f)).max((eps_f + dom_scale) * 1e-11) + linear_err + 1e-10
-        } else {
-            (dsq_err.sqrt() + linear_err).max(1e-7)
-        };
+        let tol = cliff_band_tol(&self.atlas, eps_f);
         let search_hi = eps_f + tol;
         let exact_gate_lo = (eps_f - tol).max(0.0);
 

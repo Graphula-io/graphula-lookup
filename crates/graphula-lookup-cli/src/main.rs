@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    export_explorer_html, parse_json, parse_records_jsonl, run_benchmark, Atlas2D, ExplorerOptions,
-    JsonValue, PartialAxis, Rat, RegimeIndex, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
+    diff_atlases, export_diff_html, export_explorer_html, parse_json, parse_records_jsonl,
+    run_benchmark, Atlas2D, ExplorerOptions, JsonValue, PartialAxis, Rat, RegimeIndex,
+    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -21,6 +22,7 @@ fn usage() {
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
            graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl>] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
@@ -641,6 +643,79 @@ fn handle_serve_line(
     }
 }
 
+fn cmd_diff_atlas(args: &[String]) -> Result<(), String> {
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut eps = Rat::from_int(5);
+    let mut limit: usize = 25;
+    let mut out_html: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--old-atlas" => old_path = Some(next_arg(args, &mut i, "--old-atlas")?.to_string()),
+            "--new-atlas" => new_path = Some(next_arg(args, &mut i, "--new-atlas")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--eps" => {
+                eps = Rat::parse(next_arg(args, &mut i, "--eps")?).map_err(|e| e.to_string())?;
+            }
+            "--limit" => {
+                let raw = next_arg(args, &mut i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit '{}'", raw))?;
+            }
+            "--out-html" => out_html = Some(next_arg(args, &mut i, "--out-html")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let op = old_path.ok_or("diff-atlas requires --old-atlas")?;
+    let np = new_path.ok_or("diff-atlas requires --new-atlas")?;
+    let rp = records_path.ok_or("diff-atlas requires --records")?;
+    let old_atlas = load_atlas(&op)?;
+    let new_atlas = load_atlas(&np)?;
+    let raw_rec =
+        fs::read_to_string(&rp).map_err(|e| format!("failed to read records '{}': {}", rp, e))?;
+    let records = parse_records_jsonl(&raw_rec).map_err(|e| e.to_string())?;
+    let rep =
+        diff_atlases(&old_atlas, &new_atlas, &records, eps, limit).map_err(|e| e.to_string())?;
+
+    if let Some(ref html_dest) = out_html {
+        let html = export_diff_html(&old_atlas, &new_atlas, &records, eps, 1500)
+            .map_err(|e| e.to_string())?;
+        if let Some(parent) = Path::new(html_dest).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(html_dest, html).map_err(|e| format!("failed writing '{}': {}", html_dest, e))?;
+    }
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "diff-atlas ({} -> {}) N={} flipped={} ({:.2}%) newly_near_cliff={} left_band={}",
+            rep.old_graph_id,
+            rep.new_graph_id,
+            rep.n_records,
+            rep.flipped_count,
+            rep.flip_rate * 100.0,
+            rep.newly_near_cliff_count,
+            rep.left_cliff_band_count
+        );
+        for (k, v) in &rep.transition_matrix {
+            println!("  transition {}: {}", k, v);
+        }
+    }
+    Ok(())
+}
+
 fn cmd_export_html(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -889,6 +964,7 @@ fn main() {
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
+        "diff-atlas" => cmd_diff_atlas(&args[2..]),
         "export-html" => cmd_export_html(&args[2..]),
         "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
