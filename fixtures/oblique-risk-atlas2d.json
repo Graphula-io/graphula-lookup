@@ -1,0 +1,222 @@
+{
+  "adjacencies": [
+    {
+      "activated_branches": [
+        "verdict:review_cut"
+      ],
+      "deactivated_branches": [
+        "verdict:default"
+      ],
+      "edge": [
+        {
+          "x": "200/3",
+          "y": "0"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "clear",
+          "to": "review"
+        }
+      },
+      "left_regime": 0,
+      "right_regime": 1,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:alert_cut"
+      ],
+      "deactivated_branches": [
+        "verdict:review_cut"
+      ],
+      "edge": [
+        {
+          "x": "100",
+          "y": "12.5"
+        },
+        {
+          "x": "200/9",
+          "y": "100"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "review",
+          "to": "alert"
+        }
+      },
+      "left_regime": 1,
+      "right_regime": 2,
+      "tag_flips": {},
+      "value_jumps": {}
+    }
+  ],
+  "axis_x": "signal_a",
+  "axis_y": "signal_b",
+  "circumstances": {
+    "record_scope": "active"
+  },
+  "defaulted": [
+    "record_scope"
+  ],
+  "graph_id": "oblique-risk-policy-v1",
+  "regimes": [
+    {
+      "active_branches": [
+        "scope_gate:else",
+        "verdict:default"
+      ],
+      "area": "2500",
+      "area_fraction": "0.25",
+      "citations": [
+        "synth.oblique/v1#composite",
+        "synth.oblique/v1#verdict"
+      ],
+      "index": 0,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "clear",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "clear",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "0",
+          "y": "0"
+        },
+        {
+          "x": "200/3",
+          "y": "0"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        }
+      ],
+      "witness": {
+        "x": "200/9",
+        "y": "25"
+      }
+    },
+    {
+      "active_branches": [
+        "scope_gate:else",
+        "verdict:review_cut"
+      ],
+      "area": "36875/9",
+      "area_fraction": "59/144",
+      "citations": [
+        "synth.oblique/v1#composite",
+        "synth.oblique/v1#verdict"
+      ],
+      "index": 1,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "review",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "review",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "200/3",
+          "y": "0"
+        },
+        {
+          "x": "100",
+          "y": "0"
+        },
+        {
+          "x": "100",
+          "y": "12.5"
+        },
+        {
+          "x": "200/9",
+          "y": "100"
+        },
+        {
+          "x": "0",
+          "y": "100"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        }
+      ],
+      "witness": {
+        "x": "1300/27",
+        "y": "575/12"
+      }
+    },
+    {
+      "active_branches": [
+        "scope_gate:else",
+        "verdict:alert_cut"
+      ],
+      "area": "30625/9",
+      "area_fraction": "49/144",
+      "citations": [
+        "synth.oblique/v1#composite",
+        "synth.oblique/v1#verdict"
+      ],
+      "index": 2,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "alert",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "alert",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "100",
+          "y": "12.5"
+        },
+        {
+          "x": "100",
+          "y": "100"
+        },
+        {
+          "x": "200/9",
+          "y": "100"
+        }
+      ],
+      "witness": {
+        "x": "2000/27",
+        "y": "425/6"
+      }
+    }
+  ],
+  "schema": "graphula/v1",
+  "total_area": "10000"
+}

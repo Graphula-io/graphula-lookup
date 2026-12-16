@@ -1,0 +1,987 @@
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use crate::error::LookupError;
+use crate::json::{parse_json, JsonValue};
+use crate::rational::{gcd_u128, halfspace_eval_sign, BigRat, Rat, I512};
+
+pub const GRAPHULA_SCHEMA_V1: &str = "graphula/v1";
+pub const TILE_GRID: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalfSpace {
+    /// Inward half-space `a*x + b*y <= c` with primitive integer coefficients.
+    pub a: i128,
+    pub b: i128,
+    pub c: i128,
+}
+
+impl HalfSpace {
+    #[inline]
+    pub fn eval_sign(&self, x: Rat, y: Rat) -> Ordering {
+        halfspace_eval_sign(self.a, self.b, self.c, x, y)
+    }
+
+    #[inline]
+    pub fn contains(&self, x: Rat, y: Rat) -> bool {
+        self.eval_sign(x, y) != Ordering::Greater
+    }
+
+    #[inline]
+    pub fn strictly_inside(&self, x: Rat, y: Rat) -> bool {
+        self.eval_sign(x, y) == Ordering::Less
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RegimePolygon {
+    pub index: usize,
+    pub verdict: String,
+    pub vertices: Vec<[Rat; 2]>,
+    pub half_spaces: Vec<HalfSpace>,
+    pub x_min: Rat,
+    pub x_max: Rat,
+    pub y_min: Rat,
+    pub y_max: Rat,
+    /// Indices into `Atlas2D::cliffs` of every verdict-flipping edge adjacent to `self.verdict`
+    /// (including non-adjacent edges separated by same-verdict `rule_change` boundaries).
+    pub verdict_cliff_indices: Vec<usize>,
+    pub has_verdict_cliff: bool,
+}
+
+impl RegimePolygon {
+    pub fn contains_exact(&self, x: Rat, y: Rat) -> bool {
+        if x < self.x_min || x > self.x_max || y < self.y_min || y > self.y_max {
+            return false;
+        }
+        self.half_spaces.iter().all(|hs| hs.contains(x, y))
+    }
+
+    pub fn strictly_contains_exact(&self, x: Rat, y: Rat) -> bool {
+        if x <= self.x_min || x >= self.x_max || y <= self.y_min || y >= self.y_max {
+            return false;
+        }
+        self.half_spaces.iter().all(|hs| hs.strictly_inside(x, y))
+    }
+
+    /// Approximate Euclidean minimum squared distance + nearest edge endpoints from `(qx, qy)` to
+    /// any edge of this convex polygon (exact witness certification uses `Rat` / `BigRat`).
+    pub fn min_point_dist_sq_f64(&self, qx: f64, qy: f64) -> (f64, [f64; 2], [Rat; 2], [Rat; 2]) {
+        let mut best_sq = f64::INFINITY;
+        let mut best_pt = [0.0f64, 0.0f64];
+        let mut best_p0 = self.vertices[0];
+        let mut best_p1 = self.vertices[0];
+        let n = self.vertices.len();
+        for i in 0..n {
+            let e0 = self.vertices[i];
+            let e1 = self.vertices[(i + 1) % n];
+            let p0 = [e0[0].to_f64(), e0[1].to_f64()];
+            let p1 = [e1[0].to_f64(), e1[1].to_f64()];
+            let (dsq, proj) = seg_dist_sq_f64(qx, qy, p0, p1);
+            if dsq < best_sq {
+                best_sq = dsq;
+                best_pt = proj;
+                best_p0 = e0;
+                best_p1 = e1;
+            }
+        }
+        (best_sq, best_pt, best_p0, best_p1)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CliffEdge {
+    pub index: usize,
+    pub left_regime: usize,
+    pub right_regime: usize,
+    pub left_verdict: String,
+    pub right_verdict: String,
+    pub p0: [Rat; 2],
+    pub p1: [Rat; 2],
+    pub p0f: [f64; 2],
+    pub p1f: [f64; 2],
+}
+
+impl CliffEdge {
+    #[inline]
+    pub fn dist_sq_f64(&self, qx: f64, qy: f64) -> f64 {
+        seg_dist_sq_f64(qx, qy, self.p0f, self.p1f).0
+    }
+
+    /// Overflow-free exact check whether squared distance from `(qx, qy)` to segment `[p0, p1]`
+    /// is `<= eps^2` (using `BigRat` so any `i128` denominators compare without wrapping).
+    pub fn dist_sq_le_exact(&self, qx: Rat, qy: Rat, eps: Rat) -> bool {
+        let p0x = BigRat::from_rat(self.p0[0]);
+        let p0y = BigRat::from_rat(self.p0[1]);
+        let p1x = BigRat::from_rat(self.p1[0]);
+        let p1y = BigRat::from_rat(self.p1[1]);
+        let qxb = BigRat::from_rat(qx);
+        let qyb = BigRat::from_rat(qy);
+        let eps_b = BigRat::from_rat(eps);
+        let eps_sq = eps_b.mul_br(&eps_b);
+
+        let dx = p1x.sub_br(&p0x);
+        let dy = p1y.sub_br(&p0y);
+        let len_sq = dx.mul_br(&dx).add_br(&dy.mul_br(&dy));
+        let wx = qxb.sub_br(&p0x);
+        let wy = qyb.sub_br(&p0y);
+
+        if len_sq.is_zero() {
+            let d2 = wx.mul_br(&wx).add_br(&wy.mul_br(&wy));
+            return d2.cmp_br(&eps_sq) != Ordering::Greater;
+        }
+        let dot = wx.mul_br(&dx).add_br(&wy.mul_br(&dy));
+        if dot.num.signum() <= 0 {
+            let d2 = wx.mul_br(&wx).add_br(&wy.mul_br(&wy));
+            return d2.cmp_br(&eps_sq) != Ordering::Greater;
+        }
+        if dot.cmp_br(&len_sq) != Ordering::Less {
+            let ex = qxb.sub_br(&p1x);
+            let ey = qyb.sub_br(&p1y);
+            let d2 = ex.mul_br(&ex).add_br(&ey.mul_br(&ey));
+            return d2.cmp_br(&eps_sq) != Ordering::Greater;
+        }
+        // Perpendicular foot lies strictly on segment:
+        // dist_sq = cross^2 / len_sq <= eps_sq  <=>  cross^2 <= eps_sq * len_sq
+        let cross = wx.mul_br(&dy).sub_br(&wy.mul_br(&dx));
+        let cross_sq = cross.mul_br(&cross);
+        let rhs = eps_sq.mul_br(&len_sq);
+        cross_sq.cmp_br(&rhs) != Ordering::Greater
+    }
+}
+
+#[inline]
+pub fn seg_dist_sq_f64(qx: f64, qy: f64, p0: [f64; 2], p1: [f64; 2]) -> (f64, [f64; 2]) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 0.0 {
+        let ex = qx - p0[0];
+        let ey = qy - p0[1];
+        return (ex * ex + ey * ey, p0);
+    }
+    let t = (((qx - p0[0]) * dx + (qy - p0[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let px = p0[0] + t * dx;
+    let py = p0[1] + t * dy;
+    let ex = qx - px;
+    let ey = qy - py;
+    (ex * ex + ey * ey, [px, py])
+}
+
+#[derive(Debug, Clone)]
+enum TileCell {
+    Pure(usize),
+    Boundary(Vec<usize>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialAxis {
+    X,
+    Y,
+}
+
+#[derive(Debug, Clone)]
+pub struct SliceInterval {
+    pub regime_idx: usize,
+    pub verdict: String,
+    pub lo: Rat,
+    pub hi: Rat,
+}
+
+#[derive(Debug, Clone)]
+pub struct Atlas2D {
+    pub graph_id: String,
+    pub axis_x: String,
+    pub axis_y: String,
+    pub x_min: Rat,
+    pub x_max: Rat,
+    pub y_min: Rat,
+    pub y_max: Rat,
+    pub x_min_f: f64,
+    pub x_max_f: f64,
+    pub y_min_f: f64,
+    pub y_max_f: f64,
+    pub regimes: Vec<RegimePolygon>,
+    pub cliffs: Vec<CliffEdge>,
+    tiles: Vec<TileCell>,
+}
+
+fn parse_vertex(v: &JsonValue) -> Result<[Rat; 2], LookupError> {
+    let obj = v.as_obj()?;
+    let x = obj
+        .get("x")
+        .ok_or_else(|| LookupError("vertex missing 'x'".to_string()))?
+        .as_exact_rat()?;
+    let y = obj
+        .get("y")
+        .ok_or_else(|| LookupError("vertex missing 'y'".to_string()))?
+        .as_exact_rat()?;
+    Ok([x, y])
+}
+
+fn extract_verdict(outputs: &JsonValue) -> Result<String, LookupError> {
+    let obj = outputs.as_obj()?;
+    if obj.is_empty() {
+        return Err(LookupError("regime outputs map is empty".to_string()));
+    }
+    // Prefer "verdict" if present, otherwise first deterministic key in BTreeMap.
+    let (_out_name, out_val) = obj
+        .get_key_value("verdict")
+        .unwrap_or_else(|| obj.iter().next().unwrap());
+    let out_obj = out_val.as_obj()?;
+    let at_wit = out_obj
+        .get("at_witness")
+        .or_else(|| out_obj.get("formula"))
+        .ok_or_else(|| LookupError("regime output missing 'at_witness'/'formula'".to_string()))?
+        .as_obj()?;
+    let status = at_wit
+        .get("status")
+        .ok_or_else(|| LookupError("output missing 'status'".to_string()))?
+        .as_str()?;
+    if status != "determined" {
+        return Ok(status.to_string());
+    }
+    if let Some(sym) = at_wit.get("sym") {
+        return Ok(sym.as_str()?.to_string());
+    }
+    if let Some(val) = at_wit.get("value") {
+        return Ok(val.as_exact_rat()?.to_string());
+    }
+    if let Some(tags) = at_wit.get("tags") {
+        let arr = tags.as_arr()?;
+        let mut parts = Vec::with_capacity(arr.len());
+        for t in arr {
+            parts.push(t.as_str()?.to_string());
+        }
+        return Ok(parts.join("+"));
+    }
+    Ok("determined".to_string())
+}
+
+fn ensure_ccw(verts: &mut [[Rat; 2]]) -> Result<(), LookupError> {
+    let n = verts.len();
+    if n < 3 {
+        return Err(LookupError(format!(
+            "regime polygon needs >= 3 vertices, got {}",
+            n
+        )));
+    }
+    let mut area2 = Rat::ZERO;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let term = verts[i][0]
+            .checked_mul(verts[j][1])?
+            .checked_sub(verts[j][0].checked_mul(verts[i][1])?)?;
+        area2 = area2.checked_add(term)?;
+    }
+    if area2.is_zero() {
+        return Err(LookupError(
+            "degenerate zero-area regime polygon".to_string(),
+        ));
+    }
+    if area2.num < 0 {
+        verts.reverse();
+    }
+    Ok(())
+}
+
+fn lcm_u128_checked(a: u128, b: u128) -> Result<u128, LookupError> {
+    let g = gcd_u128(a, b);
+    (a / g)
+        .checked_mul(b)
+        .ok_or_else(|| LookupError("half-space denominator LCM overflow".to_string()))
+}
+
+fn build_inward_halfspace(p0: [Rat; 2], p1: [Rat; 2]) -> Result<HalfSpace, LookupError> {
+    let dx = p1[0].checked_sub(p0[0])?;
+    let dy = p1[1].checked_sub(p0[1])?;
+    // For CCW edge p0 -> p1: (x - p0.x)*dy - (y - p0.y)*dx <= 0
+    // => dy*x + (-dx)*y <= dy*p0.x - dx*p0.y
+    let a_r = dy;
+    let b_r = dx.checked_neg()?;
+    let c_r = dy.checked_mul(p0[0])?.checked_sub(dx.checked_mul(p0[1])?)?;
+
+    let l_ab = lcm_u128_checked(a_r.den as u128, b_r.den as u128)?;
+    let l_all = lcm_u128_checked(l_ab, c_r.den as u128)?;
+
+    let scale_term = |r: Rat| -> Result<i128, LookupError> {
+        let mul = l_all / (r.den as u128);
+        let prod = I512::mul_i128(r.num, 1).scale_u128(mul);
+        prod.try_to_i128()
+            .ok_or_else(|| LookupError("half-space i128 overflow".to_string()))
+    };
+
+    let a_i = scale_term(a_r)?;
+    let b_i = scale_term(b_r)?;
+    let c_i = scale_term(c_r)?;
+    let g_ab = gcd_u128(a_i.unsigned_abs(), b_i.unsigned_abs());
+    let g = gcd_u128(g_ab, c_i.unsigned_abs()).max(1) as i128;
+
+    Ok(HalfSpace {
+        a: a_i / g,
+        b: b_i / g,
+        c: c_i / g,
+    })
+}
+
+fn polygon_intersects_box(poly: &RegimePolygon, x0: Rat, x1: Rat, y0: Rat, y1: Rat) -> bool {
+    if poly.x_max < x0 || poly.x_min > x1 || poly.y_max < y0 || poly.y_min > y1 {
+        return false;
+    }
+    for hs in &poly.half_spaces {
+        let cx = if hs.a >= 0 { x0 } else { x1 };
+        let cy = if hs.b >= 0 { y0 } else { y1 };
+        if hs.eval_sign(cx, cy) == Ordering::Greater {
+            return false;
+        }
+    }
+    true
+}
+
+impl Atlas2D {
+    pub fn from_json_str(raw: &str) -> Result<Self, LookupError> {
+        let val = parse_json(raw)?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, LookupError> {
+        let obj = val.as_obj()?;
+        let schema = obj
+            .get("schema")
+            .ok_or_else(|| LookupError("atlas missing 'schema'".to_string()))?
+            .as_str()?;
+        if schema != GRAPHULA_SCHEMA_V1 {
+            return Err(LookupError(format!(
+                "unsupported atlas schema '{}'; expected '{}'",
+                schema, GRAPHULA_SCHEMA_V1
+            )));
+        }
+        let graph_id = obj
+            .get("graph_id")
+            .ok_or_else(|| LookupError("atlas missing 'graph_id'".to_string()))?
+            .as_str()?
+            .to_string();
+        let axis_x = obj
+            .get("axis_x")
+            .ok_or_else(|| {
+                LookupError("atlas missing 'axis_x' (expected atlas2d JSON)".to_string())
+            })?
+            .as_str()?
+            .to_string();
+        let axis_y = obj
+            .get("axis_y")
+            .ok_or_else(|| {
+                LookupError("atlas missing 'axis_y' (expected atlas2d JSON)".to_string())
+            })?
+            .as_str()?
+            .to_string();
+
+        let regimes_arr = obj
+            .get("regimes")
+            .ok_or_else(|| LookupError("atlas missing 'regimes'".to_string()))?
+            .as_arr()?;
+        if regimes_arr.is_empty() {
+            return Err(LookupError("atlas has zero regimes".to_string()));
+        }
+
+        let mut regimes = Vec::with_capacity(regimes_arr.len());
+        let mut gx_min: Option<Rat> = None;
+        let mut gx_max: Option<Rat> = None;
+        let mut gy_min: Option<Rat> = None;
+        let mut gy_max: Option<Rat> = None;
+
+        for (pos, rv) in regimes_arr.iter().enumerate() {
+            let robj = rv.as_obj()?;
+            let idx = robj
+                .get("index")
+                .map(|v| {
+                    let raw_i = v.as_i128()?;
+                    usize::try_from(raw_i)
+                        .map_err(|_| LookupError(format!("regime index out of range: {}", raw_i)))
+                })
+                .transpose()?
+                .unwrap_or(pos);
+            let verdict = extract_verdict(
+                robj.get("outputs")
+                    .ok_or_else(|| LookupError("regime missing 'outputs'".to_string()))?,
+            )?;
+            let v_arr = robj
+                .get("vertices")
+                .ok_or_else(|| LookupError("regime missing 'vertices'".to_string()))?
+                .as_arr()?;
+            let mut vertices = Vec::with_capacity(v_arr.len());
+            for pv in v_arr {
+                vertices.push(parse_vertex(pv)?);
+            }
+            ensure_ccw(&mut vertices)?;
+
+            let mut half_spaces = Vec::with_capacity(vertices.len());
+            let mut rx_min = vertices[0][0];
+            let mut rx_max = vertices[0][0];
+            let mut ry_min = vertices[0][1];
+            let mut ry_max = vertices[0][1];
+
+            for i in 0..vertices.len() {
+                let p0 = vertices[i];
+                let p1 = vertices[(i + 1) % vertices.len()];
+                if p0[0] != p1[0] || p0[1] != p1[1] {
+                    half_spaces.push(build_inward_halfspace(p0, p1)?);
+                }
+                if p0[0] < rx_min {
+                    rx_min = p0[0];
+                }
+                if p0[0] > rx_max {
+                    rx_max = p0[0];
+                }
+                if p0[1] < ry_min {
+                    ry_min = p0[1];
+                }
+                if p0[1] > ry_max {
+                    ry_max = p0[1];
+                }
+            }
+
+            gx_min = Some(match gx_min {
+                Some(m) => m.min(rx_min),
+                None => rx_min,
+            });
+            gx_max = Some(match gx_max {
+                Some(m) => m.max(rx_max),
+                None => rx_max,
+            });
+            gy_min = Some(match gy_min {
+                Some(m) => m.min(ry_min),
+                None => ry_min,
+            });
+            gy_max = Some(match gy_max {
+                Some(m) => m.max(ry_max),
+                None => ry_max,
+            });
+
+            regimes.push(RegimePolygon {
+                index: idx,
+                verdict,
+                vertices,
+                half_spaces,
+                x_min: rx_min,
+                x_max: rx_max,
+                y_min: ry_min,
+                y_max: ry_max,
+                verdict_cliff_indices: Vec::new(),
+                has_verdict_cliff: false,
+            });
+        }
+
+        // Keep regime indices aligned with vector slots
+        regimes.sort_by_key(|r| r.index);
+        for (slot, r) in regimes.iter().enumerate() {
+            if r.index != slot {
+                return Err(LookupError(format!(
+                    "regime indices must be contiguous 0..N-1 (expected {}, got {})",
+                    slot, r.index
+                )));
+            }
+        }
+
+        let x_min = gx_min.unwrap();
+        let x_max = gx_max.unwrap();
+        let y_min = gy_min.unwrap();
+        let y_max = gy_max.unwrap();
+        if x_min >= x_max || y_min >= y_max {
+            return Err(LookupError(
+                "atlas domain box must have positive area".to_string(),
+            ));
+        }
+
+        let mut cliffs = Vec::new();
+        if let Some(adj_val) = obj.get("adjacencies") {
+            for av in adj_val.as_arr()? {
+                let aobj = av.as_obj()?;
+                let left_raw = aobj
+                    .get("left_regime")
+                    .ok_or_else(|| LookupError("adjacency missing 'left_regime'".to_string()))?
+                    .as_i128()?;
+                let right_raw = aobj
+                    .get("right_regime")
+                    .ok_or_else(|| LookupError("adjacency missing 'right_regime'".to_string()))?
+                    .as_i128()?;
+                let left = usize::try_from(left_raw).map_err(|_| {
+                    LookupError(format!("adjacency left_regime out of range: {}", left_raw))
+                })?;
+                let right = usize::try_from(right_raw).map_err(|_| {
+                    LookupError(format!(
+                        "adjacency right_regime out of range: {}",
+                        right_raw
+                    ))
+                })?;
+                if left >= regimes.len() || right >= regimes.len() {
+                    return Err(LookupError(
+                        "adjacency regime index out of range".to_string(),
+                    ));
+                }
+                if left == right {
+                    return Err(LookupError(format!(
+                        "adjacency cannot connect regime {} to itself",
+                        left
+                    )));
+                }
+                let lv = &regimes[left].verdict;
+                let rv = &regimes[right].verdict;
+                if lv == rv {
+                    continue;
+                }
+                let edge_arr = aobj
+                    .get("edge")
+                    .ok_or_else(|| LookupError("adjacency missing 'edge'".to_string()))?
+                    .as_arr()?;
+                if edge_arr.len() != 2 {
+                    return Err(LookupError(
+                        "adjacency edge must have 2 endpoints".to_string(),
+                    ));
+                }
+                let p0 = parse_vertex(&edge_arr[0])?;
+                let p1 = parse_vertex(&edge_arr[1])?;
+                let c_idx = cliffs.len();
+                cliffs.push(CliffEdge {
+                    index: c_idx,
+                    left_regime: left,
+                    right_regime: right,
+                    left_verdict: lv.clone(),
+                    right_verdict: rv.clone(),
+                    p0,
+                    p1,
+                    p0f: [p0[0].to_f64(), p0[1].to_f64()],
+                    p1f: [p1[0].to_f64(), p1[1].to_f64()],
+                });
+            }
+        }
+        for r in &mut regimes {
+            for ce in &cliffs {
+                if (ce.left_verdict == r.verdict) != (ce.right_verdict == r.verdict) {
+                    r.verdict_cliff_indices.push(ce.index);
+                    r.has_verdict_cliff = true;
+                }
+            }
+        }
+
+        // Build exact 64x64 rational tile accelerator
+        let span_x = x_max.checked_sub(x_min)?;
+        let span_y = y_max.checked_sub(y_min)?;
+        let grid_r = Rat::from_int(TILE_GRID as i128);
+        let mut tiles = Vec::with_capacity(TILE_GRID * TILE_GRID);
+
+        for ty in 0..TILE_GRID {
+            let ty0 = y_min.checked_add(
+                span_y
+                    .checked_mul(Rat::from_int(ty as i128))?
+                    .checked_div(grid_r)?,
+            )?;
+            let ty1 = y_min.checked_add(
+                span_y
+                    .checked_mul(Rat::from_int((ty + 1) as i128))?
+                    .checked_div(grid_r)?,
+            )?;
+            for tx in 0..TILE_GRID {
+                let tx0 = x_min.checked_add(
+                    span_x
+                        .checked_mul(Rat::from_int(tx as i128))?
+                        .checked_div(grid_r)?,
+                )?;
+                let tx1 = x_min.checked_add(
+                    span_x
+                        .checked_mul(Rat::from_int((tx + 1) as i128))?
+                        .checked_div(grid_r)?,
+                )?;
+
+                let mut pure_regime: Option<usize> = None;
+                let mut candidates = Vec::new();
+                for r in &regimes {
+                    if r.strictly_contains_exact(tx0, ty0)
+                        && r.strictly_contains_exact(tx1, ty0)
+                        && r.strictly_contains_exact(tx0, ty1)
+                        && r.strictly_contains_exact(tx1, ty1)
+                    {
+                        pure_regime = Some(r.index);
+                        break;
+                    }
+                    if polygon_intersects_box(r, tx0, tx1, ty0, ty1) {
+                        candidates.push(r.index);
+                    }
+                }
+                if let Some(pidx) = pure_regime {
+                    tiles.push(TileCell::Pure(pidx));
+                } else {
+                    if candidates.is_empty() {
+                        // Fallback if domain is non-rectangular: keep all indices
+                        candidates = (0..regimes.len()).collect();
+                    }
+                    tiles.push(TileCell::Boundary(candidates));
+                }
+            }
+        }
+
+        Ok(Self {
+            graph_id,
+            axis_x,
+            axis_y,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            x_min_f: x_min.to_f64(),
+            x_max_f: x_max.to_f64(),
+            y_min_f: y_min.to_f64(),
+            y_max_f: y_max.to_f64(),
+            regimes,
+            cliffs,
+            tiles,
+        })
+    }
+
+    #[inline]
+    pub fn in_domain(&self, x: Rat, y: Rat) -> bool {
+        x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
+    }
+
+    /// Brute-force exact classification (lowest regime index tie-break on shared cliff edges).
+    pub fn classify_exact_bruteforce(&self, x: Rat, y: Rat) -> Option<usize> {
+        if !self.in_domain(x, y) {
+            return None;
+        }
+        self.regimes
+            .iter()
+            .find(|r| r.contains_exact(x, y))
+            .map(|r| r.index)
+    }
+
+    /// Tile-accelerated exact classification, provably bit-for-bit identical to brute force.
+    #[inline]
+    pub fn classify_exact(&self, x: Rat, y: Rat) -> Option<usize> {
+        if !self.in_domain(x, y) {
+            return None;
+        }
+        let xf = x.to_f64();
+        let yf = y.to_f64();
+        let nx = ((xf - self.x_min_f) / (self.x_max_f - self.x_min_f)).clamp(0.0, 0.999_999);
+        let ny = ((yf - self.y_min_f) / (self.y_max_f - self.y_min_f)).clamp(0.0, 0.999_999);
+        let tx = (nx * (TILE_GRID as f64)) as usize;
+        let ty = (ny * (TILE_GRID as f64)) as usize;
+        let tile = &self.tiles[ty * TILE_GRID + tx];
+        match tile {
+            TileCell::Pure(idx) => {
+                // Use strict interior fast path; any boundary or sub-ULP seam falls back to
+                // canonical brute force to guarantee exact lowest-index tie-break parity.
+                if self.regimes[*idx].strictly_contains_exact(x, y) {
+                    Some(*idx)
+                } else {
+                    self.classify_exact_bruteforce(x, y)
+                }
+            }
+            TileCell::Boundary(cands) => {
+                for &idx in cands {
+                    if self.regimes[idx].strictly_contains_exact(x, y) {
+                        return Some(idx);
+                    }
+                }
+                self.classify_exact_bruteforce(x, y)
+            }
+        }
+    }
+
+    /// Exact affine line slice intersecting `known_axis = val` across all regimes,
+    /// partitioned at sorted breakpoints with exact lowest-index tie-breaking.
+    pub fn partial_slice(
+        &self,
+        known_axis: PartialAxis,
+        val: Rat,
+    ) -> Result<Option<Vec<SliceInterval>>, LookupError> {
+        let in_axis = match known_axis {
+            PartialAxis::X => val >= self.x_min && val <= self.x_max,
+            PartialAxis::Y => val >= self.y_min && val <= self.y_max,
+        };
+        if !in_axis {
+            return Ok(None);
+        }
+
+        let mut raw_intervals: Vec<SliceInterval> = Vec::new();
+        for r in &self.regimes {
+            let (mut lo, mut hi) = match known_axis {
+                PartialAxis::X => {
+                    if val < r.x_min || val > r.x_max {
+                        continue;
+                    }
+                    (r.y_min, r.y_max)
+                }
+                PartialAxis::Y => {
+                    if val < r.y_min || val > r.y_max {
+                        continue;
+                    }
+                    (r.x_min, r.x_max)
+                }
+            };
+
+            let mut feasible = true;
+            for hs in &r.half_spaces {
+                let (coeff_known, coeff_free) = match known_axis {
+                    PartialAxis::X => (hs.a, hs.b),
+                    PartialAxis::Y => (hs.b, hs.a),
+                };
+                if coeff_free == 0 {
+                    let sign = match known_axis {
+                        PartialAxis::X => halfspace_eval_sign(hs.a, 0, hs.c, val, Rat::ZERO),
+                        PartialAxis::Y => halfspace_eval_sign(0, hs.b, hs.c, Rat::ZERO, val),
+                    };
+                    if sign == Ordering::Greater {
+                        feasible = false;
+                        break;
+                    }
+                    continue;
+                }
+                let rhs = Rat::from_int(hs.c)
+                    .checked_sub(Rat::from_int(coeff_known).checked_mul(val)?)?;
+                let bound = rhs.checked_div(Rat::from_int(coeff_free))?;
+                if coeff_free > 0 {
+                    if bound < hi {
+                        hi = bound;
+                    }
+                } else if bound > lo {
+                    lo = bound;
+                }
+                if lo > hi {
+                    feasible = false;
+                    break;
+                }
+            }
+
+            if feasible && lo <= hi {
+                raw_intervals.push(SliceInterval {
+                    regime_idx: r.index,
+                    verdict: r.verdict.clone(),
+                    lo,
+                    hi,
+                });
+            }
+        }
+
+        if raw_intervals.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut pts: Vec<Rat> = Vec::with_capacity(raw_intervals.len() * 2);
+        for iv in &raw_intervals {
+            pts.push(iv.lo);
+            pts.push(iv.hi);
+        }
+        pts.sort();
+        pts.dedup();
+
+        // raw_intervals is already ordered by ascending regime_idx because self.regimes is sorted.
+        let win_open_seg = |a: Rat, b: Rat| -> Option<&SliceInterval> {
+            raw_intervals.iter().find(|iv| iv.lo <= a && iv.hi >= b)
+        };
+        let win_point = |p: Rat| -> Option<&SliceInterval> {
+            raw_intervals.iter().find(|iv| iv.lo <= p && iv.hi >= p)
+        };
+
+        let seg_winners: Vec<Option<&SliceInterval>> =
+            pts.windows(2).map(|w| win_open_seg(w[0], w[1])).collect();
+
+        let mut partitioned: Vec<SliceInterval> = Vec::new();
+        for (k, &pt) in pts.iter().enumerate() {
+            if let Some(pw) = win_point(pt) {
+                let left_v = if k > 0 {
+                    seg_winners[k - 1].map(|s| s.verdict.as_str())
+                } else {
+                    None
+                };
+                let right_v = if k < seg_winners.len() {
+                    seg_winners[k].map(|s| s.verdict.as_str())
+                } else {
+                    None
+                };
+                // Keep isolated single-point regime winners if their verdict differs from adjacent segments
+                let isolated_verdict =
+                    left_v != Some(pw.verdict.as_str()) && right_v != Some(pw.verdict.as_str());
+                if pts.len() == 1 || isolated_verdict {
+                    partitioned.push(SliceInterval {
+                        regime_idx: pw.regime_idx,
+                        verdict: pw.verdict.clone(),
+                        lo: pt,
+                        hi: pt,
+                    });
+                }
+            }
+            if k < seg_winners.len() {
+                if let Some(sw) = seg_winners[k] {
+                    partitioned.push(SliceInterval {
+                        regime_idx: sw.regime_idx,
+                        verdict: sw.verdict.clone(),
+                        lo: pts[k],
+                        hi: pts[k + 1],
+                    });
+                }
+            }
+        }
+
+        let mut coalesced: Vec<SliceInterval> = Vec::with_capacity(partitioned.len());
+        for iv in partitioned {
+            if let Some(last) = coalesced.last_mut() {
+                if last.regime_idx == iv.regime_idx && last.hi == iv.lo {
+                    last.hi = iv.hi;
+                    continue;
+                }
+            }
+            coalesced.push(iv);
+        }
+
+        Ok(Some(coalesced))
+    }
+
+    pub fn unique_verdicts(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for r in &self.regimes {
+            set.insert(r.verdict.clone());
+        }
+        set.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn load_fixture(name: &str) -> Atlas2D {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join(name);
+        let raw = std::fs::read_to_string(p).unwrap();
+        Atlas2D::from_json_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn tile_accelerator_matches_bruteforce_exhaustively() {
+        for name in ["oblique-risk-atlas2d.json", "tiered-slo-atlas2d.json"] {
+            let atlas = load_fixture(name);
+            assert!(!atlas.cliffs.is_empty());
+            // Test 51x51 grid (2,601 exact points including boundaries & corners) + all regime vertices
+            for iy in 0..=50 {
+                for ix in 0..=50 {
+                    let x = Rat::new(ix * 2, 1).unwrap();
+                    let y = Rat::new(iy * 2, 1).unwrap();
+                    assert_eq!(
+                        atlas.classify_exact(x, y),
+                        atlas.classify_exact_bruteforce(x, y),
+                        "mismatch on {} at ({}, {})",
+                        name,
+                        x,
+                        y
+                    );
+                }
+            }
+            for r in &atlas.regimes {
+                for v in &r.vertices {
+                    assert_eq!(
+                        atlas.classify_exact(v[0], v[1]),
+                        atlas.classify_exact_bruteforce(v[0], v[1])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_slice_detects_determined_early_exit_and_unresolved_cliffs() {
+        let slo = load_fixture("tiered-slo-atlas2d.json");
+        // error_rate_bps = 80 (>= 75) -> always shed regardless of load_pct!
+        let det_y = slo
+            .partial_slice(PartialAxis::Y, Rat::from_int(80))
+            .unwrap()
+            .unwrap();
+        let verdicts: BTreeSet<&str> = det_y.iter().map(|s| s.verdict.as_str()).collect();
+        assert_eq!(verdicts.len(), 1);
+        assert!(verdicts.contains("shed"));
+
+        // load_pct = 50 -> crosses healthy, throttle, escalate, shed
+        let unres_x = slo
+            .partial_slice(PartialAxis::X, Rat::from_int(50))
+            .unwrap()
+            .unwrap();
+        let verdicts_x: BTreeSet<&str> = unres_x.iter().map(|s| s.verdict.as_str()).collect();
+        assert_eq!(verdicts_x.len(), 4);
+
+        // Outside domain -> None (outsideScope)
+        assert!(slo
+            .partial_slice(PartialAxis::X, Rat::from_int(120))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn classify_exact_matches_bruteforce_at_sub_ulp_tile_seam() {
+        // B4 fails-before: a diagonal regime covering x + y <= 2 adjacent to x + y >= 2 on [0, 64]^2
+        // where tile seam x = 1 intersects shared seam near y = 1.
+        let sub_ulp_json = r#"{
+          "schema": "graphula/v1",
+          "graph_id": "sub-ulp-seam",
+          "axis_x": "x",
+          "axis_y": "y",
+          "regimes": [
+            {
+              "index": 0,
+              "outputs": {"verdict": {"at_witness": {"status": "determined", "sym": "low"}}},
+              "vertices": [{"x": "0", "y": "0"}, {"x": "2", "y": "0"}, {"x": "0", "y": "2"}]
+            },
+            {
+              "index": 1,
+              "outputs": {"verdict": {"at_witness": {"status": "determined", "sym": "high"}}},
+              "vertices": [{"x": "2", "y": "0"}, {"x": "64", "y": "0"}, {"x": "64", "y": "64"}, {"x": "0", "y": "64"}, {"x": "0", "y": "2"}]
+            }
+          ],
+          "adjacencies": []
+        }"#;
+        let atlas = Atlas2D::from_json_str(sub_ulp_json).unwrap();
+        // Point (1 - 10^-20, 1 + 10^-20) rounds in f64 to tile tx=1 (x >= 1),
+        // even though exact x + y = 2 lies on the shared seam belonging to regime 0!
+        let eps = Rat::new(1, 100_000_000_000_000_000_000).unwrap();
+        let x = Rat::ONE.checked_sub(eps).unwrap();
+        let y = Rat::ONE.checked_add(eps).unwrap();
+        assert_eq!(atlas.classify_exact_bruteforce(x, y), Some(0));
+        assert_eq!(
+            atlas.classify_exact(x, y),
+            atlas.classify_exact_bruteforce(x, y)
+        );
+    }
+
+    #[test]
+    fn cliff_edge_dist_sq_le_exact_handles_large_denominators() {
+        let ce = CliffEdge {
+            index: 0,
+            left_regime: 0,
+            right_regime: 1,
+            left_verdict: "a".to_string(),
+            right_verdict: "b".to_string(),
+            p0: [Rat::from_int(0), Rat::from_int(0)],
+            p1: [Rat::from_int(10), Rat::from_int(10)],
+            p0f: [0.0, 0.0],
+            p1f: [10.0, 10.0],
+        };
+        let d = 1_000_000_000_003_i128;
+        let qx = Rat::new(5 * d + 1, d).unwrap();
+        let qy = Rat::new(5 * d, d).unwrap();
+        // Exact perpendicular distance is (1/d) / sqrt(2)
+        assert!(ce.dist_sq_le_exact(qx, qy, Rat::new(1, d).unwrap()));
+        assert!(!ce.dist_sq_le_exact(qx, qy, Rat::new(1, 2 * d).unwrap()));
+    }
+
+    #[test]
+    fn rejects_negative_overflow_and_self_loop_indices() {
+        let bad_neg = r#"{"schema":"graphula/v1","graph_id":"g","axis_x":"x","axis_y":"y","regimes":[{"index":-1,"outputs":{"verdict":{"at_witness":{"status":"determined","sym":"a"}}},"vertices":[{"x":"0","y":"0"},{"x":"1","y":"0"},{"x":"0","y":"1"}]}]}"#;
+        assert!(Atlas2D::from_json_str(bad_neg).is_err());
+
+        let self_loop = r#"{"schema":"graphula/v1","graph_id":"g","axis_x":"x","axis_y":"y","regimes":[{"index":0,"outputs":{"verdict":{"at_witness":{"status":"determined","sym":"a"}}},"vertices":[{"x":"0","y":"0"},{"x":"1","y":"0"},{"x":"0","y":"1"}]}],"adjacencies":[{"left_regime":0,"right_regime":0,"edge":[{"x":"0","y":"0"},{"x":"1","y":"0"}]}]}"#;
+        assert!(Atlas2D::from_json_str(self_loop).is_err());
+    }
+}

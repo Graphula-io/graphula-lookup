@@ -1,0 +1,13 @@
+[package]
+name = "graphula-lookup-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency exact rational regime, cliff-band, partial-query early-exit, and counterfactual lookup engine over graphula/v1 atlases"
+
+[lib]
+name = "graphula_lookup_core"
+path = "src/lib.rs"

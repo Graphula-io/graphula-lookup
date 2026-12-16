@@ -1,0 +1,558 @@
+{
+  "adjacencies": [
+    {
+      "activated_branches": [
+        "verdict:oblique_throttle"
+      ],
+      "deactivated_branches": [
+        "verdict:default"
+      ],
+      "edge": [
+        {
+          "x": "80",
+          "y": "0"
+        },
+        {
+          "x": "0",
+          "y": "240/7"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "healthy",
+          "to": "throttle"
+        }
+      },
+      "left_regime": 0,
+      "right_regime": 3,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:hard_error_shed"
+      ],
+      "deactivated_branches": [
+        "tier_gate:else",
+        "verdict:oblique_escalate"
+      ],
+      "edge": [
+        {
+          "x": "45",
+          "y": "75"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "escalate",
+          "to": "shed"
+        }
+      },
+      "left_regime": 1,
+      "right_regime": 2,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:oblique_throttle"
+      ],
+      "deactivated_branches": [
+        "verdict:oblique_escalate"
+      ],
+      "edge": [
+        {
+          "x": "0",
+          "y": "450/7"
+        },
+        {
+          "x": "90",
+          "y": "180/7"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "escalate",
+          "to": "throttle"
+        }
+      },
+      "left_regime": 1,
+      "right_regime": 3,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:oblique_shed"
+      ],
+      "deactivated_branches": [
+        "verdict:oblique_escalate"
+      ],
+      "edge": [
+        {
+          "x": "90",
+          "y": "390/7"
+        },
+        {
+          "x": "45",
+          "y": "75"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "escalate",
+          "to": "shed"
+        }
+      },
+      "left_regime": 1,
+      "right_regime": 4,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:hard_load_shed"
+      ],
+      "deactivated_branches": [
+        "tier_gate:else",
+        "verdict:oblique_escalate"
+      ],
+      "edge": [
+        {
+          "x": "90",
+          "y": "180/7"
+        },
+        {
+          "x": "90",
+          "y": "390/7"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "escalate",
+          "to": "shed"
+        }
+      },
+      "left_regime": 1,
+      "right_regime": 5,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "tier_gate:else",
+        "verdict:oblique_shed"
+      ],
+      "deactivated_branches": [
+        "verdict:hard_error_shed"
+      ],
+      "edge": [
+        {
+          "x": "45",
+          "y": "75"
+        },
+        {
+          "x": "90",
+          "y": "75"
+        }
+      ],
+      "kind": "rule_change",
+      "label_flips": {},
+      "left_regime": 2,
+      "right_regime": 4,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:hard_load_shed"
+      ],
+      "deactivated_branches": [
+        "verdict:hard_error_shed"
+      ],
+      "edge": [
+        {
+          "x": "90",
+          "y": "75"
+        },
+        {
+          "x": "100",
+          "y": "75"
+        }
+      ],
+      "kind": "rule_change",
+      "label_flips": {},
+      "left_regime": 2,
+      "right_regime": 5,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:hard_load_shed"
+      ],
+      "deactivated_branches": [
+        "tier_gate:else",
+        "verdict:oblique_throttle"
+      ],
+      "edge": [
+        {
+          "x": "90",
+          "y": "0"
+        },
+        {
+          "x": "90",
+          "y": "180/7"
+        }
+      ],
+      "kind": "label_flip",
+      "label_flips": {
+        "verdict": {
+          "from": "throttle",
+          "to": "shed"
+        }
+      },
+      "left_regime": 3,
+      "right_regime": 5,
+      "tag_flips": {},
+      "value_jumps": {}
+    },
+    {
+      "activated_branches": [
+        "verdict:hard_load_shed"
+      ],
+      "deactivated_branches": [
+        "tier_gate:else",
+        "verdict:oblique_shed"
+      ],
+      "edge": [
+        {
+          "x": "90",
+          "y": "390/7"
+        },
+        {
+          "x": "90",
+          "y": "75"
+        }
+      ],
+      "kind": "rule_change",
+      "label_flips": {},
+      "left_regime": 4,
+      "right_regime": 5,
+      "tag_flips": {},
+      "value_jumps": {}
+    }
+  ],
+  "axis_x": "load_pct",
+  "axis_y": "error_rate_bps",
+  "circumstances": {
+    "service_tier": "standard"
+  },
+  "defaulted": [
+    "service_tier"
+  ],
+  "graph_id": "tiered-slo-policy-v1",
+  "regimes": [
+    {
+      "active_branches": [
+        "tier_gate:else",
+        "verdict:default"
+      ],
+      "area": "9600/7",
+      "area_fraction": "24/175",
+      "citations": [
+        "synth.slo/v1#stress",
+        "synth.slo/v1#verdict"
+      ],
+      "index": 0,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "healthy",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "healthy",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "0",
+          "y": "0"
+        },
+        {
+          "x": "80",
+          "y": "0"
+        },
+        {
+          "x": "0",
+          "y": "240/7"
+        }
+      ],
+      "witness": {
+        "x": "80/3",
+        "y": "80/7"
+      }
+    },
+    {
+      "active_branches": [
+        "tier_gate:else",
+        "verdict:oblique_escalate"
+      ],
+      "area": "31725/14",
+      "area_fraction": "1269/5600",
+      "citations": [
+        "synth.slo/v1#stress",
+        "synth.slo/v1#verdict"
+      ],
+      "index": 1,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "escalate",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "escalate",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "90",
+          "y": "180/7"
+        },
+        {
+          "x": "90",
+          "y": "390/7"
+        },
+        {
+          "x": "45",
+          "y": "75"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        },
+        {
+          "x": "0",
+          "y": "450/7"
+        }
+      ],
+      "witness": {
+        "x": "45",
+        "y": "414/7"
+      }
+    },
+    {
+      "active_branches": [
+        "verdict:hard_error_shed"
+      ],
+      "area": "2500",
+      "area_fraction": "0.25",
+      "citations": [
+        "synth.slo/v1#verdict"
+      ],
+      "index": 2,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "100",
+          "y": "75"
+        },
+        {
+          "x": "100",
+          "y": "100"
+        },
+        {
+          "x": "0",
+          "y": "100"
+        },
+        {
+          "x": "0",
+          "y": "75"
+        }
+      ],
+      "witness": {
+        "x": "50",
+        "y": "87.5"
+      }
+    },
+    {
+      "active_branches": [
+        "tier_gate:else",
+        "verdict:oblique_throttle"
+      ],
+      "area": "18750/7",
+      "area_fraction": "15/56",
+      "citations": [
+        "synth.slo/v1#stress",
+        "synth.slo/v1#verdict"
+      ],
+      "index": 3,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "throttle",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "throttle",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "80",
+          "y": "0"
+        },
+        {
+          "x": "90",
+          "y": "0"
+        },
+        {
+          "x": "90",
+          "y": "180/7"
+        },
+        {
+          "x": "0",
+          "y": "450/7"
+        },
+        {
+          "x": "0",
+          "y": "240/7"
+        }
+      ],
+      "witness": {
+        "x": "52",
+        "y": "174/7"
+      }
+    },
+    {
+      "active_branches": [
+        "tier_gate:else",
+        "verdict:oblique_shed"
+      ],
+      "area": "6075/14",
+      "area_fraction": "243/5600",
+      "citations": [
+        "synth.slo/v1#stress",
+        "synth.slo/v1#verdict"
+      ],
+      "index": 4,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "90",
+          "y": "390/7"
+        },
+        {
+          "x": "90",
+          "y": "75"
+        },
+        {
+          "x": "45",
+          "y": "75"
+        }
+      ],
+      "witness": {
+        "x": "75",
+        "y": "480/7"
+      }
+    },
+    {
+      "active_branches": [
+        "verdict:hard_load_shed"
+      ],
+      "area": "750",
+      "area_fraction": "0.075",
+      "citations": [
+        "synth.slo/v1#verdict"
+      ],
+      "index": 5,
+      "outputs": {
+        "verdict": {
+          "at_witness": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          },
+          "formula": {
+            "status": "determined",
+            "sym": "shed",
+            "type": "sym"
+          }
+        }
+      },
+      "vertices": [
+        {
+          "x": "90",
+          "y": "0"
+        },
+        {
+          "x": "100",
+          "y": "0"
+        },
+        {
+          "x": "100",
+          "y": "75"
+        },
+        {
+          "x": "90",
+          "y": "75"
+        }
+      ],
+      "witness": {
+        "x": "95",
+        "y": "37.5"
+      }
+    }
+  ],
+  "schema": "graphula/v1",
+  "total_area": "10000"
+}

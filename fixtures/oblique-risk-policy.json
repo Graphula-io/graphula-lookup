@@ -1,0 +1,62 @@
+{
+  "schema": "graphula/v1",
+  "id": "oblique-risk-policy-v1",
+  "title": "Synthetic Two-Axis Oblique Risk Policy",
+  "description": "Clean-room synthetic 2D oblique multi-signal scoring policy (signal_a, signal_b in [0, 100]) yielding three oblique verdict regimes (clear, review, alert).",
+  "domain": "synthetic-oblique-scoring",
+  "params": [
+    { "name": "signal_a", "unit": "score", "min": "0", "max": "100", "default": "0" },
+    { "name": "signal_b", "unit": "score", "min": "0", "max": "100", "default": "0" }
+  ],
+  "circumstances": [
+    {
+      "name": "record_scope",
+      "values": ["active", "excluded"],
+      "default": "active"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "composite_score",
+      "description": "Coupled oblique score: 0.45 * signal_a + 0.40 * signal_b + 14",
+      "citations": ["synth.oblique/v1#composite"],
+      "expr": {
+        "op": "when",
+        "label": "scope_gate",
+        "cond": { "op": "circumstance_eq", "name": "record_scope", "value": "excluded" },
+        "then": { "op": "outside_scope", "boundary": "record excluded" },
+        "else": {
+          "op": "add",
+          "lhs": { "op": "const", "value": "14" },
+          "rhs": {
+            "op": "add",
+            "lhs": { "op": "scale", "factor": "9/20", "expr": { "op": "param", "name": "signal_a" } },
+            "rhs": { "op": "scale", "factor": "2/5", "expr": { "op": "param", "name": "signal_b" } }
+          }
+        }
+      }
+    },
+    {
+      "id": "verdict",
+      "description": "Three-tier categorical decision over composite_score",
+      "citations": ["synth.oblique/v1#verdict"],
+      "expr": {
+        "op": "first_match",
+        "label": "verdict",
+        "cases": [
+          {
+            "name": "alert_cut",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "ref", "node": "composite_score" }, "rhs": { "op": "const", "value": "64" } },
+            "then": { "op": "sym", "value": "alert" }
+          },
+          {
+            "name": "review_cut",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "ref", "node": "composite_score" }, "rhs": { "op": "const", "value": "44" } },
+            "then": { "op": "sym", "value": "review" }
+          }
+        ],
+        "default": { "op": "sym", "value": "clear" }
+      }
+    }
+  ]
+}

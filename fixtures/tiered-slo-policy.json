@@ -1,0 +1,73 @@
+{
+  "schema": "graphula/v1",
+  "id": "tiered-slo-policy-v1",
+  "title": "Synthetic Tiered Capacity and SLO Envelope Policy",
+  "description": "Clean-room synthetic 2D SLO policy combining oblique load/error coupling with hard safety ceilings across four verdicts (healthy, throttle, escalate, shed).",
+  "domain": "synthetic-slo-envelope",
+  "params": [
+    { "name": "load_pct", "unit": "percent", "min": "0", "max": "100", "default": "0" },
+    { "name": "error_rate_bps", "unit": "bps", "min": "0", "max": "100", "default": "0" }
+  ],
+  "circumstances": [
+    {
+      "name": "service_tier",
+      "values": ["standard", "maintenance"],
+      "default": "standard"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "stress_index",
+      "description": "Coupled stress index: 3 * load_pct + 7 * error_rate_bps",
+      "citations": ["synth.slo/v1#stress"],
+      "expr": {
+        "op": "when",
+        "label": "tier_gate",
+        "cond": { "op": "circumstance_eq", "name": "service_tier", "value": "maintenance" },
+        "then": { "op": "outside_scope", "boundary": "maintenance window excluded" },
+        "else": {
+          "op": "add",
+          "lhs": { "op": "scale", "factor": "3", "expr": { "op": "param", "name": "load_pct" } },
+          "rhs": { "op": "scale", "factor": "7", "expr": { "op": "param", "name": "error_rate_bps" } }
+        }
+      }
+    },
+    {
+      "id": "verdict",
+      "description": "Four-verdict SLO action combining hard caps and oblique thresholds",
+      "citations": ["synth.slo/v1#verdict"],
+      "expr": {
+        "op": "first_match",
+        "label": "verdict",
+        "cases": [
+          {
+            "name": "hard_error_shed",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "param", "name": "error_rate_bps" }, "rhs": { "op": "const", "value": "75" } },
+            "then": { "op": "sym", "value": "shed" }
+          },
+          {
+            "name": "hard_load_shed",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "param", "name": "load_pct" }, "rhs": { "op": "const", "value": "90" } },
+            "then": { "op": "sym", "value": "shed" }
+          },
+          {
+            "name": "oblique_shed",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "ref", "node": "stress_index" }, "rhs": { "op": "const", "value": "660" } },
+            "then": { "op": "sym", "value": "shed" }
+          },
+          {
+            "name": "oblique_escalate",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "ref", "node": "stress_index" }, "rhs": { "op": "const", "value": "450" } },
+            "then": { "op": "sym", "value": "escalate" }
+          },
+          {
+            "name": "oblique_throttle",
+            "cond": { "op": "cmp", "cmp": ">=", "lhs": { "op": "ref", "node": "stress_index" }, "rhs": { "op": "const", "value": "240" } },
+            "then": { "op": "sym", "value": "throttle" }
+          }
+        ],
+        "default": { "op": "sym", "value": "healthy" }
+      }
+    }
+  ]
+}

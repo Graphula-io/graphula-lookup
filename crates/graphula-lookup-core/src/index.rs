@@ -1,0 +1,1757 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
+
+use crate::atlas::{Atlas2D, PartialAxis};
+use crate::error::LookupError;
+use crate::json::{parse_json, JsonValue};
+use crate::rational::Rat;
+
+pub const LOOKUP_SCHEMA_V1: &str = "graphula-lookup/v1";
+const REGIME_GRID: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct RecordInput {
+    pub id: String,
+    pub x: Rat,
+    pub y: Rat,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum IdStore {
+    Explicit(Vec<String>),
+    Synthetic,
+}
+
+impl IdStore {
+    #[inline]
+    fn get(&self, idx: usize) -> String {
+        match self {
+            Self::Explicit(v) => v[idx].clone(),
+            Self::Synthetic => format!("r_{}", idx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactRecord {
+    x: Rat,
+    y: Rat,
+    xf: f64,
+    yf: f64,
+    regime_idx: Option<usize>,
+    cliff_dist: f64,
+    cliff_edge_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RegimeBucket {
+    record_indices: Vec<u32>,
+    /// Sorted ascending by `(cliff_dist, record_idx)`.
+    cliff_sorted: Vec<(f64, u32)>,
+    /// `32 x 32` spatial grid over this regime's bounding box for `O(1)` same-regime `k`-NN.
+    grid: Vec<Vec<u32>>,
+    x_min_f: f64,
+    x_span_f: f64,
+    y_min_f: f64,
+    y_span_f: f64,
+}
+
+impl RegimeBucket {
+    fn cell_coords(&self, xf: f64, yf: f64) -> (usize, usize) {
+        let nx = if self.x_span_f > 0.0 {
+            ((xf - self.x_min_f) / self.x_span_f).clamp(0.0, 0.999_999)
+        } else {
+            0.0
+        };
+        let ny = if self.y_span_f > 0.0 {
+            ((yf - self.y_min_f) / self.y_span_f).clamp(0.0, 0.999_999)
+        } else {
+            0.0
+        };
+        (
+            (nx * (REGIME_GRID as f64)) as usize,
+            (ny * (REGIME_GRID as f64)) as usize,
+        )
+    }
+
+    fn cell_min_dist_sq(&self, qx: f64, qy: f64, cx: usize, cy: usize) -> f64 {
+        let step_x = self.x_span_f / (REGIME_GRID as f64);
+        let step_y = self.y_span_f / (REGIME_GRID as f64);
+        let x0 = self.x_min_f + (cx as f64) * step_x;
+        let x1 = x0 + step_x;
+        let y0 = self.y_min_f + (cy as f64) * step_y;
+        let y1 = y0 + step_y;
+        let dx = if qx < x0 {
+            x0 - qx
+        } else if qx > x1 {
+            qx - x1
+        } else {
+            0.0
+        };
+        let dy = if qy < y0 {
+            y0 - qy
+        } else if qy > y1 {
+            qy - y1
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NeighborMatch {
+    pub id: String,
+    pub x: String,
+    pub y: String,
+    pub regime_id: usize,
+    pub verdict: String,
+    pub dist_l2: f64,
+    pub cliff_dist: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocateReport {
+    pub status: String,
+    pub regime_id: Option<usize>,
+    pub verdict: Option<String>,
+    pub crowd_k: usize,
+    pub nearest_cliff_dist: Option<f64>,
+    pub nearest_cliff_target_verdict: Option<String>,
+    pub cliff_violations: usize,
+    pub neighbors: Vec<NeighborMatch>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartialIntervalOut {
+    pub regime_id: usize,
+    pub verdict: String,
+    pub lo: String,
+    pub hi: String,
+    pub crowd_k: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliffThresholdOut {
+    pub at: String,
+    pub from_verdict: String,
+    pub to_verdict: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartialReport {
+    pub status: String,
+    pub early_exit: bool,
+    pub known_axis: String,
+    pub known_value: String,
+    pub missing_axis: Option<String>,
+    pub verdict: Option<String>,
+    pub possible_verdicts: Vec<String>,
+    pub crowd_k_union: usize,
+    pub conditional_entropy_bits: f64,
+    pub crossing_intervals: Vec<PartialIntervalOut>,
+    pub cliff_thresholds: Vec<CliffThresholdOut>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliffBandHit {
+    pub id: String,
+    pub x: String,
+    pub y: String,
+    pub regime_id: usize,
+    pub verdict: String,
+    pub target_verdict: String,
+    pub cliff_dist: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliffBandReport {
+    pub status: String,
+    pub eps: String,
+    pub total_hits: usize,
+    pub hits: Vec<CliffBandHit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CounterfactualReport {
+    pub status: String,
+    pub already_in_target: bool,
+    pub source_regime_id: Option<usize>,
+    pub source_verdict: Option<String>,
+    pub target_regime_id: Option<usize>,
+    pub target_verdict: String,
+    pub target_point: Option<[String; 2]>,
+    pub delta: Option<[f64; 2]>,
+    pub l2_dist: Option<f64>,
+    pub l1_dist: Option<f64>,
+    pub certified_target_regime: bool,
+    pub neighbors: Vec<NeighborMatch>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchReport {
+    pub graph_id: String,
+    pub n_records: usize,
+    pub n_queries: usize,
+    pub n_regimes: usize,
+    pub in_domain_records: usize,
+    pub outside_scope_records: usize,
+    pub build_ms: f64,
+    pub locate_avg_us: f64,
+    pub locate_p50_us: f64,
+    pub locate_p99_us: f64,
+    pub neighbors_k5_avg_us: f64,
+    pub cliff_violations: usize,
+    pub partial_avg_us: f64,
+    pub partial_early_exit_rate: f64,
+    pub partial_false_certainty: usize,
+    pub cliff_band_eps: String,
+    pub cliff_band_avg_us: f64,
+    pub cliff_band_hits: usize,
+    pub counterfactual_avg_us: f64,
+}
+
+pub struct RegimeIndex {
+    pub atlas: Atlas2D,
+    ids: IdStore,
+    records: Vec<CompactRecord>,
+    buckets: Vec<RegimeBucket>,
+    tag_postings: HashMap<String, Vec<u32>>,
+    outside_scope_count: usize,
+}
+
+impl RegimeIndex {
+    pub fn build(atlas: Atlas2D, inputs: &[RecordInput]) -> Self {
+        let explicit_ids: Vec<String> = inputs.iter().map(|r| r.id.clone()).collect();
+        let mut tag_postings: HashMap<String, Vec<u32>> = HashMap::new();
+        for (i, inp) in inputs.iter().enumerate() {
+            for t in &inp.tags {
+                tag_postings.entry(t.clone()).or_default().push(i as u32);
+            }
+        }
+        for list in tag_postings.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let coords: Vec<(Rat, Rat)> = inputs.iter().map(|r| (r.x, r.y)).collect();
+        Self::build_internal(
+            atlas,
+            &coords,
+            IdStore::Explicit(explicit_ids),
+            tag_postings,
+        )
+    }
+
+    fn build_synthetic(atlas: Atlas2D, coords: &[(Rat, Rat)]) -> Self {
+        Self::build_internal(atlas, coords, IdStore::Synthetic, HashMap::new())
+    }
+
+    fn build_internal(
+        atlas: Atlas2D,
+        coords: &[(Rat, Rat)],
+        ids: IdStore,
+        tag_postings: HashMap<String, Vec<u32>>,
+    ) -> Self {
+        let n_reg = atlas.regimes.len();
+        let mut records = Vec::with_capacity(coords.len());
+        let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_reg];
+        let mut outside_scope_count = 0usize;
+
+        for (idx, &(x, y)) in coords.iter().enumerate() {
+            let xf = x.to_f64();
+            let yf = y.to_f64();
+            let reg = atlas.classify_exact(x, y);
+            let (cliff_dist, cliff_edge_idx) = if let Some(r_idx) = reg {
+                bucket_lists[r_idx].push(idx as u32);
+                let mut best_sq = f64::INFINITY;
+                let mut best_ce = usize::MAX;
+                for &ce_idx in &atlas.regimes[r_idx].verdict_cliff_indices {
+                    let dsq = atlas.cliffs[ce_idx].dist_sq_f64(xf, yf);
+                    if dsq < best_sq {
+                        best_sq = dsq;
+                        best_ce = ce_idx;
+                    }
+                }
+                if best_ce == usize::MAX {
+                    (f64::INFINITY, usize::MAX)
+                } else {
+                    (best_sq.sqrt(), best_ce)
+                }
+            } else {
+                outside_scope_count += 1;
+                (f64::INFINITY, usize::MAX)
+            };
+
+            records.push(CompactRecord {
+                x,
+                y,
+                xf,
+                yf,
+                regime_idx: reg,
+                cliff_dist,
+                cliff_edge_idx,
+            });
+        }
+
+        let mut buckets = Vec::with_capacity(n_reg);
+        for (r_idx, r) in atlas.regimes.iter().enumerate() {
+            let x_min_f = r.x_min.to_f64();
+            let x_span_f = (r.x_max.to_f64() - x_min_f).max(0.0);
+            let y_min_f = r.y_min.to_f64();
+            let y_span_f = (r.y_max.to_f64() - y_min_f).max(0.0);
+            let mut bucket = RegimeBucket {
+                record_indices: std::mem::take(&mut bucket_lists[r_idx]),
+                cliff_sorted: Vec::new(),
+                grid: vec![Vec::new(); REGIME_GRID * REGIME_GRID],
+                x_min_f,
+                x_span_f,
+                y_min_f,
+                y_span_f,
+            };
+            bucket.cliff_sorted.reserve(bucket.record_indices.len());
+            for &rec_idx in &bucket.record_indices {
+                let rec = &records[rec_idx as usize];
+                if rec.cliff_edge_idx != usize::MAX {
+                    bucket.cliff_sorted.push((rec.cliff_dist, rec_idx));
+                }
+                let (cx, cy) = bucket.cell_coords(rec.xf, rec.yf);
+                bucket.grid[cy * REGIME_GRID + cx].push(rec_idx);
+            }
+            bucket
+                .cliff_sorted
+                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            buckets.push(bucket);
+        }
+
+        Self {
+            atlas,
+            ids,
+            records,
+            buckets,
+            tag_postings,
+            outside_scope_count,
+        }
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn outside_scope_count(&self) -> usize {
+        self.outside_scope_count
+    }
+
+    fn nearest_cliff_for_point(
+        &self,
+        r_idx: usize,
+        xf: f64,
+        yf: f64,
+    ) -> (Option<f64>, Option<String>) {
+        let r = &self.atlas.regimes[r_idx];
+        let mut best_sq = f64::INFINITY;
+        let mut best_target: Option<String> = None;
+        for &ce_idx in &r.verdict_cliff_indices {
+            let ce = &self.atlas.cliffs[ce_idx];
+            let dsq = ce.dist_sq_f64(xf, yf);
+            if dsq < best_sq {
+                best_sq = dsq;
+                best_target = Some(if ce.left_verdict == r.verdict {
+                    ce.right_verdict.clone()
+                } else {
+                    ce.left_verdict.clone()
+                });
+            }
+        }
+        if best_target.is_some() {
+            (Some(best_sq.sqrt()), best_target)
+        } else {
+            (None, None)
+        }
+    }
+
+    fn regime_knn(
+        &self,
+        r_idx: usize,
+        qx: f64,
+        qy: f64,
+        k: usize,
+        tag_filter: Option<&str>,
+    ) -> (usize, Vec<NeighborMatch>) {
+        if let Some(tag) = tag_filter {
+            let Some(postings) = self.tag_postings.get(tag) else {
+                return (0, Vec::new());
+            };
+            let mut crowd = 0usize;
+            let mut cands: Vec<(f64, u32)> = Vec::new();
+            for &rec_idx in postings {
+                let rec = &self.records[rec_idx as usize];
+                if rec.regime_idx == Some(r_idx) {
+                    crowd += 1;
+                    if k > 0 {
+                        let dx = rec.xf - qx;
+                        let dy = rec.yf - qy;
+                        cands.push((dx * dx + dy * dy, rec_idx));
+                    }
+                }
+            }
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            cands.truncate(k);
+            return (crowd, self.materialize_neighbors(r_idx, &cands));
+        }
+
+        let bucket = &self.buckets[r_idx];
+        let crowd = bucket.record_indices.len();
+        if k == 0 || crowd == 0 {
+            return (crowd, Vec::new());
+        }
+
+        let (qcx, qcy) = bucket.cell_coords(qx, qy);
+        let mut best: Vec<(f64, u32)> = Vec::with_capacity(k + 1);
+        let mut kth_sq = f64::INFINITY;
+
+        let max_ring = REGIME_GRID as isize;
+        for ring in 0..max_ring {
+            let mut ring_min_lb = f64::INFINITY;
+            let cx0 = (qcx as isize - ring).max(0) as usize;
+            let cx1 = (qcx as isize + ring).min(max_ring - 1) as usize;
+            let cy0 = (qcy as isize - ring).max(0) as usize;
+            let cy1 = (qcy as isize + ring).min(max_ring - 1) as usize;
+
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    if ring > 0 && cx > cx0 && cx < cx1 && cy > cy0 && cy < cy1 {
+                        // Already checked in an inner ring when clamping wasn't active;
+                        // check exact Chebyshev distance to avoid duplicates:
+                        let d_cheb = (cx as isize - qcx as isize)
+                            .abs()
+                            .max((cy as isize - qcy as isize).abs());
+                        if d_cheb != ring {
+                            continue;
+                        }
+                    } else if ring > 0 {
+                        let d_cheb = (cx as isize - qcx as isize)
+                            .abs()
+                            .max((cy as isize - qcy as isize).abs());
+                        if d_cheb != ring {
+                            continue;
+                        }
+                    }
+
+                    let cell_lb = bucket.cell_min_dist_sq(qx, qy, cx, cy);
+                    if cell_lb < ring_min_lb {
+                        ring_min_lb = cell_lb;
+                    }
+                    if best.len() >= k && cell_lb > kth_sq {
+                        continue;
+                    }
+                    for &rec_idx in &bucket.grid[cy * REGIME_GRID + cx] {
+                        let rec = &self.records[rec_idx as usize];
+                        let dx = rec.xf - qx;
+                        let dy = rec.yf - qy;
+                        let dsq = dx * dx + dy * dy;
+                        if best.len() < k
+                            || dsq < kth_sq
+                            || (dsq == kth_sq && rec_idx < best[k - 1].1)
+                        {
+                            best.push((dsq, rec_idx));
+                            best.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                            if best.len() > k {
+                                best.pop();
+                            }
+                            if best.len() == k {
+                                kth_sq = best[k - 1].0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best.len() >= k && ring_min_lb > kth_sq {
+                break;
+            }
+        }
+
+        (crowd, self.materialize_neighbors(r_idx, &best))
+    }
+
+    fn materialize_neighbors(&self, r_idx: usize, items: &[(f64, u32)]) -> Vec<NeighborMatch> {
+        let verdict = &self.atlas.regimes[r_idx].verdict;
+        items
+            .iter()
+            .map(|&(dsq, rec_idx)| {
+                let rec = &self.records[rec_idx as usize];
+                NeighborMatch {
+                    id: self.ids.get(rec_idx as usize),
+                    x: rec.x.to_string(),
+                    y: rec.y.to_string(),
+                    regime_id: r_idx,
+                    verdict: verdict.clone(),
+                    dist_l2: dsq.sqrt(),
+                    cliff_dist: rec.cliff_dist,
+                }
+            })
+            .collect()
+    }
+
+    pub fn locate(&self, x: Rat, y: Rat, k: usize, tag_filter: Option<&str>) -> LocateReport {
+        let Some(r_idx) = self.atlas.classify_exact(x, y) else {
+            return LocateReport {
+                status: "outsideScope".to_string(),
+                regime_id: None,
+                verdict: None,
+                crowd_k: 0,
+                nearest_cliff_dist: None,
+                nearest_cliff_target_verdict: None,
+                cliff_violations: 0,
+                neighbors: Vec::new(),
+            };
+        };
+
+        let qx = x.to_f64();
+        let qy = y.to_f64();
+        let verdict = self.atlas.regimes[r_idx].verdict.clone();
+        let (cliff_dist, cliff_target) = self.nearest_cliff_for_point(r_idx, qx, qy);
+        let (crowd_k, neighbors) = self.regime_knn(r_idx, qx, qy, k, tag_filter);
+        let cliff_violations = neighbors.iter().filter(|n| n.verdict != verdict).count();
+
+        LocateReport {
+            status: "determined".to_string(),
+            regime_id: Some(r_idx),
+            verdict: Some(verdict),
+            crowd_k,
+            nearest_cliff_dist: cliff_dist,
+            nearest_cliff_target_verdict: cliff_target,
+            cliff_violations,
+            neighbors,
+        }
+    }
+
+    pub fn partial(&self, known_axis: PartialAxis, val: Rat) -> Result<PartialReport, LookupError> {
+        let known_name = match known_axis {
+            PartialAxis::X => self.atlas.axis_x.clone(),
+            PartialAxis::Y => self.atlas.axis_y.clone(),
+        };
+        let missing_name = match known_axis {
+            PartialAxis::X => self.atlas.axis_y.clone(),
+            PartialAxis::Y => self.atlas.axis_x.clone(),
+        };
+
+        let Some(intervals) = self.atlas.partial_slice(known_axis, val)? else {
+            return Ok(PartialReport {
+                status: "outsideScope".to_string(),
+                early_exit: false,
+                known_axis: known_name,
+                known_value: val.to_string(),
+                missing_axis: Some(missing_name),
+                verdict: None,
+                possible_verdicts: Vec::new(),
+                crowd_k_union: 0,
+                conditional_entropy_bits: 0.0,
+                crossing_intervals: Vec::new(),
+                cliff_thresholds: Vec::new(),
+            });
+        };
+
+        let mut seen_regimes = BTreeSet::new();
+        let mut verdict_weights: BTreeMap<String, f64> = BTreeMap::new();
+        let mut crowd_k_union = 0usize;
+        let use_record_weights = self.records.len() > self.outside_scope_count;
+
+        let mut crossing_intervals = Vec::with_capacity(intervals.len());
+        for iv in &intervals {
+            let ck = self.buckets[iv.regime_idx].record_indices.len();
+            if seen_regimes.insert(iv.regime_idx) {
+                crowd_k_union += ck;
+            }
+            let w = if use_record_weights {
+                ck as f64
+            } else {
+                (iv.hi.to_f64() - iv.lo.to_f64()).max(1e-9)
+            };
+            *verdict_weights.entry(iv.verdict.clone()).or_insert(0.0) += w;
+            crossing_intervals.push(PartialIntervalOut {
+                regime_id: iv.regime_idx,
+                verdict: iv.verdict.clone(),
+                lo: iv.lo.to_string(),
+                hi: iv.hi.to_string(),
+                crowd_k: ck,
+            });
+        }
+
+        let possible_verdicts: Vec<String> = verdict_weights.keys().cloned().collect();
+        let mut cliff_thresholds = Vec::new();
+        for pair in intervals.windows(2) {
+            if pair[0].verdict != pair[1].verdict {
+                cliff_thresholds.push(CliffThresholdOut {
+                    at: pair[0].hi.to_string(),
+                    from_verdict: pair[0].verdict.clone(),
+                    to_verdict: pair[1].verdict.clone(),
+                });
+            }
+        }
+
+        if possible_verdicts.len() == 1 {
+            return Ok(PartialReport {
+                status: "determined".to_string(),
+                early_exit: true,
+                known_axis: known_name,
+                known_value: val.to_string(),
+                missing_axis: None,
+                verdict: possible_verdicts.into_iter().next(),
+                possible_verdicts: vec![self.atlas.regimes[intervals[0].regime_idx]
+                    .verdict
+                    .clone()],
+                crowd_k_union,
+                conditional_entropy_bits: 0.0,
+                crossing_intervals,
+                cliff_thresholds: Vec::new(),
+            });
+        }
+
+        let total_w: f64 = verdict_weights.values().sum();
+        let mut entropy = 0.0f64;
+        if total_w > 0.0 {
+            for &w in verdict_weights.values() {
+                if w > 0.0 {
+                    let p = w / total_w;
+                    entropy -= p * p.log2();
+                }
+            }
+        }
+
+        Ok(PartialReport {
+            status: "unresolved".to_string(),
+            early_exit: false,
+            known_axis: known_name,
+            known_value: val.to_string(),
+            missing_axis: Some(missing_name),
+            verdict: None,
+            possible_verdicts,
+            crowd_k_union,
+            conditional_entropy_bits: entropy,
+            crossing_intervals,
+            cliff_thresholds,
+        })
+    }
+
+    pub fn cliff_band(&self, eps: Rat, limit: usize) -> Result<CliffBandReport, LookupError> {
+        if eps < Rat::ZERO {
+            return Err(LookupError("cliff-band --eps must be >= 0".to_string()));
+        }
+        let eps_f = eps.to_f64();
+        let dom_scale = (self.atlas.x_max_f - self.atlas.x_min_f)
+            .abs()
+            .max((self.atlas.y_max_f - self.atlas.y_min_f).abs());
+        let tol = 1e-6_f64.max(eps_f * 1e-6).max(dom_scale * 1e-9);
+        let search_hi = eps_f + tol;
+        let exact_gate_lo = (eps_f - tol).max(0.0);
+
+        let mut total_hits = 0usize;
+        let mut top_candidates: Vec<(f64, u32, usize)> = Vec::new();
+        for bucket in &self.buckets {
+            if bucket.cliff_sorted.is_empty() {
+                continue;
+            }
+            let exact_start = bucket
+                .cliff_sorted
+                .partition_point(|&(d, _)| d < exact_gate_lo);
+            let end_idx = bucket
+                .cliff_sorted
+                .partition_point(|&(d, _)| d <= search_hi);
+
+            total_hits += exact_start;
+            let sure_take = exact_start.min(limit);
+            for &(d, rec_idx) in &bucket.cliff_sorted[..sure_take] {
+                let rec = &self.records[rec_idx as usize];
+                top_candidates.push((d, rec_idx, rec.cliff_edge_idx));
+            }
+
+            let mut boundary_taken = 0usize;
+            for &(d, rec_idx) in &bucket.cliff_sorted[exact_start..end_idx] {
+                let rec = &self.records[rec_idx as usize];
+                let r_idx = rec.regime_idx.unwrap();
+                let mut matched_ce: Option<usize> = None;
+                let ce_primary = &self.atlas.cliffs[rec.cliff_edge_idx];
+                if ce_primary.dist_sq_le_exact(rec.x, rec.y, eps) {
+                    matched_ce = Some(rec.cliff_edge_idx);
+                } else {
+                    for &ce_idx in &self.atlas.regimes[r_idx].verdict_cliff_indices {
+                        if ce_idx == rec.cliff_edge_idx {
+                            continue;
+                        }
+                        if self.atlas.cliffs[ce_idx].dist_sq_le_exact(rec.x, rec.y, eps) {
+                            matched_ce = Some(ce_idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(win_ce) = matched_ce {
+                    total_hits += 1;
+                    if sure_take + boundary_taken < limit {
+                        top_candidates.push((d, rec_idx, win_ce));
+                        boundary_taken += 1;
+                    }
+                }
+            }
+        }
+
+        top_candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let hits = top_candidates
+            .into_iter()
+            .take(limit)
+            .map(|(d, rec_idx, win_ce)| {
+                let rec = &self.records[rec_idx as usize];
+                let r_idx = rec.regime_idx.unwrap();
+                let ce = &self.atlas.cliffs[win_ce];
+                let r_verdict = &self.atlas.regimes[r_idx].verdict;
+                let target_verdict = if &ce.left_verdict == r_verdict {
+                    ce.right_verdict.clone()
+                } else {
+                    ce.left_verdict.clone()
+                };
+                CliffBandHit {
+                    id: self.ids.get(rec_idx as usize),
+                    x: rec.x.to_string(),
+                    y: rec.y.to_string(),
+                    regime_id: r_idx,
+                    verdict: r_verdict.clone(),
+                    target_verdict,
+                    cliff_dist: d,
+                }
+            })
+            .collect();
+
+        Ok(CliffBandReport {
+            status: "determined".to_string(),
+            eps: eps.to_string(),
+            total_hits,
+            hits,
+        })
+    }
+
+    pub fn counterfactual(
+        &self,
+        x: Rat,
+        y: Rat,
+        target_verdict: &str,
+        k: usize,
+    ) -> Result<CounterfactualReport, LookupError> {
+        let valid = self.atlas.unique_verdicts();
+        if !valid.iter().any(|v| v == target_verdict) {
+            return Err(LookupError(format!(
+                "unknown target verdict '{}'; valid verdicts: {}",
+                target_verdict,
+                valid.join(", ")
+            )));
+        }
+        let Some(src_reg) = self.atlas.classify_exact(x, y) else {
+            return Ok(CounterfactualReport {
+                status: "outsideScope".to_string(),
+                already_in_target: false,
+                source_regime_id: None,
+                source_verdict: None,
+                target_regime_id: None,
+                target_verdict: target_verdict.to_string(),
+                target_point: None,
+                delta: None,
+                l2_dist: None,
+                l1_dist: None,
+                certified_target_regime: false,
+                neighbors: Vec::new(),
+            });
+        };
+
+        let src_verdict = self.atlas.regimes[src_reg].verdict.clone();
+        let qx = x.to_f64();
+        let qy = y.to_f64();
+        if src_verdict == target_verdict {
+            let (_crowd, neighbors) = self.regime_knn(src_reg, qx, qy, k, None);
+            return Ok(CounterfactualReport {
+                status: "determined".to_string(),
+                already_in_target: true,
+                source_regime_id: Some(src_reg),
+                source_verdict: Some(src_verdict),
+                target_regime_id: Some(src_reg),
+                target_verdict: target_verdict.to_string(),
+                target_point: Some([x.to_string(), y.to_string()]),
+                delta: Some([0.0, 0.0]),
+                l2_dist: Some(0.0),
+                l1_dist: Some(0.0),
+                certified_target_regime: true,
+                neighbors,
+            });
+        }
+
+        let mut best_sq = f64::INFINITY;
+        let mut best_reg = 0usize;
+        let mut best_pt = [0.0f64, 0.0f64];
+        let mut best_e0 = [Rat::ZERO, Rat::ZERO];
+        let mut best_e1 = [Rat::ZERO, Rat::ZERO];
+        for r in &self.atlas.regimes {
+            if r.verdict != target_verdict {
+                continue;
+            }
+            let (dsq, pt, e0, e1) = r.min_point_dist_sq_f64(qx, qy);
+            if dsq < best_sq {
+                best_sq = dsq;
+                best_reg = r.index;
+                best_pt = pt;
+                best_e0 = e0;
+                best_e1 = e1;
+            }
+        }
+
+        // Exact rational projection onto nearest target edge when representable in `Rat`;
+        // fall back to span-relative quantization if denominators exceed `i128`.
+        let exact_proj = exact_project_onto_segment(x, y, best_e0, best_e1);
+        let (mut tx, mut ty) = if let Some([px, py]) = exact_proj {
+            (
+                px.max(self.atlas.x_min).min(self.atlas.x_max),
+                py.max(self.atlas.y_min).min(self.atlas.y_max),
+            )
+        } else {
+            let span_x = (self.atlas.x_max_f - self.atlas.x_min_f).abs().max(1e-18);
+            let span_y = (self.atlas.y_max_f - self.atlas.y_min_f).abs().max(1e-18);
+            let quant = |val: f64, lo: f64, span: f64| -> Result<Rat, LookupError> {
+                let u = ((val - lo) / span).clamp(0.0, 1.0);
+                let num = (u * 1_000_000.0).round() as i128;
+                Rat::new(num, 1_000_000)
+            };
+            let ux = quant(best_pt[0], self.atlas.x_min_f, span_x)?;
+            let uy = quant(best_pt[1], self.atlas.y_min_f, span_y)?;
+            let rx = self.atlas.x_min.checked_add(
+                self.atlas
+                    .x_max
+                    .checked_sub(self.atlas.x_min)?
+                    .checked_mul(ux)?,
+            )?;
+            let ry = self.atlas.y_min.checked_add(
+                self.atlas
+                    .y_max
+                    .checked_sub(self.atlas.y_min)?
+                    .checked_mul(uy)?,
+            )?;
+            (rx, ry)
+        };
+
+        let in_target_verdict = |cx: Rat, cy: Rat| -> Option<usize> {
+            let reg = self.atlas.classify_exact(cx, cy)?;
+            if self.atlas.regimes[reg].verdict == target_verdict {
+                Some(reg)
+            } else {
+                None
+            }
+        };
+
+        let r_target = &self.atlas.regimes[best_reg];
+        if in_target_verdict(tx, ty).is_none() {
+            let n_v = r_target.vertices.len() as i128;
+            let mut cx = Rat::ZERO;
+            let mut cy = Rat::ZERO;
+            for v in &r_target.vertices {
+                cx = cx.checked_add(v[0])?;
+                cy = cy.checked_add(v[1])?;
+            }
+            cx = cx.checked_div(Rat::from_int(n_v))?;
+            cy = cy.checked_div(Rat::from_int(n_v))?;
+
+            for step_den in [10_000i128, 1_000, 100, 10, 2, 1] {
+                let eps_w = Rat::new(1, step_den)?;
+                if let (Ok(dx_c), Ok(dy_c)) = (cx.checked_sub(tx), cy.checked_sub(ty)) {
+                    if let (Ok(step_x), Ok(step_y)) =
+                        (dx_c.checked_mul(eps_w), dy_c.checked_mul(eps_w))
+                    {
+                        if let (Ok(cand_x), Ok(cand_y)) =
+                            (tx.checked_add(step_x), ty.checked_add(step_y))
+                        {
+                            if in_target_verdict(cand_x, cand_y).is_some() {
+                                tx = cand_x;
+                                ty = cand_y;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let actual_target_reg = in_target_verdict(tx, ty).ok_or_else(|| {
+            LookupError(format!(
+                "failed to certify exact rational counterfactual witness in verdict '{}'",
+                target_verdict
+            ))
+        })?;
+        let txf = tx.to_f64();
+        let tyf = ty.to_f64();
+        let dx = txf - qx;
+        let dy = tyf - qy;
+        let l2 = (dx * dx + dy * dy).sqrt();
+        let l1 = dx.abs() + dy.abs();
+        let (_crowd, neighbors) = self.regime_knn(actual_target_reg, txf, tyf, k, None);
+
+        Ok(CounterfactualReport {
+            status: "determined".to_string(),
+            already_in_target: false,
+            source_regime_id: Some(src_reg),
+            source_verdict: Some(src_verdict),
+            target_regime_id: Some(actual_target_reg),
+            target_verdict: target_verdict.to_string(),
+            target_point: Some([tx.to_string(), ty.to_string()]),
+            delta: Some([dx, dy]),
+            l2_dist: Some(l2),
+            l1_dist: Some(l1),
+            certified_target_regime: true,
+            neighbors,
+        })
+    }
+}
+
+fn exact_project_onto_segment(qx: Rat, qy: Rat, p0: [Rat; 2], p1: [Rat; 2]) -> Option<[Rat; 2]> {
+    let dx = p1[0].checked_sub(p0[0]).ok()?;
+    let dy = p1[1].checked_sub(p0[1]).ok()?;
+    let len_sq = dx
+        .checked_mul(dx)
+        .ok()?
+        .checked_add(dy.checked_mul(dy).ok()?)
+        .ok()?;
+    if len_sq.is_zero() {
+        return Some(p0);
+    }
+    let wx = qx.checked_sub(p0[0]).ok()?;
+    let wy = qy.checked_sub(p0[1]).ok()?;
+    let dot = wx
+        .checked_mul(dx)
+        .ok()?
+        .checked_add(wy.checked_mul(dy).ok()?)
+        .ok()?;
+    if dot <= Rat::ZERO {
+        return Some(p0);
+    }
+    if dot >= len_sq {
+        return Some(p1);
+    }
+    let t = dot.checked_div(len_sq).ok()?;
+    let px = p0[0].checked_add(t.checked_mul(dx).ok()?).ok()?;
+    let py = p0[1].checked_add(t.checked_mul(dy).ok()?).ok()?;
+    Some([px, py])
+}
+
+pub fn parse_records_jsonl(raw: &str) -> Result<Vec<RecordInput>, LookupError> {
+    let mut out = Vec::new();
+    for (line_idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_json(trimmed)
+            .map_err(|e| LookupError(format!("line {}: {}", line_idx + 1, e)))?;
+        let obj = val.as_obj()?;
+        let id = obj
+            .get("id")
+            .ok_or_else(|| LookupError(format!("line {}: missing 'id'", line_idx + 1)))?
+            .as_str()?
+            .to_string();
+        let x = obj
+            .get("x")
+            .ok_or_else(|| LookupError(format!("line {}: missing 'x'", line_idx + 1)))?
+            .as_exact_rat()
+            .map_err(|e| LookupError(format!("line {} field 'x': {}", line_idx + 1, e)))?;
+        let y = obj
+            .get("y")
+            .ok_or_else(|| LookupError(format!("line {}: missing 'y'", line_idx + 1)))?
+            .as_exact_rat()
+            .map_err(|e| LookupError(format!("line {} field 'y': {}", line_idx + 1, e)))?;
+        let tags = match obj.get("tags") {
+            Some(tv) => {
+                let arr = tv.as_arr()?;
+                let mut ts = Vec::with_capacity(arr.len());
+                for item in arr {
+                    ts.push(item.as_str()?.to_string());
+                }
+                ts
+            }
+            None => Vec::new(),
+        };
+        out.push(RecordInput { id, x, y, tags });
+    }
+    Ok(out)
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+pub fn run_benchmark(
+    atlas: Atlas2D,
+    n_records: usize,
+    n_queries: usize,
+    eps: Rat,
+) -> Result<BenchReport, LookupError> {
+    if n_records == 0 || n_queries == 0 {
+        return Err(LookupError(
+            "n_records and n_queries must be >= 1".to_string(),
+        ));
+    }
+    let scale = 1000i128;
+    let x0_scaled = (atlas.x_min.to_f64() * (scale as f64)).round() as i128;
+    let x1_scaled = (atlas.x_max.to_f64() * (scale as f64)).round() as i128;
+    let y0_scaled = (atlas.y_min.to_f64() * (scale as f64)).round() as i128;
+    let y1_scaled = (atlas.y_max.to_f64() * (scale as f64)).round() as i128;
+    let span_x = (x1_scaled - x0_scaled).max(1) as u64;
+    let span_y = (y1_scaled - y0_scaled).max(1) as u64;
+
+    let mut st = 0x2026_1215_u64;
+    let mut coords = Vec::with_capacity(n_records);
+    for _ in 0..n_records {
+        let rx = x0_scaled + ((splitmix64(&mut st) % (span_x + 1)) as i128);
+        let ry = y0_scaled + ((splitmix64(&mut st) % (span_y + 1)) as i128);
+        coords.push((Rat::new(rx, scale)?, Rat::new(ry, scale)?));
+    }
+
+    let t_build = Instant::now();
+    let idx = RegimeIndex::build_synthetic(atlas, &coords);
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let mut queries = Vec::with_capacity(n_queries);
+    for _ in 0..n_queries {
+        let rx = x0_scaled + ((splitmix64(&mut st) % (span_x + 1)) as i128);
+        let ry = y0_scaled + ((splitmix64(&mut st) % (span_y + 1)) as i128);
+        queries.push((Rat::new(rx, scale)?, Rat::new(ry, scale)?));
+    }
+
+    // 1. Locate (k=0) latency
+    let mut loc_ns = Vec::with_capacity(n_queries);
+    let mut loc_sink = 0usize;
+    for &(qx, qy) in &queries {
+        let t0 = Instant::now();
+        let r = idx.locate(qx, qy, 0, None);
+        loc_ns.push(t0.elapsed().as_nanos());
+        loc_sink += r.crowd_k;
+    }
+    loc_ns.sort_unstable();
+    let loc_avg_us = (loc_ns.iter().sum::<u128>() as f64) / (n_queries as f64) / 1000.0;
+    let loc_p50_us = (loc_ns[(n_queries - 1) / 2] as f64) / 1000.0;
+    let loc_p99_us = (loc_ns[((n_queries - 1) * 99 / 100).min(n_queries - 1)] as f64) / 1000.0;
+
+    // 2. Locate + k=5 cliff-safe neighbors latency + brute-force exact neighbor verification
+    let mut cliff_violations = 0usize;
+    let t_knn = Instant::now();
+    for &(qx, qy) in &queries {
+        let r = idx.locate(qx, qy, 5, None);
+        cliff_violations += r.cliff_violations;
+        loc_sink += r.neighbors.len();
+    }
+    let neighbors_k5_avg_us = t_knn.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
+
+    // Non-vacuous geometric verification pass (outside timed loop): verify every returned neighbor's
+    // raw coordinates (n.x, n.y) against classify_exact_bruteforce on a uniform subsample + tail.
+    for &(qx, qy) in queries.iter().take(500) {
+        let r = idx.locate(qx, qy, 5, None);
+        let q_v = idx
+            .atlas
+            .classify_exact_bruteforce(qx, qy)
+            .map(|ri| idx.atlas.regimes[ri].verdict.as_str());
+        for n in &r.neighbors {
+            let nx = Rat::parse(&n.x)?;
+            let ny = Rat::parse(&n.y)?;
+            let n_v = idx
+                .atlas
+                .classify_exact_bruteforce(nx, ny)
+                .map(|ri| idx.atlas.regimes[ri].verdict.as_str());
+            if n_v != q_v {
+                cliff_violations += 1;
+            }
+        }
+    }
+
+    // 3. Partial-query early-exit rate & multi-point brute-force false-certainty check
+    let mut early_exits = 0usize;
+    let mut partial_false_certainty = 0usize;
+    let mut early_checks: Vec<(PartialAxis, Rat, String)> = Vec::new();
+    let t_part = Instant::now();
+    for (qi, &(qx, qy)) in queries.iter().enumerate() {
+        let (axis, val) = if qi % 2 == 0 {
+            (PartialAxis::X, qx)
+        } else {
+            (PartialAxis::Y, qy)
+        };
+        let rep = idx.partial(axis, val)?;
+        if rep.early_exit {
+            early_exits += 1;
+            if let Some(v) = rep.verdict {
+                early_checks.push((axis, val, v));
+            }
+        }
+    }
+    let partial_avg_us = t_part.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
+    for (axis, known_v, claimed) in early_checks {
+        let (free_lo, free_hi) = match axis {
+            PartialAxis::X => (idx.atlas.y_min, idx.atlas.y_max),
+            PartialAxis::Y => (idx.atlas.x_min, idx.atlas.x_max),
+        };
+        let span = free_hi.checked_sub(free_lo)?;
+        for frac in 0..=4_i128 {
+            let free_v = free_lo.checked_add(span.checked_mul(Rat::new(frac, 4)?)?)?;
+            let (sx, sy) = match axis {
+                PartialAxis::X => (known_v, free_v),
+                PartialAxis::Y => (free_v, known_v),
+            };
+            let actual = idx
+                .atlas
+                .classify_exact_bruteforce(sx, sy)
+                .map(|ri| idx.atlas.regimes[ri].verdict.as_str());
+            if actual != Some(claimed.as_str()) {
+                partial_false_certainty += 1;
+            }
+        }
+    }
+
+    // 4. Cliff-band exact search
+    let cb_iters = 50usize;
+    let t_cb = Instant::now();
+    let mut cb_hits = 0usize;
+    for _ in 0..cb_iters {
+        let rep = idx.cliff_band(eps, 50)?;
+        cb_hits = rep.total_hits;
+    }
+    let cliff_band_avg_us = t_cb.elapsed().as_secs_f64() * 1_000_000.0 / (cb_iters as f64);
+
+    // 5. Counterfactual queries (target = final verdict in sorted unique list)
+    let verdicts = idx.atlas.unique_verdicts();
+    let target_v = verdicts.last().unwrap().clone();
+    let cf_n = n_queries.min(500);
+    let t_cf = Instant::now();
+    for &(qx, qy) in &queries[..cf_n] {
+        let rep = idx.counterfactual(qx, qy, &target_v, 3)?;
+        loc_sink += usize::from(rep.certified_target_regime);
+    }
+    let counterfactual_avg_us = t_cf.elapsed().as_secs_f64() * 1_000_000.0 / (cf_n as f64);
+    std::hint::black_box(loc_sink);
+
+    Ok(BenchReport {
+        graph_id: idx.atlas.graph_id.clone(),
+        n_records,
+        n_queries,
+        n_regimes: idx.atlas.regimes.len(),
+        in_domain_records: n_records - idx.outside_scope_count,
+        outside_scope_records: idx.outside_scope_count,
+        build_ms,
+        locate_avg_us: loc_avg_us,
+        locate_p50_us: loc_p50_us,
+        locate_p99_us: loc_p99_us,
+        neighbors_k5_avg_us,
+        cliff_violations,
+        partial_avg_us,
+        partial_early_exit_rate: (early_exits as f64) / (n_queries as f64),
+        partial_false_certainty,
+        cliff_band_eps: eps.to_string(),
+        cliff_band_avg_us,
+        cliff_band_hits: cb_hits,
+        counterfactual_avg_us,
+    })
+}
+
+fn json_f64(v: f64) -> JsonValue {
+    if v.is_finite() {
+        JsonValue::RawFloat(format!("{:.4}", v))
+    } else {
+        JsonValue::Null
+    }
+}
+
+fn neighbor_to_json(n: &NeighborMatch) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("id".to_string(), JsonValue::Str(n.id.clone()));
+    m.insert("x".to_string(), JsonValue::Str(n.x.clone()));
+    m.insert("y".to_string(), JsonValue::Str(n.y.clone()));
+    m.insert("regime_id".to_string(), JsonValue::Int(n.regime_id as i128));
+    m.insert("verdict".to_string(), JsonValue::Str(n.verdict.clone()));
+    m.insert("dist_l2".to_string(), json_f64(n.dist_l2));
+    m.insert("cliff_dist".to_string(), json_f64(n.cliff_dist));
+    JsonValue::Object(m)
+}
+
+impl LocateReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("locate".to_string()));
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert(
+            "regime_id".to_string(),
+            self.regime_id
+                .map(|v| JsonValue::Int(v as i128))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "verdict".to_string(),
+            self.verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert("crowd_k".to_string(), JsonValue::Int(self.crowd_k as i128));
+        m.insert(
+            "nearest_cliff_dist".to_string(),
+            self.nearest_cliff_dist
+                .map(json_f64)
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "nearest_cliff_target_verdict".to_string(),
+            self.nearest_cliff_target_verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "cliff_violations".to_string(),
+            JsonValue::Int(self.cliff_violations as i128),
+        );
+        m.insert(
+            "neighbors".to_string(),
+            JsonValue::Array(self.neighbors.iter().map(neighbor_to_json).collect()),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl PartialReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("partial".to_string()));
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert("early_exit".to_string(), JsonValue::Bool(self.early_exit));
+        m.insert(
+            "known_axis".to_string(),
+            JsonValue::Str(self.known_axis.clone()),
+        );
+        m.insert(
+            "known_value".to_string(),
+            JsonValue::Str(self.known_value.clone()),
+        );
+        m.insert(
+            "missing_axis".to_string(),
+            self.missing_axis
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "verdict".to_string(),
+            self.verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "possible_verdicts".to_string(),
+            JsonValue::Array(
+                self.possible_verdicts
+                    .iter()
+                    .map(|v| JsonValue::Str(v.clone()))
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "crowd_k_union".to_string(),
+            JsonValue::Int(self.crowd_k_union as i128),
+        );
+        m.insert(
+            "conditional_entropy_bits".to_string(),
+            json_f64(self.conditional_entropy_bits),
+        );
+        m.insert(
+            "crossing_intervals".to_string(),
+            JsonValue::Array(
+                self.crossing_intervals
+                    .iter()
+                    .map(|iv| {
+                        let mut im = BTreeMap::new();
+                        im.insert(
+                            "regime_id".to_string(),
+                            JsonValue::Int(iv.regime_id as i128),
+                        );
+                        im.insert("verdict".to_string(), JsonValue::Str(iv.verdict.clone()));
+                        im.insert("lo".to_string(), JsonValue::Str(iv.lo.clone()));
+                        im.insert("hi".to_string(), JsonValue::Str(iv.hi.clone()));
+                        im.insert("crowd_k".to_string(), JsonValue::Int(iv.crowd_k as i128));
+                        JsonValue::Object(im)
+                    })
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "cliff_thresholds".to_string(),
+            JsonValue::Array(
+                self.cliff_thresholds
+                    .iter()
+                    .map(|ct| {
+                        let mut cm = BTreeMap::new();
+                        cm.insert("at".to_string(), JsonValue::Str(ct.at.clone()));
+                        cm.insert(
+                            "from_verdict".to_string(),
+                            JsonValue::Str(ct.from_verdict.clone()),
+                        );
+                        cm.insert(
+                            "to_verdict".to_string(),
+                            JsonValue::Str(ct.to_verdict.clone()),
+                        );
+                        JsonValue::Object(cm)
+                    })
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl CliffBandReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("cliff_band".to_string()));
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert("eps".to_string(), JsonValue::Str(self.eps.clone()));
+        m.insert(
+            "total_hits".to_string(),
+            JsonValue::Int(self.total_hits as i128),
+        );
+        m.insert(
+            "hits".to_string(),
+            JsonValue::Array(
+                self.hits
+                    .iter()
+                    .map(|h| {
+                        let mut hm = BTreeMap::new();
+                        hm.insert("id".to_string(), JsonValue::Str(h.id.clone()));
+                        hm.insert("x".to_string(), JsonValue::Str(h.x.clone()));
+                        hm.insert("y".to_string(), JsonValue::Str(h.y.clone()));
+                        hm.insert("regime_id".to_string(), JsonValue::Int(h.regime_id as i128));
+                        hm.insert("verdict".to_string(), JsonValue::Str(h.verdict.clone()));
+                        hm.insert(
+                            "target_verdict".to_string(),
+                            JsonValue::Str(h.target_verdict.clone()),
+                        );
+                        hm.insert("cliff_dist".to_string(), json_f64(h.cliff_dist));
+                        JsonValue::Object(hm)
+                    })
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl CounterfactualReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("counterfactual".to_string()),
+        );
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert(
+            "already_in_target".to_string(),
+            JsonValue::Bool(self.already_in_target),
+        );
+        m.insert(
+            "source_regime_id".to_string(),
+            self.source_regime_id
+                .map(|v| JsonValue::Int(v as i128))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "source_verdict".to_string(),
+            self.source_verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "target_regime_id".to_string(),
+            self.target_regime_id
+                .map(|v| JsonValue::Int(v as i128))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "target_verdict".to_string(),
+            JsonValue::Str(self.target_verdict.clone()),
+        );
+        m.insert(
+            "target_point".to_string(),
+            self.target_point
+                .as_ref()
+                .map(|p| {
+                    JsonValue::Array(vec![
+                        JsonValue::Str(p[0].clone()),
+                        JsonValue::Str(p[1].clone()),
+                    ])
+                })
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "delta".to_string(),
+            self.delta
+                .map(|d| JsonValue::Array(vec![json_f64(d[0]), json_f64(d[1])]))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "l2_dist".to_string(),
+            self.l2_dist.map(json_f64).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "l1_dist".to_string(),
+            self.l1_dist.map(json_f64).unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "certified_target_regime".to_string(),
+            JsonValue::Bool(self.certified_target_regime),
+        );
+        m.insert(
+            "neighbors".to_string(),
+            JsonValue::Array(self.neighbors.iter().map(neighbor_to_json).collect()),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+impl BenchReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("bench".to_string()));
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert(
+            "n_records".to_string(),
+            JsonValue::Int(self.n_records as i128),
+        );
+        m.insert(
+            "n_queries".to_string(),
+            JsonValue::Int(self.n_queries as i128),
+        );
+        m.insert(
+            "n_regimes".to_string(),
+            JsonValue::Int(self.n_regimes as i128),
+        );
+        m.insert(
+            "in_domain_records".to_string(),
+            JsonValue::Int(self.in_domain_records as i128),
+        );
+        m.insert(
+            "outside_scope_records".to_string(),
+            JsonValue::Int(self.outside_scope_records as i128),
+        );
+        m.insert("build_ms".to_string(), json_f64(self.build_ms));
+        m.insert("locate_avg_us".to_string(), json_f64(self.locate_avg_us));
+        m.insert("locate_p50_us".to_string(), json_f64(self.locate_p50_us));
+        m.insert("locate_p99_us".to_string(), json_f64(self.locate_p99_us));
+        m.insert(
+            "neighbors_k5_avg_us".to_string(),
+            json_f64(self.neighbors_k5_avg_us),
+        );
+        m.insert(
+            "cliff_violations".to_string(),
+            JsonValue::Int(self.cliff_violations as i128),
+        );
+        m.insert("partial_avg_us".to_string(), json_f64(self.partial_avg_us));
+        m.insert(
+            "partial_early_exit_rate".to_string(),
+            json_f64(self.partial_early_exit_rate),
+        );
+        m.insert(
+            "partial_false_certainty".to_string(),
+            JsonValue::Int(self.partial_false_certainty as i128),
+        );
+        m.insert(
+            "cliff_band_eps".to_string(),
+            JsonValue::Str(self.cliff_band_eps.clone()),
+        );
+        m.insert(
+            "cliff_band_avg_us".to_string(),
+            json_f64(self.cliff_band_avg_us),
+        );
+        m.insert(
+            "cliff_band_hits".to_string(),
+            JsonValue::Int(self.cliff_band_hits as i128),
+        );
+        m.insert(
+            "counterfactual_avg_us".to_string(),
+            json_f64(self.counterfactual_avg_us),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn load_atlas(name: &str) -> Atlas2D {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join(name);
+        Atlas2D::from_json_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn regime_index_zero_cliff_violations_and_exact_cliff_band() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let mut records = Vec::new();
+        for iy in 0..20 {
+            for ix in 0..20 {
+                let x = Rat::from_int(ix * 5 + 2);
+                let y = Rat::from_int(iy * 5 + 2);
+                let tags = if ix % 2 == 0 {
+                    vec!["edge".to_string()]
+                } else {
+                    vec!["core".to_string()]
+                };
+                records.push(RecordInput {
+                    id: format!("rec_{}_{}", ix, iy),
+                    x,
+                    y,
+                    tags,
+                });
+            }
+        }
+        let idx = RegimeIndex::build(atlas, &records);
+
+        // Locate across domain: strictly 0 cliff violations verified independently by brute force
+        for qy in (1..100).step_by(9) {
+            for qx in (1..100).step_by(9) {
+                let qx_r = Rat::from_int(qx);
+                let qy_r = Rat::from_int(qy);
+                let rep = idx.locate(qx_r, qy_r, 5, None);
+                assert_eq!(rep.status, "determined");
+                assert_eq!(rep.cliff_violations, 0);
+                let bf_reg = idx.atlas.classify_exact_bruteforce(qx_r, qy_r).unwrap();
+                let bf_verdict = idx.atlas.regimes[bf_reg].verdict.as_str();
+                assert_eq!(rep.verdict.as_deref(), Some(bf_verdict));
+                for n in &rep.neighbors {
+                    let nx = Rat::parse(&n.x).unwrap();
+                    let ny = Rat::parse(&n.y).unwrap();
+                    let n_reg = idx.atlas.classify_exact_bruteforce(nx, ny).unwrap();
+                    assert_eq!(idx.atlas.regimes[n_reg].verdict, bf_verdict);
+                }
+            }
+        }
+
+        // Tag filter intersects cleanly
+        let tagged = idx.locate(Rat::from_int(12), Rat::from_int(12), 5, Some("edge"));
+        assert!(tagged.crowd_k > 0);
+
+        // Cliff band matches exact brute-force count over all verdict-opposing edges
+        let eps = Rat::from_int(4);
+        let cb = idx.cliff_band(eps, 500).unwrap();
+        let mut bf_ids = BTreeSet::new();
+        for rec in &records {
+            let r_idx = idx.atlas.classify_exact_bruteforce(rec.x, rec.y).unwrap();
+            let rv = &idx.atlas.regimes[r_idx].verdict;
+            let hit = idx.atlas.cliffs.iter().any(|ce| {
+                (ce.left_verdict == *rv) != (ce.right_verdict == *rv)
+                    && ce.dist_sq_le_exact(rec.x, rec.y, eps)
+            });
+            if hit {
+                bf_ids.insert(rec.id.clone());
+            }
+        }
+        assert_eq!(cb.total_hits, bf_ids.len());
+        let got_ids: BTreeSet<String> = cb.hits.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(got_ids, bf_ids);
+
+        // Counterfactual from healthy (5, 5) to shed is certified inside shed
+        let cf = idx
+            .counterfactual(Rat::from_int(5), Rat::from_int(5), "shed", 3)
+            .unwrap();
+        assert_eq!(cf.status, "determined");
+        assert!(!cf.already_in_target);
+        assert!(cf.certified_target_regime);
+        assert!(cf.l2_dist.unwrap() > 0.0);
+
+        // Outside scope query
+        let oos = idx.locate(Rat::from_int(150), Rat::from_int(50), 3, None);
+        assert_eq!(oos.status, "outsideScope");
+    }
+
+    #[test]
+    fn cliff_band_matches_bruteforce_exact_count_on_tiered_slo() {
+        // B5 fails-before: regime 2 (shed, y >= 75) only has a direct label_flip edge on x <= 45,
+        // while (46, 75.1) and (50, 75.1) sit within eps=5 of the oblique shed->escalate cliff across
+        // the same-verdict rule_change seam at y=75!
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let records = vec![
+            RecordInput {
+                id: "near_rule_change_46".to_string(),
+                x: Rat::from_int(46),
+                y: Rat::parse("75.1").unwrap(),
+                tags: vec![],
+            },
+            RecordInput {
+                id: "near_rule_change_50".to_string(),
+                x: Rat::from_int(50),
+                y: Rat::parse("75.1").unwrap(),
+                tags: vec![],
+            },
+            RecordInput {
+                id: "deep_shed".to_string(),
+                x: Rat::from_int(5),
+                y: Rat::from_int(95),
+                tags: vec![],
+            },
+        ];
+        let idx = RegimeIndex::build(atlas, &records);
+
+        let loc46 = idx.locate(Rat::from_int(46), Rat::parse("75.1").unwrap(), 5, None);
+        assert_eq!(loc46.verdict.as_deref(), Some("shed"));
+        assert_eq!(
+            loc46.nearest_cliff_target_verdict.as_deref(),
+            Some("escalate")
+        );
+        assert!(
+            loc46.nearest_cliff_dist.unwrap() < 0.6,
+            "expected ~0.4858, got {:?}",
+            loc46.nearest_cliff_dist
+        );
+
+        let cb = idx.cliff_band(Rat::from_int(5), 10).unwrap();
+        assert_eq!(cb.total_hits, 2);
+        let ids: Vec<&str> = cb.hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(ids.contains(&"near_rule_change_46"));
+        assert!(ids.contains(&"near_rule_change_50"));
+    }
+
+    #[test]
+    fn partial_slice_on_axis_aligned_cliff_x90_is_monotonic_and_exact() {
+        // B6 fails-before: x = 90 runs along an axis-aligned cliff separating regime 1/3 and regime 4/5.
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let idx = RegimeIndex::build(atlas, &[]);
+        let rep = idx.partial(PartialAxis::X, Rat::from_int(90)).unwrap();
+        assert_eq!(rep.status, "unresolved");
+        assert_eq!(
+            rep.possible_verdicts,
+            vec![
+                "escalate".to_string(),
+                "shed".to_string(),
+                "throttle".to_string()
+            ]
+        );
+        // Intervals must be non-overlapping and strictly monotonic
+        for w in rep.crossing_intervals.windows(2) {
+            let h0 = Rat::parse(&w[0].hi).unwrap();
+            let l1 = Rat::parse(&w[1].lo).unwrap();
+            assert!(h0 <= l1, "overlapping intervals: {:?} vs {:?}", w[0], w[1]);
+        }
+        // Thresholds must only appear on genuine verdict transitions (180/7 and 390/7), never y=75!
+        let ats: Vec<&str> = rep.cliff_thresholds.iter().map(|t| t.at.as_str()).collect();
+        assert_eq!(ats, vec!["180/7", "390/7"]);
+
+        // Also check y = 75 horizontal seam: [0, 45] touches lower-index regime 1 (escalate),
+        // while (45, 100] lies in regime 2 (shed); partial must stay consistent with classify_exact!
+        let rep_y75 = idx.partial(PartialAxis::Y, Rat::from_int(75)).unwrap();
+        assert!(!rep_y75.early_exit);
+        assert_eq!(
+            rep_y75.possible_verdicts,
+            vec!["escalate".to_string(), "shed".to_string()]
+        );
+        assert_eq!(rep_y75.cliff_thresholds.len(), 1);
+        assert_eq!(rep_y75.cliff_thresholds[0].at, "45");
+        assert_eq!(
+            idx.locate(Rat::from_int(10), Rat::from_int(75), 0, None)
+                .verdict
+                .as_deref(),
+            Some("escalate")
+        );
+        assert_eq!(
+            idx.locate(Rat::from_int(50), Rat::from_int(75), 0, None)
+                .verdict
+                .as_deref(),
+            Some("shed")
+        );
+    }
+
+    #[test]
+    fn counterfactual_certifies_on_micro_scale_domain() {
+        // B7 fails-before: domain [0, 1e-7]^2 previously rounded back to (0, 0) under hardcoded 1e6 scale.
+        let micro_json = r#"{
+          "schema": "graphula/v1",
+          "graph_id": "micro-domain",
+          "axis_x": "x",
+          "axis_y": "y",
+          "regimes": [
+            {
+              "index": 0,
+              "outputs": {"verdict": {"at_witness": {"status": "determined", "sym": "low"}}},
+              "vertices": [{"x": "0", "y": "0"}, {"x": "1/20000000", "y": "0"}, {"x": "1/20000000", "y": "1/10000000"}, {"x": "0", "y": "1/10000000"}]
+            },
+            {
+              "index": 1,
+              "outputs": {"verdict": {"at_witness": {"status": "determined", "sym": "high"}}},
+              "vertices": [{"x": "1/20000000", "y": "0"}, {"x": "1/10000000", "y": "0"}, {"x": "1/10000000", "y": "1/10000000"}, {"x": "1/20000000", "y": "1/10000000"}]
+            }
+          ],
+          "adjacencies": [
+            {
+              "left_regime": 0,
+              "right_regime": 1,
+              "edge": [{"x": "1/20000000", "y": "0"}, {"x": "1/20000000", "y": "1/10000000"}]
+            }
+          ]
+        }"#;
+        let atlas = Atlas2D::from_json_str(micro_json).unwrap();
+        let idx = RegimeIndex::build(atlas, &[]);
+        let cf = idx
+            .counterfactual(
+                Rat::new(1, 100_000_000).unwrap(),
+                Rat::new(1, 100_000_000).unwrap(),
+                "high",
+                3,
+            )
+            .unwrap();
+        assert_eq!(cf.status, "determined");
+        assert!(cf.certified_target_regime);
+        let tp = cf.target_point.unwrap();
+        let tx = Rat::parse(&tp[0]).unwrap();
+        let ty = Rat::parse(&tp[1]).unwrap();
+        assert_eq!(
+            idx.atlas
+                .classify_exact(tx, ty)
+                .map(|r| idx.atlas.regimes[r].verdict.as_str()),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn jsonl_rejects_raw_floats_fail_closed() {
+        let err = parse_records_jsonl("{\"id\":\"bad\",\"x\":12.5,\"y\":\"10\"}\n").unwrap_err();
+        assert!(err.to_string().contains("raw IEEE-754 float"));
+    }
+}

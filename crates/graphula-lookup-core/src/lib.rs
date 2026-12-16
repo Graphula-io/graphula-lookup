@@ -1,0 +1,19 @@
+pub mod atlas;
+pub mod error;
+pub mod index;
+pub mod json;
+pub mod rational;
+
+pub use atlas::{
+    Atlas2D, CliffEdge, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
+};
+pub use error::LookupError;
+pub use index::{
+    parse_records_jsonl, run_benchmark, BenchReport, CliffBandHit, CliffBandReport,
+    CliffThresholdOut, CounterfactualReport, LocateReport, NeighborMatch, PartialIntervalOut,
+    PartialReport, RecordInput, RegimeIndex, LOOKUP_SCHEMA_V1,
+};
+pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
+pub use rational::{BigInt, BigRat, BigUInt, Rat, I512, U512};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
