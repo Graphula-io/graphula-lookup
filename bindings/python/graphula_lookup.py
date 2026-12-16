@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 
 _UNSET = object()
@@ -176,6 +178,407 @@ class GraphulaLookupSession:
         stderr_out, rc = self._close_pipes_and_wait()
         if rc != 0:
             raise RuntimeError(f"graphula-lookup session exited {rc}: {stderr_out}")
+
+
+class GlRawNeighbor(ctypes.Structure):
+    _fields_ = [
+        ("dist_sq", ctypes.c_double),
+        ("rec_idx", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+_FFI_LIB_CACHE: Dict[str, ctypes.CDLL] = {}
+
+
+def discover_ffi_library(lib_path: Optional[str | Path] = None) -> Path:
+    if lib_path is not None:
+        p = Path(lib_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"graphula-lookup FFI library not found at {p}")
+        return p
+    env_p = os.environ.get("GRAPHULA_LOOKUP_FFI_LIB")
+    if env_p:
+        p = Path(env_p)
+        if not p.is_file():
+            raise FileNotFoundError(f"GRAPHULA_LOOKUP_FFI_LIB not found at {p}")
+        return p
+    if sys.platform == "darwin":
+        names = ("libgraphula_lookup_ffi.dylib",)
+    elif sys.platform == "win32":
+        names = ("graphula_lookup_ffi.dll",)
+    else:
+        names = ("libgraphula_lookup_ffi.so",)
+    root = Path(__file__).resolve().parents[2]
+    for profile in ("release", "debug"):
+        for name in names:
+            cand = root / "target" / profile / name
+            if cand.is_file():
+                return cand
+    raise FileNotFoundError(
+        "libgraphula_lookup_ffi shared library not found; run `cargo build --release -p graphula-lookup-ffi`"
+    )
+
+
+def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
+    resolved = str(discover_ffi_library(lib_path).resolve())
+    cached = _FFI_LIB_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    lib = ctypes.CDLL(resolved)
+    i64_p = ctypes.POINTER(ctypes.c_int64)
+    i32_p = ctypes.POINTER(ctypes.c_int32)
+    u32_p = ctypes.POINTER(ctypes.c_uint32)
+    u8_p = ctypes.POINTER(ctypes.c_uint8)
+    nbr_p = ctypes.POINTER(GlRawNeighbor)
+
+    lib.gl_string_free.argtypes = [ctypes.c_void_p]
+    lib.gl_string_free.restype = None
+
+    lib.gl_cstr_len.argtypes = [ctypes.c_void_p]
+    lib.gl_cstr_len.restype = ctypes.c_size_t
+
+    lib.gl_last_error_len.argtypes = []
+    lib.gl_last_error_len.restype = ctypes.c_size_t
+
+    lib.gl_last_error_ptr.argtypes = []
+    lib.gl_last_error_ptr.restype = ctypes.c_void_p
+
+    lib.gl_index_new.argtypes = [u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t]
+    lib.gl_index_new.restype = ctypes.c_void_p
+
+    lib.gl_index_new_rational_arrays.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_new_rational_arrays.restype = ctypes.c_void_p
+
+    lib.gl_index_free.argtypes = [ctypes.c_void_p]
+    lib.gl_index_free.restype = None
+
+    lib.gl_index_locate_regime_rat.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+    ]
+    lib.gl_index_locate_regime_rat.restype = ctypes.c_int32
+
+    lib.gl_index_locate_knn_raw_rat.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_size_t,
+        nbr_p,
+        ctypes.c_size_t,
+        i32_p,
+    ]
+    lib.gl_index_locate_knn_raw_rat.restype = ctypes.c_int32
+
+    lib.gl_index_batch_locate_knn_raw_rat.argtypes = [
+        ctypes.c_void_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        i32_p,
+        u32_p,
+        nbr_p,
+    ]
+    lib.gl_index_batch_locate_knn_raw_rat.restype = ctypes.c_int32
+
+    lib.gl_index_locate_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_locate_json.restype = ctypes.c_void_p
+
+    lib.gl_index_partial_json.argtypes = [ctypes.c_void_p, ctypes.c_uint8, u8_p, ctypes.c_size_t]
+    lib.gl_index_partial_json.restype = ctypes.c_void_p
+
+    lib.gl_index_cliff_band_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_cliff_band_json.restype = ctypes.c_void_p
+
+    lib.gl_index_counterfactual_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_counterfactual_json.restype = ctypes.c_void_p
+
+    lib.gl_index_stats_json.argtypes = [ctypes.c_void_p]
+    lib.gl_index_stats_json.restype = ctypes.c_void_p
+
+    _FFI_LIB_CACHE[resolved] = lib
+    return lib
+
+
+def _bytes_view(data: bytes) -> Tuple[Any, int]:
+    if not data:
+        return None, 0
+    buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    return buf, len(data)
+
+
+def _as_i64_array(seq: Any, name: str) -> Tuple[Any, int, Any]:
+    i64_p = ctypes.POINTER(ctypes.c_int64)
+    # Zero-copy path for contiguous int64 arrays (e.g., NumPy) without importing numpy.
+    if hasattr(seq, "ctypes") and hasattr(seq, "dtype") and hasattr(seq, "flags"):
+        if str(seq.dtype) != "int64":
+            raise TypeError(f"{name} array dtype must be int64, got {seq.dtype}")
+        if not bool(seq.flags["C_CONTIGUOUS"]):
+            raise ValueError(f"{name} array must be C-contiguous")
+        n = int(len(seq))
+        if n == 0:
+            return i64_p(), 0, seq
+        return seq.ctypes.data_as(i64_p), n, seq
+    if isinstance(seq, ctypes.Array) and getattr(seq, "_type_", None) is ctypes.c_int64:
+        return seq, len(seq), seq
+    vals = list(seq)
+    for idx, item in enumerate(vals):
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise TypeError(f"{name}[{idx}] exact int64 required, got {type(item).__name__}")
+    arr = (ctypes.c_int64 * len(vals))(*vals)
+    return arr, len(vals), arr
+
+
+class NativeRegimeIndex:
+    """In-process zero-copy/C-ABI binding to `graphula-lookup-ffi` via stdlib `ctypes`."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle: Optional[int] = handle
+
+    @classmethod
+    def _read_last_error(cls, lib: ctypes.CDLL) -> str:
+        n = int(lib.gl_last_error_len())
+        ptr = lib.gl_last_error_ptr()
+        if not ptr or n == 0:
+            return "unknown native FFI error"
+        return ctypes.string_at(ptr, n).decode("utf-8", errors="replace")
+
+    @classmethod
+    def from_json_bytes(
+        cls,
+        atlas_bytes: bytes,
+        records_bytes: bytes = b"",
+        lib_path: Optional[str | Path] = None,
+    ) -> "NativeRegimeIndex":
+        lib = _load_ffi_cdll(lib_path)
+        a_buf, a_len = _bytes_view(atlas_bytes)
+        r_buf, r_len = _bytes_view(records_bytes)
+        handle = lib.gl_index_new(a_buf, a_len, r_buf, r_len)
+        if not handle:
+            raise RuntimeError(cls._read_last_error(lib))
+        return cls(lib, int(handle))
+
+    @classmethod
+    def from_files(
+        cls,
+        atlas: str | Path,
+        records: Optional[str | Path] = None,
+        lib_path: Optional[str | Path] = None,
+    ) -> "NativeRegimeIndex":
+        atlas_bytes = Path(atlas).read_bytes()
+        rec_bytes = Path(records).read_bytes() if records is not None else b""
+        return cls.from_json_bytes(atlas_bytes, rec_bytes, lib_path=lib_path)
+
+    @classmethod
+    def from_rational_arrays(
+        cls,
+        atlas_bytes: bytes,
+        x_num: Any,
+        x_den: Any,
+        y_num: Any,
+        y_den: Any,
+        lib_path: Optional[str | Path] = None,
+    ) -> "NativeRegimeIndex":
+        lib = _load_ffi_cdll(lib_path)
+        a_buf, a_len = _bytes_view(atlas_bytes)
+        xn_p, n_xn, _k0 = _as_i64_array(x_num, "x_num")
+        xd_p, n_xd, _k1 = _as_i64_array(x_den, "x_den")
+        yn_p, n_yn, _k2 = _as_i64_array(y_num, "y_num")
+        yd_p, n_yd, _k3 = _as_i64_array(y_den, "y_den")
+        if not (n_xn == n_xd == n_yn == n_yd):
+            raise ValueError(
+                f"coordinate arrays must share length, got {(n_xn, n_xd, n_yn, n_yd)}"
+            )
+        handle = lib.gl_index_new_rational_arrays(a_buf, a_len, xn_p, xd_p, yn_p, yd_p, n_xn)
+        if not handle:
+            raise RuntimeError(cls._read_last_error(lib))
+        return cls(lib, int(handle))
+
+    def __enter__(self) -> "NativeRegimeIndex":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.gl_index_free(self._handle)
+            self._handle = None
+
+    def _require_handle(self) -> int:
+        if not self._handle:
+            raise RuntimeError("NativeRegimeIndex is closed")
+        return self._handle
+
+    def _take_json(self, ptr: Any) -> Dict[str, Any]:
+        if not ptr:
+            raise RuntimeError(self._read_last_error(self._lib))
+        try:
+            n = int(self._lib.gl_cstr_len(ptr))
+            raw = ctypes.string_at(ptr, n)
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            self._lib.gl_string_free(ptr)
+
+    def locate_regime_rat(self, x_num: int, x_den: int, y_num: int, y_den: int) -> Optional[int]:
+        h = self._require_handle()
+        rc = int(self._lib.gl_index_locate_regime_rat(h, int(x_num), int(x_den), int(y_num), int(y_den)))
+        if rc == -2:
+            raise RuntimeError(self._read_last_error(self._lib))
+        if rc == -1:
+            return None
+        return rc
+
+    def locate_knn_raw_rat(
+        self, x_num: int, x_den: int, y_num: int, y_den: int, k: int = 5
+    ) -> Tuple[Optional[int], list[Tuple[float, int]]]:
+        h = self._require_handle()
+        k_int = int(k)
+        if k_int < 0:
+            raise ValueError(f"k must be >= 0, got {k_int}")
+        out_buf = (GlRawNeighbor * max(1, k_int))()
+        rid = ctypes.c_int32(-1)
+        rc = int(
+            self._lib.gl_index_locate_knn_raw_rat(
+                h,
+                int(x_num),
+                int(x_den),
+                int(y_num),
+                int(y_den),
+                k_int,
+                out_buf,
+                k_int,
+                ctypes.byref(rid),
+            )
+        )
+        if rc == -2:
+            raise RuntimeError(self._read_last_error(self._lib))
+        if rc == -1:
+            return None, []
+        return int(rid.value), [(float(out_buf[i].dist_sq), int(out_buf[i].rec_idx)) for i in range(rc)]
+
+    def batch_locate_knn_raw_rat(
+        self,
+        x_num: Any,
+        x_den: Any,
+        y_num: Any,
+        y_den: Any,
+        k: int = 5,
+    ) -> Tuple[Any, Any, Any]:
+        h = self._require_handle()
+        k_int = int(k)
+        if k_int < 0:
+            raise ValueError(f"k must be >= 0, got {k_int}")
+        xn_p, nq, _k0 = _as_i64_array(x_num, "x_num")
+        xd_p, n_xd, _k1 = _as_i64_array(x_den, "x_den")
+        yn_p, n_yn, _k2 = _as_i64_array(y_num, "y_num")
+        yd_p, n_yd, _k3 = _as_i64_array(y_den, "y_den")
+        if not (nq == n_xd == n_yn == n_yd):
+            raise ValueError(
+                f"batch query arrays must share length, got {(nq, n_xd, n_yn, n_yd)}"
+            )
+        reg_buf = (ctypes.c_int32 * max(1, nq))()
+        cnt_buf = (ctypes.c_uint32 * max(1, nq))()
+        nbr_buf = (GlRawNeighbor * max(1, nq * k_int))()
+        rc = int(
+            self._lib.gl_index_batch_locate_knn_raw_rat(
+                h,
+                xn_p,
+                xd_p,
+                yn_p,
+                yd_p,
+                nq,
+                k_int,
+                reg_buf,
+                cnt_buf,
+                nbr_buf,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(self._read_last_error(self._lib))
+        return reg_buf, cnt_buf, nbr_buf
+
+    def locate(self, x: Any, y: Any, k: int = 5, tag: Optional[str] = None) -> Dict[str, Any]:
+        h = self._require_handle()
+        xb, xl = _bytes_view(_exact_str(x).encode("utf-8"))
+        yb, yl = _bytes_view(_exact_str(y).encode("utf-8"))
+        tb, tl = _bytes_view(tag.encode("utf-8") if tag else b"")
+        return self._take_json(self._lib.gl_index_locate_json(h, xb, xl, yb, yl, int(k), tb, tl))
+
+    def partial(self, axis: str, val: Any) -> Dict[str, Any]:
+        h = self._require_handle()
+        if axis == "x":
+            axis_code = 0
+        elif axis == "y":
+            axis_code = 1
+        else:
+            raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
+        vb, vl = _bytes_view(_exact_str(val).encode("utf-8"))
+        return self._take_json(self._lib.gl_index_partial_json(h, axis_code, vb, vl))
+
+    def cliff_band(self, eps: Any, limit: int = 20) -> Dict[str, Any]:
+        h = self._require_handle()
+        eb, el = _bytes_view(_exact_str(eps).encode("utf-8"))
+        return self._take_json(self._lib.gl_index_cliff_band_json(h, eb, el, int(limit)))
+
+    def counterfactual(self, x: Any, y: Any, target: str, k: int = 5) -> Dict[str, Any]:
+        h = self._require_handle()
+        xb, xl = _bytes_view(_exact_str(x).encode("utf-8"))
+        yb, yl = _bytes_view(_exact_str(y).encode("utf-8"))
+        tb, tl = _bytes_view(str(target).encode("utf-8"))
+        return self._take_json(
+            self._lib.gl_index_counterfactual_json(h, xb, xl, yb, yl, tb, tl, int(k))
+        )
+
+    def stats(self) -> Dict[str, Any]:
+        h = self._require_handle()
+        return self._take_json(self._lib.gl_index_stats_json(h))
 
 
 class GraphulaLookupClient:

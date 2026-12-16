@@ -3,7 +3,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
-from graphula_lookup import GraphulaLookupClient
+from graphula_lookup import GraphulaLookupClient, NativeRegimeIndex, discover_ffi_library
 
 ROOT = Path(__file__).resolve().parents[2]
 ATLAS = ROOT / "fixtures" / "tiered-slo-atlas2d.json"
@@ -93,6 +93,59 @@ class TestGraphulaLookupPython(unittest.TestCase):
             self.client.locate(ATLAS, Decimal("NaN"), "10")
         with self.assertRaises(ValueError):
             self.client.locate(ATLAS, Decimal("Infinity"), "10")
+
+    def test_native_ctypes_ffi_parity_and_raw_batch(self) -> None:
+        discover_ffi_library()
+        with NativeRegimeIndex.from_files(ATLAS, RECORDS) as native:
+            loc_cli = self.client.locate(ATLAS, "10", "10", records=RECORDS, k=5)
+            loc_ffi = native.locate("10", "10", k=5)
+            self.assertEqual(loc_ffi, loc_cli)
+
+            part_cli = self.client.partial(ATLAS, "y", "80", records=RECORDS)
+            part_ffi = native.partial("y", "80")
+            self.assertEqual(part_ffi, part_cli)
+
+            cb_cli = self.client.cliff_band(ATLAS, RECORDS, "5", limit=10)
+            cb_ffi = native.cliff_band("5", limit=10)
+            self.assertEqual(cb_ffi, cb_cli)
+
+            cf_cli = self.client.counterfactual(ATLAS, "5", "5", "shed", records=RECORDS, k=3)
+            cf_ffi = native.counterfactual("5", "5", "shed", k=3)
+            self.assertEqual(cf_ffi, cf_cli)
+
+            st_cli = self.client.stats(ATLAS, records=RECORDS)
+            st_ffi = native.stats()
+            self.assertEqual(st_ffi, st_cli)
+
+            self.assertEqual(native.locate_regime_rat(52, 1, 174, 7), 3)
+            self.assertIsNone(native.locate_regime_rat(150, 1, 10, 1))
+            rid, nbrs = native.locate_knn_raw_rat(10, 1, 10, 1, k=3)
+            self.assertEqual(rid, 0)
+            self.assertGreaterEqual(len(nbrs), 1)
+
+            rids, cnts, bnbrs = native.batch_locate_knn_raw_rat(
+                [10, 95, 150], [1, 1, 1], [10, 10, 50], [1, 1, 1], k=2
+            )
+            self.assertEqual(list(rids), [0, 5, -1])
+            self.assertGreaterEqual(cnts[0], 1)
+            self.assertEqual(cnts[2], 0)
+            self.assertGreaterEqual(bnbrs[0].dist_sq, 0.0)
+
+            with self.assertRaises(TypeError):
+                native.locate(12.5, "10")
+            with self.assertRaises(RuntimeError):
+                native.locate_regime_rat(10, 0, 10, 1)
+
+        with NativeRegimeIndex.from_rational_arrays(
+            ATLAS.read_bytes(), [10, 95], [1, 1], [10, 10], [1, 1]
+        ) as arr_idx:
+            self.assertEqual(arr_idx.stats()["in_domain_records"], 2)
+            self.assertEqual(arr_idx.locate_regime_rat(95, 1, 10, 1), 5)
+
+        with self.assertRaises(RuntimeError):
+            NativeRegimeIndex.from_rational_arrays(
+                ATLAS.read_bytes(), [10], [0], [10], [1]
+            )
 
 
 if __name__ == "__main__":

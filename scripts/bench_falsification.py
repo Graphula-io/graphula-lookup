@@ -19,15 +19,17 @@ import sys
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bindings" / "python"))
+from graphula_lookup import NativeRegimeIndex, discover_ffi_library  # noqa: E402
 
 
-def splitmix64_coords(n_records: int, n_queries: int) -> Tuple[np.ndarray, np.ndarray]:
+def splitmix64_coords(n_records: int, n_queries: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Generate bit-for-bit identical [0, 100]^2 coordinates to Rust `run_benchmark` SplitMix64."""
     total_pairs = n_records + n_queries
     n_u64 = total_pairs * 2
@@ -37,9 +39,12 @@ def splitmix64_coords(n_records: int, n_queries: int) -> Tuple[np.ndarray, np.nd
         z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58_476D_1CE4_E5B9)
         z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D0_49BB_1331_11EB)
         z = z ^ (z >> np.uint64(31))
-    scaled = (z % np.uint64(100_001)).astype(np.float64) / 1000.0
-    pairs = scaled.reshape(total_pairs, 2)
-    return np.ascontiguousarray(pairs[:n_records]), np.ascontiguousarray(pairs[n_records:])
+    milli = (z % np.uint64(100_001)).astype(np.int64).reshape(total_pairs, 2)
+    pts_milli = np.ascontiguousarray(milli[:n_records])
+    q_milli = np.ascontiguousarray(milli[n_records:])
+    pts = np.ascontiguousarray(pts_milli.astype(np.float64) / 1000.0)
+    qs = np.ascontiguousarray(q_milli.astype(np.float64) / 1000.0)
+    return pts, qs, pts_milli, q_milli
 
 
 def classify_oblique_np(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -268,6 +273,78 @@ def run_rust_bench(binary: str, atlas_path: Path, n_records: int, n_queries: int
     return json.loads(proc.stdout)
 
 
+def bench_python_native_ffi(
+    lib_path: Path,
+    atlas_path: Path,
+    pts_milli: np.ndarray,
+    q_uni_milli: np.ndarray,
+    q_near5_milli: np.ndarray,
+    q_near05_milli: np.ndarray,
+) -> Dict[str, Any]:
+    atlas_bytes = atlas_path.read_bytes()
+    atlas_obj = json.loads(atlas_bytes.decode("utf-8"))
+    verdict_by_regime: Dict[int, str] = {}
+    for r in atlas_obj["regimes"]:
+        aw = r["outputs"]["verdict"]["at_witness"]
+        verdict_by_regime[int(r["index"])] = str(aw.get("sym", aw.get("value", "")))
+
+    px_n = np.ascontiguousarray(pts_milli[:, 0], dtype=np.int64)
+    py_n = np.ascontiguousarray(pts_milli[:, 1], dtype=np.int64)
+    den_pts = np.full(len(pts_milli), 1000, dtype=np.int64)
+
+    t0 = time.perf_counter()
+    native = NativeRegimeIndex.from_rational_arrays(
+        atlas_bytes, px_n, den_pts, py_n, den_pts, lib_path=lib_path
+    )
+    build_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Ground-truth exact atlas regime for every indexed record (outside timing loop)
+    pt_reg_ids, _, _ = native.batch_locate_knn_raw_rat(px_n, den_pts, py_n, den_pts, k=0)
+    pt_regs_np = np.ctypeslib.as_array(pt_reg_ids, shape=(len(pts_milli),)).copy()
+
+    def query_slice(qm: np.ndarray) -> Tuple[float, int]:
+        nq = len(qm)
+        qx_n = np.ascontiguousarray(qm[:, 0], dtype=np.int64)
+        qy_n = np.ascontiguousarray(qm[:, 1], dtype=np.int64)
+        den_q = np.full(nq, 1000, dtype=np.int64)
+        t1 = time.perf_counter()
+        reg_ids, counts, nbrs = native.batch_locate_knn_raw_rat(
+            qx_n, den_q, qy_n, den_q, k=5
+        )
+        avg_us = ((time.perf_counter() - t1) * 1_000_000.0) / max(1, nq)
+
+        violations = 0
+        for i in range(nq):
+            q_reg = int(reg_ids[i])
+            if q_reg < 0:
+                continue
+            qv = verdict_by_regime[q_reg]
+            c = int(counts[i])
+            base = i * 5
+            for j in range(c):
+                n_reg = int(pt_regs_np[int(nbrs[base + j].rec_idx)])
+                if verdict_by_regime.get(n_reg) != qv:
+                    violations += 1
+        return round(avg_us, 3), violations
+
+    try:
+        uni_us, v_uni = query_slice(q_uni_milli)
+        n5_us, v_n5 = query_slice(q_near5_milli)
+        n05_us, v_n05 = query_slice(q_near05_milli)
+    finally:
+        native.close()
+
+    total_v = v_uni + v_n5 + v_n05
+    assert total_v == 0, f"unexpected native FFI cliff violations: {total_v}"
+    return {
+        "build_ms": round(build_ms, 2),
+        "knn5_uni_avg_us": uni_us,
+        "knn5_near5_avg_us": n5_us,
+        "knn5_near05_avg_us": n05_us,
+        "cliff_violations": total_v,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -275,9 +352,20 @@ def main() -> int:
         default=str(ROOT / "target" / "release" / "graphula-lookup"),
         help="Path to compiled graphula-lookup release binary",
     )
+    ap.add_argument(
+        "--ffi-lib",
+        default=None,
+        help="Optional path to compiled libgraphula_lookup_ffi shared library",
+    )
     ap.add_argument("--sizes", default="100000,1000000")
     ap.add_argument("--queries", type=int, default=5000)
     args = ap.parse_args()
+
+    ffi_lib: Optional[Path] = None
+    try:
+        ffi_lib = discover_ffi_library(args.ffi_lib)
+    except FileNotFoundError:
+        ffi_lib = None
 
     sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
     suites = [
@@ -287,7 +375,7 @@ def main() -> int:
 
     report: Dict[str, Any] = {"suites": []}
     for n_rec in sizes:
-        pts, q_uni = splitmix64_coords(n_rec, args.queries)
+        pts, q_uni, pts_milli, q_uni_milli = splitmix64_coords(n_rec, args.queries)
         for s_name, atlas_path, cls_fn in suites:
             segments = load_active_cliff_segments(atlas_path)
             labels = cls_fn(pts[:, 0], pts[:, 1])
@@ -297,16 +385,32 @@ def main() -> int:
             near05_mask = q_cdist <= 0.5
             q_near5 = q_uni[near5_mask][: min(2000, int(near5_mask.sum()))]
             q_near05 = q_uni[near05_mask][: min(2000, int(near05_mask.sum()))]
+            q_near5_milli = q_uni_milli[near5_mask][: min(2000, int(near5_mask.sum()))]
+            q_near05_milli = q_uni_milli[near05_mask][: min(2000, int(near05_mask.sum()))]
             if len(q_near5) == 0:
                 q_near5 = q_uni[:500]
+                q_near5_milli = q_uni_milli[:500]
             if len(q_near05) == 0:
                 q_near05 = q_near5
+                q_near05_milli = q_near5_milli
 
             gl = run_rust_bench(args.binary, atlas_path, n_rec, args.queries, "5")
             assert gl["cliff_violations"] == 0, gl
             assert gl["partial_false_certainty"] == 0, gl
 
             kd = bench_ckdtree(pts, labels, q_uni, q_near5, q_near05, cls_fn)
+            ffi_rep = (
+                bench_python_native_ffi(
+                    ffi_lib,
+                    atlas_path,
+                    pts_milli,
+                    q_uni_milli,
+                    q_near5_milli,
+                    q_near05_milli,
+                )
+                if ffi_lib is not None
+                else None
+            )
             sq = bench_sqlite(
                 pts,
                 labels,
@@ -317,26 +421,27 @@ def main() -> int:
                 eps=5.0,
             )
 
-            report["suites"].append(
-                {
-                    "suite": s_name,
-                    "n_records": n_rec,
-                    "n_queries": args.queries,
-                    "sample_counts": {
-                        "n_uni": len(q_uni),
-                        "n_near5": len(q_near5),
-                        "n_near05": len(q_near05),
-                        "rust_cb_iters": 50,
-                        "rust_cf_n": min(args.queries, 500),
-                        "sqlite_pk_n": sq["sample_counts"]["pk_n"],
-                        "sqlite_knn_n": sq["sample_counts"]["knn_n"],
-                        "sqlite_cb_iters": sq["sample_counts"]["cb_iters"],
-                    },
-                    "graphula_lookup": gl,
-                    "scipy_ckdtree": kd,
-                    "sqlite3_indexed": sq,
-                }
-            )
+            entry: Dict[str, Any] = {
+                "suite": s_name,
+                "n_records": n_rec,
+                "n_queries": args.queries,
+                "sample_counts": {
+                    "n_uni": len(q_uni),
+                    "n_near5": len(q_near5),
+                    "n_near05": len(q_near05),
+                    "rust_cb_iters": 50,
+                    "rust_cf_n": min(args.queries, 500),
+                    "sqlite_pk_n": sq["sample_counts"]["pk_n"],
+                    "sqlite_knn_n": sq["sample_counts"]["knn_n"],
+                    "sqlite_cb_iters": sq["sample_counts"]["cb_iters"],
+                },
+                "graphula_lookup": gl,
+                "scipy_ckdtree": kd,
+                "sqlite3_indexed": sq,
+            }
+            if ffi_rep is not None:
+                entry["python_ctypes_ffi"] = ffi_rep
+            report["suites"].append(entry)
 
     print(json.dumps(report, indent=2))
     return 0
