@@ -72,22 +72,34 @@ where
     }
 }
 
+fn check_slice_bounds<T>(is_null: bool, len: usize, name: &str) -> Result<(), String> {
+    if len == 0 {
+        return Ok(());
+    }
+    if is_null {
+        return Err(format!("{} pointer is null with len={}", name, len));
+    }
+    let bytes = len
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| format!("{} byte length overflowed usize (len={})", name, len))?;
+    if bytes > isize::MAX as usize {
+        return Err(format!("{} byte length exceeds isize::MAX", name));
+    }
+    Ok(())
+}
+
 unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize, name: &str) -> Result<&'a [T], String> {
+    check_slice_bounds::<T>(ptr.is_null(), len, name)?;
     if len == 0 {
         return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(format!("{} pointer is null with len={}", name, len));
     }
     Ok(slice::from_raw_parts(ptr, len))
 }
 
 unsafe fn raw_slice_mut<'a, T>(ptr: *mut T, len: usize, name: &str) -> Result<&'a mut [T], String> {
+    check_slice_bounds::<T>(ptr.is_null(), len, name)?;
     if len == 0 {
         return Ok(&mut []);
-    }
-    if ptr.is_null() {
-        return Err(format!("{} pointer is null with len={}", name, len));
     }
     Ok(slice::from_raw_parts_mut(ptr, len))
 }

@@ -350,6 +350,8 @@ def _as_i64_array(seq: Any, name: str) -> Tuple[Any, int, Any]:
     i64_p = ctypes.POINTER(ctypes.c_int64)
     # Zero-copy path for contiguous int64 arrays (e.g., NumPy) without importing numpy.
     if hasattr(seq, "ctypes") and hasattr(seq, "dtype") and hasattr(seq, "flags"):
+        if hasattr(seq, "ndim") and int(seq.ndim) != 1:
+            raise ValueError(f"{name} array must be 1-dimensional, got ndim={seq.ndim}")
         if str(seq.dtype) != "int64":
             raise TypeError(f"{name} array dtype must be int64, got {seq.dtype}")
         if not bool(seq.flags["C_CONTIGUOUS"]):

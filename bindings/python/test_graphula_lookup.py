@@ -136,6 +136,15 @@ class TestGraphulaLookupPython(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native.locate_regime_rat(10, 0, 10, 1)
 
+            class Bad2DArray:
+                ndim = 2
+                dtype = "int64"
+                flags = {"C_CONTIGUOUS": True}
+                ctypes = object()
+
+            with self.assertRaises(ValueError):
+                native.batch_locate_knn_raw_rat(Bad2DArray(), [1], [10], [1], k=1)
+
         with NativeRegimeIndex.from_rational_arrays(
             ATLAS.read_bytes(), [10, 95], [1, 1], [10, 10], [1, 1]
         ) as arr_idx:

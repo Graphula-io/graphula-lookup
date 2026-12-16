@@ -183,6 +183,11 @@ func TestSessionBatchOpsAndAtomicReload(t *testing.T) {
 		t.Fatalf("unexpected batch_locate results: %+v", bl.Results)
 	}
 
+	emptyBL, err := sess.BatchLocate(nil, 5)
+	if err != nil || emptyBL.Kind != "batch_locate" || emptyBL.Count != 0 {
+		t.Fatalf("expected nil BatchLocate slice to behave as empty array, got rep=%+v err=%v", emptyBL, err)
+	}
+
 	bp, err := sess.BatchPartial([]BatchPartialQuery{
 		{Axis: "y", Val: "80"},
 		{Axis: "x", Val: "50"},

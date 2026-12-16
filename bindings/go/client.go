@@ -452,6 +452,9 @@ func (s *Session) Stats() (*StatsReport, error) {
 }
 
 func (s *Session) BatchLocate(queries []BatchLocateQuery, defaultK int) (*BatchLocateReport, error) {
+	if queries == nil {
+		queries = []BatchLocateQuery{}
+	}
 	req := map[string]any{"op": "batch_locate", "k": defaultK, "queries": queries}
 	var rep BatchLocateReport
 	if err := s.call(req, &rep); err != nil {
