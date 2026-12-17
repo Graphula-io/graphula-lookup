@@ -7,9 +7,10 @@ use std::process::{self, Command};
 
 use graphula_lookup_core::{
     diff_atlases, export_diff_html, export_explorer_html, mine_boundary, parse_json,
-    parse_multi_records_jsonl, parse_records_jsonl, run_benchmark, Atlas2D, CombineMode,
-    ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
-    SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl, rat_to_string,
+    run_benchmark, Atlas2D, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions, JsonValue,
+    MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1,
+    LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -20,6 +21,9 @@ fn usage() {
            graphula-lookup version [--json]\n\
            graphula-lookup compile-atlas --graph <graph.json> --axis-x <name> --min-x <q> --max-x <q> --axis-y <name> --min-y <q> --max-y <q> --output <node> [--param k=v]... [--graphula-bin <bin>] --out <atlas.json>\n\
            graphula-lookup compile-rules --rules <rules.json|rules.csv> [--out <atlas.json>] [--json]\n\
+           graphula-lookup cond3d-slice --spec <cond3d.json> (--z <q> | --x <q> | --y <q>) [--out-atlas <atlas.json>] [--json]\n\
+           graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--json]\n\
+           graphula-lookup cond3d-partial --spec <cond3d.json> [--x <q>] [--y <q>] [--z <q>] [--json]\n\
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
@@ -1057,11 +1061,7 @@ fn cmd_mine_boundary(args: &[String]) -> Result<(), String> {
         format!("{}\n", rep.to_json().to_json_string())
     };
     if let Some(dest) = out_path {
-        if let Some(parent) = Path::new(&dest).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
+        write_parent_dir(&dest)?;
         fs::write(&dest, &payload).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
     } else {
         print!("{}", payload);
@@ -1153,6 +1153,205 @@ fn cmd_export_html(args: &[String]) -> Result<(), String> {
         html.len(),
         dest
     );
+    Ok(())
+}
+
+fn load_cond3d_spec(path: &str) -> Result<Cond3DSpec, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed reading '{}': {}", path, e))?;
+    Cond3DSpec::from_json_str(&raw).map_err(|e| e.to_string())
+}
+
+fn cmd_cond3d_slice(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut z_str: Option<String> = None;
+    let mut out_atlas: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--z" => z_str = Some(next_arg(args, &mut i, "--z")?.to_string()),
+            "--out-atlas" => out_atlas = Some(next_arg(args, &mut i, "--out-atlas")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-slice requires --spec")?;
+    let spec = load_cond3d_spec(&sp)?;
+    let set_count = x_str.is_some() as usize + y_str.is_some() as usize + z_str.is_some() as usize;
+    if set_count != 1 {
+        return Err("cond3d-slice requires exactly one of --x, --y, or --z".to_string());
+    }
+
+    let atlas = if let Some(zs) = z_str {
+        spec.slice_at_z(Rat::parse(&zs).map_err(|e| e.to_string())?)
+    } else if let Some(xs) = x_str {
+        spec.slice_at_x(Rat::parse(&xs).map_err(|e| e.to_string())?)
+    } else {
+        spec.slice_at_y(Rat::parse(&y_str.unwrap()).map_err(|e| e.to_string())?)
+    }
+    .map_err(|e| e.to_string())?;
+
+    let bps = spec.critical_z_breakpoints().map_err(|e| e.to_string())?;
+    let atlas_json = atlas.to_graphula_json();
+    if let Some(dest) = out_atlas {
+        write_parent_dir(&dest)?;
+        fs::write(&dest, atlas_json.to_json_string())
+            .map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+    }
+
+    if as_json {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_slice".to_string()),
+        );
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(spec.graph_id.clone()),
+        );
+        m.insert(
+            "critical_z".to_string(),
+            JsonValue::Array(
+                bps.into_iter()
+                    .map(|r| JsonValue::Str(rat_to_string(r)))
+                    .collect(),
+            ),
+        );
+        m.insert("atlas".to_string(), atlas_json);
+        println!("{}", JsonValue::Object(m).to_json_string());
+    } else {
+        println!(
+            "cond3d-slice {} — {} regimes, {} cliffs, critical_z={}",
+            atlas.graph_id,
+            atlas.regimes.len(),
+            atlas.cliffs.len(),
+            bps.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut z_str: Option<String> = None;
+    let mut k: usize = 5;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--z" => z_str = Some(next_arg(args, &mut i, "--z")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-locate requires --spec")?;
+    let spec = load_cond3d_spec(&sp)?;
+    let records = match records_path {
+        Some(rp) => {
+            let raw =
+                fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    let idx = Cond3DIndex::build(spec, &records).map_err(|e| e.to_string())?;
+    let x = Rat::parse(&x_str.ok_or("cond3d-locate requires --x")?).map_err(|e| e.to_string())?;
+    let y = Rat::parse(&y_str.ok_or("cond3d-locate requires --y")?).map_err(|e| e.to_string())?;
+    let z = Rat::parse(&z_str.ok_or("cond3d-locate requires --z")?).map_err(|e| e.to_string())?;
+    let rep = idx.locate3d(x, y, z, k).map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-locate ({}) status={} verdict={:?} slab={:?} cliff_violations={} k={}",
+            rep.graph_id,
+            rep.status,
+            rep.verdict,
+            rep.z_slab_index,
+            rep.cliff_violations,
+            rep.neighbors.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cond3d_partial(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut z_str: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--z" => z_str = Some(next_arg(args, &mut i, "--z")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-partial requires --spec")?;
+    let spec = load_cond3d_spec(&sp)?;
+    let idx = Cond3DIndex::build(spec, &[]).map_err(|e| e.to_string())?;
+    let x = x_str
+        .as_deref()
+        .map(Rat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let y = y_str
+        .as_deref()
+        .map(Rat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let z = z_str
+        .as_deref()
+        .map(Rat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
+    let rep = idx.partial3d(x, y, z).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-partial ({}) status={} early_exit={} verdict={:?} reachable={:?}",
+            rep.graph_id, rep.status, rep.early_exit, rep.verdict, rep.reachable_verdicts
+        );
+    }
     Ok(())
 }
 
@@ -1314,6 +1513,9 @@ fn main() {
         "version" => cmd_version(&args[2..]),
         "compile-atlas" => cmd_compile_atlas(&args[2..]),
         "compile-rules" => cmd_compile_rules(&args[2..]),
+        "cond3d-slice" => cmd_cond3d_slice(&args[2..]),
+        "cond3d-locate" => cmd_cond3d_locate(&args[2..]),
+        "cond3d-partial" => cmd_cond3d_partial(&args[2..]),
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),

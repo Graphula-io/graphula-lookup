@@ -1,5 +1,6 @@
 pub mod atlas;
 pub mod bridge;
+pub mod cond3d;
 pub mod diff;
 pub mod error;
 pub mod explorer;
@@ -13,6 +14,10 @@ pub use atlas::{
     Atlas2D, CliffEdge, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
 };
 pub use bridge::{mine_boundary, BoundaryMiningItem, BoundaryMiningReport, BOUNDARY_SCHEMA_V1};
+pub use cond3d::{
+    parse_records_3d_jsonl, Cond3DIndex, Cond3DLocateReport, Cond3DNeighbor, Cond3DPartialReport,
+    Cond3DRule, Cond3DSpec, Record3DInput, SliceInterval1D, COND3D_SCHEMA_V1,
+};
 pub use diff::{diff_atlases, AtlasDiffReport, FlippedRecord, FragileRecord};
 pub use error::LookupError;
 pub use explorer::{export_diff_html, export_explorer_html, ExplorerOptions};

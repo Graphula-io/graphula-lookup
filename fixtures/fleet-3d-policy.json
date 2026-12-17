@@ -1,0 +1,36 @@
+{
+  "schema": "graphula-lookup.cond3d/v1",
+  "graph_id": "fleet-3d-slo-v1",
+  "output": "verdict",
+  "axis_x": { "name": "error_rate", "min": "0", "max": "100" },
+  "axis_y": { "name": "latency", "min": "0", "max": "100" },
+  "axis_z": { "name": "queue_depth", "min": "0", "max": "100" },
+  "default": "healthy",
+  "rules": [
+    {
+      "id": "hard_error_shed",
+      "verdict": "shed",
+      "when": "error_rate >= 90"
+    },
+    {
+      "id": "hard_queue_shed",
+      "verdict": "shed",
+      "when": "queue_depth >= 85"
+    },
+    {
+      "id": "coupled_shed",
+      "verdict": "shed",
+      "when": "2*error_rate + latency + queue_depth >= 220"
+    },
+    {
+      "id": "coupled_escalate",
+      "verdict": "escalate",
+      "when": "error_rate + latency + queue_depth >= 130"
+    },
+    {
+      "id": "coupled_throttle",
+      "verdict": "throttle",
+      "when": "error_rate + 2*latency >= 110"
+    }
+  ]
+}
