@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Graphula-Lookup — Zero-Backend WASM Policy Playground</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">Graphula-Lookup <span class="tag-pill">Open Core · Apache-2.0</span></div>
+      <div class="brand-sub">Exact rational 2D &amp; Conditional 3D regime lookup, partial early-exit, cliff-band queues &amp; certified counterfactuals running live in WebAssembly.</div>
+    </div>
+    <div class="status-group">
+      <span id="wasm-badge" class="badge badge-warn">Loading WASM…</span>
+      <span id="perf-badge" class="badge badge-muted">0 host imports</span>
+    </div>
+  </header>
+
+  <nav class="mode-tabs" aria-label="Showcase modes">
+    <button class="tab-btn active" data-mode="news3d" type="button">1. News &amp; Archive Triage (3D)</button>
+    <button class="tab-btn" data-mode="csv2d" type="button">2. Live CSV Rule Compiler (2D)</button>
+    <button class="tab-btn" data-mode="covtype3d" type="button">3. USFS Forest Covertype (581k Scorecard)</button>
+  </nav>
+
+  <main class="workspace">
+    <section class="canvas-pane">
+      <div class="canvas-toolbar">
+        <div id="slice-controls" class="slice-controls">
+          <label class="slider-label" for="z-slider">
+            <span id="z-label">age_hours (z):</span>
+            <strong id="z-value">12</strong>
+          </label>
+          <input id="z-slider" type="range" min="0" max="72" step="1" value="12" />
+          <div id="crit-z-chips" class="chip-row" title="Exact 3x3 Cramer critical z breakpoints"></div>
+        </div>
+        <div class="legend" id="legend-bar"></div>
+      </div>
+
+      <div class="svg-wrap">
+        <svg id="policy-svg" viewBox="0 0 760 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive policy regime map"></svg>
+        <div id="canvas-hint" class="canvas-hint">Click anywhere on the plane (or any record dot) to run cliff-safe k=5 NN vs. naive Euclidean k=5 NN and compute a certified counterfactual.</div>
+      </div>
+
+      <div id="callout-strip" class="callout-strip">
+        <div class="stat-box">
+          <div class="stat-k">Clicked Point Verdict</div>
+          <div id="stat-verdict" class="stat-v">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Cliff-Safe k=5 Violations</div>
+          <div id="stat-safe-v" class="stat-v good">0 / 5 (0%)</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Naive Euclidean k=5 Violations</div>
+          <div id="stat-naive-v" class="stat-v bad">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Certified Counterfactual</div>
+          <div id="stat-cf" class="stat-v cyan">—</div>
+        </div>
+      </div>
+
+      <section id="scorecard-panel" class="scorecard-panel hidden">
+        <h2>Real-World UCI Forest Covertype (581,012 USFS Rows)</h2>
+        <p class="muted">Exact integers: Elevation [1859, 3858], Slope [0, 66], Fire Distance [0, 7173]. All engines matched bit-for-bit on 161,654 v1-&gt;v2 rollout flips and 452,340 2D cliff-band hits. Honest breakdown: DuckDB wins batch table ingest &amp; SQL rollout scans; cKDTree wins raw Euclidean speed but violates cliffs on 63% of near-cliff queries; graphula-lookup wins cliff-safe k-NN and oblique cliff-band ranking.</p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Engine</th>
+                <th>3D Build (ms)</th>
+                <th>3D k=5 Uni (us/q)</th>
+                <th>3D k=5 Near (us/q)</th>
+                <th>Cliff Violations (Uni / Near)</th>
+                <th>3D Rollout Diff (ms)</th>
+                <th>2D Cliff-Band 50 (us/q)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight-row">
+                <td><strong>graphula-lookup (1t WASM/FFI)</strong></td>
+                <td>50.4</td>
+                <td>6.642</td>
+                <td>15.8</td>
+                <td><strong>0.00% / 0.00%</strong></td>
+                <td>496.28 (FFI JSONL)</td>
+                <td><strong>147.87</strong></td>
+              </tr>
+              <tr>
+                <td>scipy.cKDTree (1t)</td>
+                <td>103.1</td>
+                <td><strong>1.37</strong></td>
+                <td><strong>1.23</strong></td>
+                <td>17.75% / 63.00%</td>
+                <td>—</td>
+                <td>—</td>
+              </tr>
+              <tr>
+                <td>DuckDB 2.0.1 (16 threads)</td>
+                <td><strong>8.52</strong></td>
+                <td>1,149.35</td>
+                <td>—</td>
+                <td>0.00% (SQL WHERE)</td>
+                <td><strong>2.62</strong> (SQL table)</td>
+                <td>11,655.12</td>
+              </tr>
+              <tr>
+                <td>DuckDB 2.0.1 (1 thread)</td>
+                <td>8.52</td>
+                <td>1,924.28</td>
+                <td>—</td>
+                <td>0.00% (SQL WHERE)</td>
+                <td>7.3 (SQL table)</td>
+                <td>30,008.93</td>
+              </tr>
+              <tr>
+                <td>sqlite3 (indexed v1,x,y,z)</td>
+                <td>545.73</td>
+                <td>5,347.53</td>
+                <td>—</td>
+                <td>0.00% (SQL WHERE)</td>
+                <td>93.39 (SQL table)</td>
+                <td>433,059.35</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <aside class="inspector-pane">
+      <section class="card" id="counterfactual-card">
+        <h3>1. Query &amp; Counterfactual Receipt</h3>
+        <div class="control-row">
+          <label for="target-select">Target verdict:</label>
+          <select id="target-select"></select>
+        </div>
+        <pre id="locate-receipt" class="receipt">Click inside the canvas to inspect WASM output.</pre>
+      </section>
+
+      <section class="card" id="partial-card">
+        <h3>2. Partial-Axis Early Exit (Skip LLM / Enrichment)</h3>
+        <p class="muted small">Check which coordinates have already arrived. Prove whether missing signals can be skipped with 0 false certainties.</p>
+        <div id="partial-checks" class="partial-checks">
+          <label><input type="checkbox" id="chk-x" /> <span id="lbl-chk-x">source_trust (x)</span></label>
+          <label><input type="checkbox" id="chk-y" checked /> <span id="lbl-chk-y">velocity (y)</span></label>
+          <label><input type="checkbox" id="chk-z" checked /> <span id="lbl-chk-z">age_hours (z)</span></label>
+        </div>
+        <div class="preset-btns">
+          <button id="btn-early-demo-1" class="btn-small" type="button">Demo: x=15 (skip LLM)</button>
+          <button id="btn-early-demo-2" class="btn-small" type="button">Demo: x=70, z=64</button>
+        </div>
+        <div id="partial-banner" class="partial-banner">—</div>
+        <pre id="partial-receipt" class="receipt"></pre>
+      </section>
+
+      <section class="card" id="cliff-card">
+        <h3>3. Borderline Queue (Current Slice)</h3>
+        <div class="control-row">
+          <label for="eps-slider">Band radius eps: <strong id="eps-value">8</strong></label>
+          <input id="eps-slider" type="range" min="1" max="25" step="1" value="8" />
+        </div>
+        <div id="cliff-summary" class="muted small">—</div>
+        <div id="cliff-list" class="mini-list"></div>
+      </section>
+
+      <section class="card" id="diff-card">
+        <h3>4. Policy Rollout Blast Radius (v1 -&gt; v2)</h3>
+        <div class="control-row">
+          <button id="btn-run-diff" class="btn-primary" type="button">Run WASM v1 -&gt; v2 Diff</button>
+        </div>
+        <pre id="diff-receipt" class="receipt">Press "Run WASM v1 -&gt; v2 Diff" to audit flips across all archived records.</pre>
+      </section>
+
+      <section class="card hidden" id="csv-editor-card">
+        <h3>Live CSV Rule Compiler (`gl_compile_rules_json`)</h3>
+        <p class="muted small">Edit priority-ordered linear CSV rules or try non-linear text (`x * y >= 10`) to see exact fail-closed validation.</p>
+        <textarea id="csv-editor" rows="10" spellcheck="false"></textarea>
+        <div class="control-row">
+          <button id="btn-compile-csv" class="btn-primary" type="button">Compile in WASM</button>
+          <button id="btn-invalid-csv" class="btn-small" type="button">Test Non-Linear Fail-Closed</button>
+        </div>
+        <div id="csv-status" class="partial-banner">Ready</div>
+      </section>
+    </aside>
+  </main>
+
+  <script id="showcase-presets" type="application/json">{}</script>
+  <script src="app.js"></script>
+</body>
+</html>
