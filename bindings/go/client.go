@@ -318,6 +318,74 @@ type BoundaryMiningReport struct {
 	Items          []BoundaryMiningItem `json:"items"`
 }
 
+type CompileRulesReport struct {
+	Schema   string `json:"schema"`
+	Kind     string `json:"kind"`
+	GraphID  string `json:"graph_id"`
+	NRegimes int    `json:"n_regimes"`
+	NCliffs  int    `json:"n_cliffs"`
+	Out      string `json:"out"`
+}
+
+type Cond3DSliceReport struct {
+	Schema    string          `json:"schema"`
+	Kind      string          `json:"kind"`
+	GraphID   string          `json:"graph_id"`
+	CriticalZ []string        `json:"critical_z"`
+	Atlas     json.RawMessage `json:"atlas"`
+}
+
+type Cond3DNeighbor struct {
+	ID      string   `json:"id"`
+	X       string   `json:"x"`
+	Y       string   `json:"y"`
+	Z       string   `json:"z"`
+	Dist    float64  `json:"dist"`
+	Verdict string   `json:"verdict"`
+	Tags    []string `json:"tags"`
+}
+
+type Cond3DLocateReport struct {
+	Schema              string           `json:"schema"`
+	Kind                string           `json:"kind"`
+	GraphID             string           `json:"graph_id"`
+	Status              string           `json:"status"`
+	X                   string           `json:"x"`
+	Y                   string           `json:"y"`
+	Z                   string           `json:"z"`
+	Verdict             *string          `json:"verdict"`
+	RuleIdx             *int             `json:"rule_idx"`
+	ZSlabIndex          *int             `json:"z_slab_index"`
+	ZSlabMin            *string          `json:"z_slab_min"`
+	ZSlabMax            *string          `json:"z_slab_max"`
+	SliceRegimeID       *int             `json:"slice_regime_id"`
+	SliceCliffDist      *float64         `json:"slice_cliff_dist"`
+	SliceNearestVerdict *string          `json:"slice_nearest_verdict"`
+	CliffViolations     int              `json:"cliff_violations"`
+	Neighbors           []Cond3DNeighbor `json:"neighbors"`
+}
+
+type SliceInterval1D struct {
+	Lo       string `json:"lo"`
+	Hi       string `json:"hi"`
+	LoClosed bool   `json:"lo_closed"`
+	HiClosed bool   `json:"hi_closed"`
+	Verdict  string `json:"verdict"`
+}
+
+type Cond3DPartialReport struct {
+	Schema            string            `json:"schema"`
+	Kind              string            `json:"kind"`
+	GraphID           string            `json:"graph_id"`
+	Status            string            `json:"status"`
+	EarlyExit         bool              `json:"early_exit"`
+	Verdict           *string           `json:"verdict"`
+	ReachableVerdicts []string          `json:"reachable_verdicts"`
+	MissingAxes       []string          `json:"missing_axes"`
+	Intervals1DAxis   *string           `json:"intervals_1d_axis"`
+	Intervals1D       []SliceInterval1D `json:"intervals_1d"`
+}
+
 func (c *Client) runJSON(args []string, dst any) error {
 	cmd := exec.Command(c.Bin, args...)
 	var stdout, stderr bytes.Buffer
@@ -483,6 +551,79 @@ func (c *Client) MineBoundary(atlasPath, recordsPath, eps string, limit int, tar
 		args = append(args, "--target", target)
 	}
 	var rep BoundaryMiningReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) CompileRules(rulesPath, outPath string) (*CompileRulesReport, error) {
+	if outPath != "" {
+		args := []string{"compile-rules", "--rules", rulesPath, "--out", outPath, "--json"}
+		var rep CompileRulesReport
+		if err := c.runJSON(args, &rep); err != nil {
+			return nil, err
+		}
+		return &rep, nil
+	}
+	args := []string{"compile-rules", "--rules", rulesPath}
+	var rawAtlas struct {
+		Schema      string            `json:"schema"`
+		GraphID     string            `json:"graph_id"`
+		Regimes     []json.RawMessage `json:"regimes"`
+		Adjacencies []json.RawMessage `json:"adjacencies"`
+	}
+	if err := c.runJSON(args, &rawAtlas); err != nil {
+		return nil, err
+	}
+	return &CompileRulesReport{
+		Schema:   rawAtlas.Schema,
+		Kind:     "compile_rules",
+		GraphID:  rawAtlas.GraphID,
+		NRegimes: len(rawAtlas.Regimes),
+		NCliffs:  len(rawAtlas.Adjacencies),
+	}, nil
+}
+
+func (c *Client) Cond3DSlice(specPath, axisFlag, val, outAtlas string) (*Cond3DSliceReport, error) {
+	if axisFlag != "--x" && axisFlag != "--y" && axisFlag != "--z" {
+		return nil, fmt.Errorf("axisFlag must be --x, --y, or --z, got %q", axisFlag)
+	}
+	args := []string{"cond3d-slice", "--spec", specPath, axisFlag, val, "--json"}
+	if outAtlas != "" {
+		args = append(args, "--out-atlas", outAtlas)
+	}
+	var rep Cond3DSliceReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DLocate(specPath, recordsPath, x, y, z string, k int) (*Cond3DLocateReport, error) {
+	args := []string{"cond3d-locate", "--spec", specPath, "--x", x, "--y", y, "--z", z, "--k", fmt.Sprintf("%d", k), "--json"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	var rep Cond3DLocateReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DPartial(specPath, x, y, z string) (*Cond3DPartialReport, error) {
+	args := []string{"cond3d-partial", "--spec", specPath, "--json"}
+	if x != "" {
+		args = append(args, "--x", x)
+	}
+	if y != "" {
+		args = append(args, "--y", y)
+	}
+	if z != "" {
+		args = append(args, "--z", z)
+	}
+	var rep Cond3DPartialReport
 	if err := c.runJSON(args, &rep); err != nil {
 		return nil, err
 	}

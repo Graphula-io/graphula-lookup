@@ -346,6 +346,45 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     ]
     lib.gl_index_mine_boundary_json.restype = ctypes.c_void_p
 
+    lib.gl_compile_rules_json.argtypes = [u8_p, ctypes.c_size_t]
+    lib.gl_compile_rules_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_slice_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        u8_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_slice_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_locate_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_locate_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_partial_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_partial_json.restype = ctypes.c_void_p
+
     _FFI_LIB_CACHE[resolved] = lib
     return lib
 
@@ -607,6 +646,43 @@ class NativeRegimeIndex:
             self._lib.gl_index_mine_boundary_json(h, eb, el, int(limit), tb, tl, int(k))
         )
 
+    @classmethod
+    def _take_json_static(cls, lib: ctypes.CDLL, ptr: Any) -> Dict[str, Any]:
+        if not ptr:
+            raise RuntimeError(cls._read_last_error(lib))
+        try:
+            n = int(lib.gl_cstr_len(ptr))
+            raw = ctypes.string_at(ptr, n)
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            lib.gl_string_free(ptr)
+
+    @classmethod
+    def compile_rules_bytes(
+        cls,
+        rules_bytes: bytes,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        rb, rl = _bytes_view(rules_bytes)
+        return cls._take_json_static(lib, lib.gl_compile_rules_json(rb, rl))
+
+    @classmethod
+    def cond3d_partial_bytes(
+        cls,
+        spec_bytes: bytes,
+        x: Any = None,
+        y: Any = None,
+        z: Any = None,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        sb, sl = _bytes_view(spec_bytes)
+        xb, xl = _bytes_view(_exact_str(x).encode("utf-8") if x is not None else b"")
+        yb, yl = _bytes_view(_exact_str(y).encode("utf-8") if y is not None else b"")
+        zb, zl = _bytes_view(_exact_str(z).encode("utf-8") if z is not None else b"")
+        return cls._take_json_static(lib, lib.gl_cond3d_partial_json(sb, sl, xb, xl, yb, yl, zb, zl))
+
 
 class GraphulaLookupClient:
     def __init__(self, binary: Optional[str] = None) -> None:
@@ -772,6 +848,73 @@ class GraphulaLookupClient:
         ]
         if target:
             args.extend(["--target", target])
+        return self._run_json(args)
+
+    def compile_rules(
+        self,
+        rules: str | Path,
+        out: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        args = ["compile-rules", "--rules", str(rules)]
+        if out is not None:
+            args.extend(["--out", str(out), "--json"])
+        return self._run_json(args)
+
+    def cond3d_slice(
+        self,
+        spec: str | Path,
+        axis: str,
+        val: Any,
+        out_atlas: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        if axis not in ("x", "y", "z"):
+            raise ValueError(f"axis must be 'x', 'y', or 'z', got {axis!r}")
+        args = ["cond3d-slice", "--spec", str(spec), f"--{axis}", _exact_str(val), "--json"]
+        if out_atlas is not None:
+            args.extend(["--out-atlas", str(out_atlas)])
+        return self._run_json(args)
+
+    def cond3d_locate(
+        self,
+        spec: str | Path,
+        x: Any,
+        y: Any,
+        z: Any,
+        records: Optional[str | Path] = None,
+        k: int = 5,
+    ) -> Dict[str, Any]:
+        args = [
+            "cond3d-locate",
+            "--spec",
+            str(spec),
+            "--x",
+            _exact_str(x),
+            "--y",
+            _exact_str(y),
+            "--z",
+            _exact_str(z),
+            "--k",
+            str(int(k)),
+            "--json",
+        ]
+        if records is not None:
+            args.extend(["--records", str(records)])
+        return self._run_json(args)
+
+    def cond3d_partial(
+        self,
+        spec: str | Path,
+        x: Any = None,
+        y: Any = None,
+        z: Any = None,
+    ) -> Dict[str, Any]:
+        args = ["cond3d-partial", "--spec", str(spec), "--json"]
+        if x is not None:
+            args.extend(["--x", _exact_str(x)])
+        if y is not None:
+            args.extend(["--y", _exact_str(y)])
+        if z is not None:
+            args.extend(["--z", _exact_str(z)])
         return self._run_json(args)
 
     def bench(

@@ -292,3 +292,50 @@ func TestDiffMultiAndMineBoundary(t *testing.T) {
 		t.Fatalf("unexpected mine_boundary report: %+v", mb)
 	}
 }
+
+func TestM3RulesAndCond3D(t *testing.T) {
+	c := NewClient("")
+	rulesCSV := fixturePath("tiered-slo-rules.csv")
+	cr, err := c.CompileRules(rulesCSV, "")
+	if err != nil {
+		t.Fatalf("CompileRules failed: %v", err)
+	}
+	if cr.GraphID != "tiered-slo-csv-v1" || cr.NCliffs != 6 || cr.NRegimes == 0 {
+		t.Fatalf("unexpected CompileRules report: %+v", cr)
+	}
+
+	spec3d := fixturePath("fleet-3d-policy.json")
+	recs3d := fixturePath("fleet-3d-records.jsonl")
+
+	sl, err := c.Cond3DSlice(spec3d, "--z", "50", "")
+	if err != nil {
+		t.Fatalf("Cond3DSlice failed: %v", err)
+	}
+	if sl.Kind != "cond3d_slice" || len(sl.CriticalZ) < 3 || len(sl.Atlas) == 0 {
+		t.Fatalf("unexpected Cond3DSlice report: %+v", sl)
+	}
+
+	loc, err := c.Cond3DLocate(spec3d, recs3d, "20", "20", "10", 3)
+	if err != nil {
+		t.Fatalf("Cond3DLocate failed: %v", err)
+	}
+	if loc.Status != "inDomain" || loc.Verdict == nil || *loc.Verdict != "healthy" || loc.CliffViolations != 0 || len(loc.Neighbors) != 3 {
+		t.Fatalf("unexpected Cond3DLocate report: %+v", loc)
+	}
+
+	partZ, err := c.Cond3DPartial(spec3d, "", "", "90")
+	if err != nil {
+		t.Fatalf("Cond3DPartial z=90 failed: %v", err)
+	}
+	if partZ.Status != "determined" || !partZ.EarlyExit || partZ.Verdict == nil || *partZ.Verdict != "shed" {
+		t.Fatalf("expected shed early-exit for z=90, got %+v", partZ)
+	}
+
+	partXY, err := c.Cond3DPartial(spec3d, "10", "10", "")
+	if err != nil {
+		t.Fatalf("Cond3DPartial x=10,y=10 failed: %v", err)
+	}
+	if partXY.Status != "unresolved" || len(partXY.Intervals1D) != 2 || partXY.Intervals1D[0].Verdict != "healthy" {
+		t.Fatalf("unexpected 1D intervals from Cond3DPartial: %+v", partXY)
+	}
+}

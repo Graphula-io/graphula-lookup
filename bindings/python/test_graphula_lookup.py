@@ -198,6 +198,44 @@ class TestGraphulaLookupPython(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.client.multi_partial(manifest, axes={"error_rate_bps": 80.5})
 
+    def test_m3_rules_and_cond3d(self) -> None:
+        rules_csv = ROOT / "fixtures" / "tiered-slo-rules.csv"
+        compiled = self.client.compile_rules(rules_csv)
+        self.assertEqual(compiled["graph_id"], "tiered-slo-csv-v1")
+        self.assertEqual(len(compiled["adjacencies"]), 6)
+
+        spec3d = ROOT / "fixtures" / "fleet-3d-policy.json"
+        recs3d = ROOT / "fixtures" / "fleet-3d-records.jsonl"
+
+        sl = self.client.cond3d_slice(spec3d, "z", "50")
+        self.assertEqual(sl["kind"], "cond3d_slice")
+        self.assertGreaterEqual(len(sl["critical_z"]), 3)
+
+        loc = self.client.cond3d_locate(spec3d, "20", "20", "10", records=recs3d, k=3)
+        self.assertEqual(loc["status"], "inDomain")
+        self.assertEqual(loc["verdict"], "healthy")
+        self.assertEqual(loc["cliff_violations"], 0)
+        self.assertEqual(len(loc["neighbors"]), 3)
+
+        part_z = self.client.cond3d_partial(spec3d, z="90")
+        self.assertEqual(part_z["status"], "determined")
+        self.assertTrue(part_z["early_exit"])
+        self.assertEqual(part_z["verdict"], "shed")
+
+        part_xy = self.client.cond3d_partial(spec3d, x="10", y="10")
+        self.assertEqual(part_xy["status"], "unresolved")
+        self.assertEqual(len(part_xy["intervals_1d"]), 2)
+        self.assertEqual(part_xy["intervals_1d"][0]["verdict"], "healthy")
+
+        ffi_atlas = NativeRegimeIndex.compile_rules_bytes(rules_csv.read_bytes())
+        self.assertEqual(ffi_atlas["graph_id"], "tiered-slo-csv-v1")
+        ffi_part = NativeRegimeIndex.cond3d_partial_bytes(spec3d.read_bytes(), z="90")
+        self.assertEqual(ffi_part["verdict"], "shed")
+        self.assertTrue(ffi_part["early_exit"])
+
+        with self.assertRaises(TypeError):
+            self.client.cond3d_partial(spec3d, z=90.5)
+
 
 if __name__ == "__main__":
     unittest.main()
