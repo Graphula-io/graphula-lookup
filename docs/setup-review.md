@@ -2,8 +2,8 @@
 
 - **Standard:** `method.programs` v1.1 (`mode: replicate-k3sm-before-customizing`)
 - **Pinned reference:** `k3sm-io/k3sm` commit `8429efe09bf880ac847df6a335db9f51022b8efe` (matched against public `Graphula-io/graphula` and `Graphula-io/graphula-ml` baselines)
-- **Last reconciled:** 2026-12-15
-- **Current setup verdict:** **baseline assembled** (`M0` exact `Rat`/`I512`/`BigRat` engine, `64x64` tile accelerator, `32x32` per-regime spatial `k`-NN, `partial` early-exit, `cliff-band`, `counterfactual`, `serve --jsonl`, `CGO_ENABLED=0` Go SDK, thin Python wrapper, `100k`/`1M` falsification benchmark against `sqlite3` + `scipy.cKDTree`, and local `sh hack/ci.sh` verified; remote GitHub repository creation and first tagged release remain pending co-owner alignment).
+- **Last reconciled:** 2026-12-17
+- **Current setup verdict:** **published baseline green (`M0`–`M5` done)** — exact `Rat`/`I512`/`BigRat` 2D & Conditional 3D engine, C99/`wasm32` (`imports: []`) FFI, `CGO_ENABLED=0` Go SDK, thin Python `ctypes` wrapper, zero-backend interactive WASM showcase, `1M` synthetic + `581,012`-row UCI Forest Covertype real-world benchmarks, and full local `sh hack/ci.sh` verified and pushed cleanly to `Graphula-io/graphula-lookup`.
 
 ## Baseline comparison record
 

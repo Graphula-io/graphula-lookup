@@ -64,6 +64,7 @@ Public Apache-2.0 open-core repository (`Graphula-io/graphula-lookup`), zero com
 - **M2 (Done):** Exact `diff-atlas` blast-radius audit + offline diff HTML (`export_diff_html`), multi-atlas `N`-D slice joins (`multi-locate`, `multi-partial` with cross-plane early-exit & `0`-violation joint `k`-NN), `mine-boundary` JSONL bridge (`graphula-lookup.boundary/v1`), FFI exports, and Go/Python SDK wrappers.
 - **M3 (Done):** Linear CSV/JSON rule-table compiler (`compile-rules`), conditional 3D `(x, y) | z` critical slabs and exact `2D` projection (`cond3d-slice`, `cond3d-locate`, `cond3d-partial`), interactive `z`-slider offline HTML workbench (`export-cond3d-html`), FFI/WASM exports, Go/Python SDK wrappers, and `hack/acceptance/m3.sh`.
 - **M4 (Done):** Checked-`i128` `FastSpec3D` + adaptive `4..64` per-verdict 3D CSR `k`-NN, `cond3d-diff`, certified `cond3d-counterfactual`, `cond3d-bench`, `serve --cond3d`, stateful FFI/WASM `GlCond3DIndex` + Go/Python wrappers, `581,012`-row UCI Forest Covertype real-world benchmark ([docs/experiments/2026-12-17-realworld-cond3d-benchmark.md](docs/experiments/2026-12-17-realworld-cond3d-benchmark.md)), and `hack/acceptance/m4.sh`.
+- **M5 (Done):** Zero-backend interactive `wasm32` showcase (`showcase/` + `scripts/build_showcase.py`), clean-room news/archive 3D triage pack (`fixtures/news-triage-3d-*`), live browser CSV compiler + naive-vs-safe `k=5` visualization, and `hack/acceptance/m5.sh`.
 
 ## 8. Risks and Mitigations
 
