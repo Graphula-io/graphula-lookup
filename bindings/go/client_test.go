@@ -339,3 +339,34 @@ func TestM3RulesAndCond3D(t *testing.T) {
 		t.Fatalf("unexpected 1D intervals from Cond3DPartial: %+v", partXY)
 	}
 }
+
+func TestM4Cond3DDiffCounterfactualAndBench(t *testing.T) {
+	c := NewClient("")
+	v1 := fixturePath("fleet-3d-policy.json")
+	v2 := fixturePath("fleet-3d-v2-policy.json")
+	recs := fixturePath("fleet-3d-records.jsonl")
+
+	diff, err := c.Cond3DDiff(v1, v2, recs, "5", 20)
+	if err != nil {
+		t.Fatalf("Cond3DDiff failed: %v", err)
+	}
+	if diff.Kind != "cond3d_diff" || diff.FlippedCount != 5 || len(diff.SlabFlips) < 1 {
+		t.Fatalf("unexpected Cond3DDiff report: %+v", diff)
+	}
+
+	cf, err := c.Cond3DCounterfactual(v1, recs, "20", "20", "10", "shed", 3)
+	if err != nil {
+		t.Fatalf("Cond3DCounterfactual failed: %v", err)
+	}
+	if cf.Kind != "cond3d_counterfactual" || !cf.CertifiedTargetRegime || len(cf.TargetPoint) != 3 || cf.L2Dist == nil {
+		t.Fatalf("unexpected Cond3DCounterfactual report: %+v", cf)
+	}
+
+	bench, err := c.Cond3DBench(v1, 2000, 100)
+	if err != nil {
+		t.Fatalf("Cond3DBench failed: %v", err)
+	}
+	if bench.Kind != "cond3d_bench" || bench.NRecords != 2000 || bench.NQueries != 100 || bench.CliffViolations != 0 {
+		t.Fatalf("unexpected Cond3DBench report: %+v", bench)
+	}
+}

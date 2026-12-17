@@ -3,7 +3,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
-from graphula_lookup import GraphulaLookupClient, NativeRegimeIndex, discover_ffi_library
+from graphula_lookup import GraphulaLookupClient, NativeCond3DIndex, NativeRegimeIndex, discover_ffi_library
 
 ROOT = Path(__file__).resolve().parents[2]
 ATLAS = ROOT / "fixtures" / "tiered-slo-atlas2d.json"
@@ -235,6 +235,54 @@ class TestGraphulaLookupPython(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             self.client.cond3d_partial(spec3d, z=90.5)
+
+    def test_m4_cond3d_native_diff_and_counterfactual(self) -> None:
+        v1 = ROOT / "fixtures" / "fleet-3d-policy.json"
+        v2 = ROOT / "fixtures" / "fleet-3d-v2-policy.json"
+        recs = ROOT / "fixtures" / "fleet-3d-records.jsonl"
+
+        diff = self.client.cond3d_diff(v1, v2, recs, eps="5", limit=20)
+        self.assertEqual(diff["kind"], "cond3d_diff")
+        self.assertEqual(diff["flipped_count"], 5)
+        self.assertGreaterEqual(len(diff["slab_flips"]), 1)
+
+        cf = self.client.cond3d_counterfactual(v1, "20", "20", "10", "shed", records=recs, k=3)
+        self.assertEqual(cf["kind"], "cond3d_counterfactual")
+        self.assertTrue(cf["certified_target_regime"])
+        self.assertIsNotNone(cf["l2_dist"])
+        self.assertEqual(len(cf["target_point"]), 3)
+
+        bench = self.client.cond3d_bench(v1, n_records=2000, n_queries=100)
+        self.assertEqual(bench["kind"], "cond3d_bench")
+        self.assertEqual(bench["cliff_violations"], 0)
+
+        ffi_diff = NativeCond3DIndex.cond3d_diff_bytes(
+            v1.read_bytes(), v2.read_bytes(), recs.read_bytes(), eps="5", limit=20
+        )
+        self.assertEqual(ffi_diff["flipped_count"], 5)
+
+        ffi_cf = NativeCond3DIndex.cond3d_counterfactual_bytes(
+            v1.read_bytes(), "20", "20", "10", "shed", records_bytes=recs.read_bytes(), k=3
+        )
+        self.assertTrue(ffi_cf["certified_target_regime"])
+
+        with NativeCond3DIndex.from_rational_arrays(
+            v1.read_bytes(),
+            [10, 20, 60, 70],
+            [1, 1, 1, 1],
+            [10, 20, 40, 50],
+            [1, 1, 1, 1],
+            [10, 10, 50, 90],
+            [1, 1, 1, 1],
+        ) as idx3:
+            verdict_buf, cnt_buf, nbr_buf = idx3.batch_locate_knn_raw_rat(
+                [15, 70], [1, 1], [15, 50], [1, 1], [10, 90], [1, 1], k=2
+            )
+            self.assertEqual(list(cnt_buf), [2, 1])
+            self.assertEqual(int(nbr_buf[0].rec_idx), 0)
+            self.assertGreaterEqual(int(verdict_buf[0]), 0)
+            self.assertNotEqual(int(verdict_buf[0]), int(verdict_buf[1]))
+
 
 
 if __name__ == "__main__":

@@ -386,6 +386,75 @@ type Cond3DPartialReport struct {
 	Intervals1D       []SliceInterval1D `json:"intervals_1d"`
 }
 
+type Cond3DSlabFlip struct {
+	SlabIndex    int    `json:"slab_index"`
+	ZMin         string `json:"z_min"`
+	ZMax         string `json:"z_max"`
+	RecordCount  int    `json:"record_count"`
+	FlippedCount int    `json:"flipped_count"`
+}
+
+type Cond3DFlippedRecord struct {
+	ID         string  `json:"id"`
+	X          string  `json:"x"`
+	Y          string  `json:"y"`
+	Z          string  `json:"z"`
+	OldVerdict *string `json:"old_verdict"`
+	NewVerdict *string `json:"new_verdict"`
+}
+
+type Cond3DDiffReport struct {
+	Schema              string                `json:"schema"`
+	Kind                string                `json:"kind"`
+	OldGraphID          string                `json:"old_graph_id"`
+	NewGraphID          string                `json:"new_graph_id"`
+	Eps                 string                `json:"eps"`
+	NRecords            int                   `json:"n_records"`
+	FlippedCount        int                   `json:"flipped_count"`
+	FlipRate            float64               `json:"flip_rate"`
+	UnchangedCount      int                   `json:"unchanged_count"`
+	EnteredDomainCount  int                   `json:"entered_domain_count"`
+	ExitedDomainCount   int                   `json:"exited_domain_count"`
+	OutsideBothCount    int                   `json:"outside_both_count"`
+	NewlyNearCliffCount int                   `json:"newly_near_cliff_count"`
+	LeftCliffBandCount  int                   `json:"left_cliff_band_count"`
+	StillNearCliffCount int                   `json:"still_near_cliff_count"`
+	TransitionMatrix    map[string]int        `json:"transition_matrix"`
+	SlabFlips           []Cond3DSlabFlip      `json:"slab_flips"`
+	FlippedSample       []Cond3DFlippedRecord `json:"flipped_sample"`
+}
+
+type Cond3DCounterfactualReport struct {
+	Schema                string           `json:"schema"`
+	Kind                  string           `json:"kind"`
+	GraphID               string           `json:"graph_id"`
+	Status                string           `json:"status"`
+	CertifiedTargetRegime bool             `json:"certified_target_regime"`
+	Query                 []string         `json:"query"`
+	QueryVerdict          *string          `json:"query_verdict"`
+	TargetVerdict         string           `json:"target_verdict"`
+	TargetPoint           []string         `json:"target_point"`
+	Delta                 []string         `json:"delta"`
+	L2Dist                *float64         `json:"l2_dist"`
+	L1Dist                *float64         `json:"l1_dist"`
+	Neighbors             []Cond3DNeighbor `json:"neighbors"`
+}
+
+type Cond3DBenchReport struct {
+	Schema               string  `json:"schema"`
+	Kind                 string  `json:"kind"`
+	GraphID              string  `json:"graph_id"`
+	NRecords             int     `json:"n_records"`
+	NQueries             int     `json:"n_queries"`
+	CriticalZCount       int     `json:"critical_z_count"`
+	BuildMs              float64 `json:"build_ms"`
+	LocateAvgUs          float64 `json:"locate_avg_us"`
+	Knn5RawAvgUs         float64 `json:"knn5_raw_avg_us"`
+	PartialAvgUs         float64 `json:"partial_avg_us"`
+	PartialEarlyExitRate float64 `json:"partial_early_exit_rate"`
+	CliffViolations      int     `json:"cliff_violations"`
+}
+
 func (c *Client) runJSON(args []string, dst any) error {
 	cmd := exec.Command(c.Bin, args...)
 	var stdout, stderr bytes.Buffer
@@ -624,6 +693,63 @@ func (c *Client) Cond3DPartial(specPath, x, y, z string) (*Cond3DPartialReport, 
 		args = append(args, "--z", z)
 	}
 	var rep Cond3DPartialReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DDiff(oldSpecPath, newSpecPath, recordsPath, eps string, limit int) (*Cond3DDiffReport, error) {
+	args := []string{
+		"cond3d-diff",
+		"--old-spec", oldSpecPath,
+		"--new-spec", newSpecPath,
+		"--records", recordsPath,
+		"--json",
+	}
+	if eps != "" {
+		args = append(args, "--eps", eps)
+	}
+	if limit > 0 {
+		args = append(args, "--limit", fmt.Sprintf("%d", limit))
+	}
+	var rep Cond3DDiffReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DCounterfactual(specPath, recordsPath, x, y, z, target string, k int) (*Cond3DCounterfactualReport, error) {
+	args := []string{
+		"cond3d-counterfactual",
+		"--spec", specPath,
+		"--x", x,
+		"--y", y,
+		"--z", z,
+		"--target", target,
+		"--k", fmt.Sprintf("%d", k),
+		"--json",
+	}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	var rep Cond3DCounterfactualReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DBench(specPath string, nRecords, nQueries int) (*Cond3DBenchReport, error) {
+	args := []string{
+		"cond3d-bench",
+		"--spec", specPath,
+		"--n-records", fmt.Sprintf("%d", nRecords),
+		"--n-queries", fmt.Sprintf("%d", nQueries),
+		"--json",
+	}
+	var rep Cond3DBenchReport
 	if err := c.runJSON(args, &rep); err != nil {
 		return nil, err
 	}

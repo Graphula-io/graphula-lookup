@@ -385,6 +385,68 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     ]
     lib.gl_cond3d_partial_json.restype = ctypes.c_void_p
 
+    lib.gl_cond3d_index_new_rational_arrays.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_index_new_rational_arrays.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_index_free.argtypes = [ctypes.c_void_p]
+    lib.gl_cond3d_index_free.restype = None
+
+    lib.gl_cond3d_index_batch_locate_knn_raw_rat.argtypes = [
+        ctypes.c_void_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        i32_p,
+        u32_p,
+        nbr_p,
+    ]
+    lib.gl_cond3d_index_batch_locate_knn_raw_rat.restype = ctypes.c_int32
+
+    lib.gl_cond3d_diff_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_diff_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_counterfactual_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_counterfactual_json.restype = ctypes.c_void_p
+
     _FFI_LIB_CACHE[resolved] = lib
     return lib
 
@@ -684,6 +746,145 @@ class NativeRegimeIndex:
         return cls._take_json_static(lib, lib.gl_cond3d_partial_json(sb, sl, xb, xl, yb, yl, zb, zl))
 
 
+class NativeCond3DIndex:
+    """In-process C-ABI binding to a stateful `GlCond3DIndex` via stdlib `ctypes`."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle: Optional[int] = handle
+
+    @classmethod
+    def from_rational_arrays(
+        cls,
+        spec_bytes: bytes,
+        x_num: Any,
+        x_den: Any,
+        y_num: Any,
+        y_den: Any,
+        z_num: Any,
+        z_den: Any,
+        lib_path: Optional[str | Path] = None,
+    ) -> "NativeCond3DIndex":
+        lib = _load_ffi_cdll(lib_path)
+        sb, sl = _bytes_view(spec_bytes)
+        xn_p, n_xn, _k0 = _as_i64_array(x_num, "x_num")
+        xd_p, n_xd, _k1 = _as_i64_array(x_den, "x_den")
+        yn_p, n_yn, _k2 = _as_i64_array(y_num, "y_num")
+        yd_p, n_yd, _k3 = _as_i64_array(y_den, "y_den")
+        zn_p, n_zn, _k4 = _as_i64_array(z_num, "z_num")
+        zd_p, n_zd, _k5 = _as_i64_array(z_den, "z_den")
+        if not (n_xn == n_xd == n_yn == n_yd == n_zn == n_zd):
+            raise ValueError(
+                f"3D coordinate arrays must share length, got {(n_xn, n_xd, n_yn, n_yd, n_zn, n_zd)}"
+            )
+        handle = lib.gl_cond3d_index_new_rational_arrays(
+            sb, sl, xn_p, xd_p, yn_p, yd_p, zn_p, zd_p, n_xn
+        )
+        if not handle:
+            raise RuntimeError(NativeRegimeIndex._read_last_error(lib))
+        return cls(lib, int(handle))
+
+    def __enter__(self) -> "NativeCond3DIndex":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.gl_cond3d_index_free(self._handle)
+            self._handle = None
+
+    def _require_handle(self) -> int:
+        if not self._handle:
+            raise RuntimeError("NativeCond3DIndex is closed")
+        return self._handle
+
+    def batch_locate_knn_raw_rat(
+        self,
+        x_num: Any,
+        x_den: Any,
+        y_num: Any,
+        y_den: Any,
+        z_num: Any,
+        z_den: Any,
+        k: int = 5,
+    ) -> Tuple[Any, Any, Any]:
+        h = self._require_handle()
+        k_int = int(k)
+        if k_int < 0:
+            raise ValueError(f"k must be >= 0, got {k_int}")
+        xn_p, nq, _k0 = _as_i64_array(x_num, "x_num")
+        xd_p, n_xd, _k1 = _as_i64_array(x_den, "x_den")
+        yn_p, n_yn, _k2 = _as_i64_array(y_num, "y_num")
+        yd_p, n_yd, _k3 = _as_i64_array(y_den, "y_den")
+        zn_p, n_zn, _k4 = _as_i64_array(z_num, "z_num")
+        zd_p, n_zd, _k5 = _as_i64_array(z_den, "z_den")
+        if not (nq == n_xd == n_yn == n_yd == n_zn == n_zd):
+            raise ValueError(
+                f"3D batch query arrays must share length, got {(nq, n_xd, n_yn, n_yd, n_zn, n_zd)}"
+            )
+        verdict_buf = (ctypes.c_int32 * max(1, nq))()
+        cnt_buf = (ctypes.c_uint32 * max(1, nq))()
+        nbr_buf = (GlRawNeighbor * max(1, nq * k_int))()
+        rc = int(
+            self._lib.gl_cond3d_index_batch_locate_knn_raw_rat(
+                h, xn_p, xd_p, yn_p, yd_p, zn_p, zd_p, nq, k_int, verdict_buf, cnt_buf, nbr_buf
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(NativeRegimeIndex._read_last_error(self._lib))
+        return verdict_buf, cnt_buf, nbr_buf
+
+    @classmethod
+    def cond3d_diff_bytes(
+        cls,
+        old_spec_bytes: bytes,
+        new_spec_bytes: bytes,
+        records_bytes: bytes,
+        eps: Any = "5",
+        limit: int = 20,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        ob, ol = _bytes_view(old_spec_bytes)
+        nb, nl = _bytes_view(new_spec_bytes)
+        rb, rl = _bytes_view(records_bytes)
+        eb, el = _bytes_view(_exact_str(eps).encode("utf-8"))
+        return NativeRegimeIndex._take_json_static(
+            lib, lib.gl_cond3d_diff_json(ob, ol, nb, nl, rb, rl, eb, el, int(limit))
+        )
+
+    @classmethod
+    def cond3d_counterfactual_bytes(
+        cls,
+        spec_bytes: bytes,
+        x: Any,
+        y: Any,
+        z: Any,
+        target: str,
+        records_bytes: bytes = b"",
+        k: int = 5,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        sb, sl = _bytes_view(spec_bytes)
+        rb, rl = _bytes_view(records_bytes)
+        xb, xl = _bytes_view(_exact_str(x).encode("utf-8"))
+        yb, yl = _bytes_view(_exact_str(y).encode("utf-8"))
+        zb, zl = _bytes_view(_exact_str(z).encode("utf-8"))
+        tb, tl = _bytes_view(target.encode("utf-8"))
+        return NativeRegimeIndex._take_json_static(
+            lib, lib.gl_cond3d_counterfactual_json(sb, sl, rb, rl, xb, xl, yb, yl, zb, zl, tb, tl, int(k))
+        )
+
+
 class GraphulaLookupClient:
     def __init__(self, binary: Optional[str] = None) -> None:
         self.binary = binary or os.environ.get("GRAPHULA_LOOKUP_BIN") or "graphula-lookup"
@@ -916,6 +1117,80 @@ class GraphulaLookupClient:
         if z is not None:
             args.extend(["--z", _exact_str(z)])
         return self._run_json(args)
+
+    def cond3d_diff(
+        self,
+        old_spec: str | Path,
+        new_spec: str | Path,
+        records: str | Path,
+        eps: Any = "5",
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        return self._run_json(
+            [
+                "cond3d-diff",
+                "--old-spec",
+                str(old_spec),
+                "--new-spec",
+                str(new_spec),
+                "--records",
+                str(records),
+                "--eps",
+                _exact_str(eps),
+                "--limit",
+                str(int(limit)),
+                "--json",
+            ]
+        )
+
+    def cond3d_counterfactual(
+        self,
+        spec: str | Path,
+        x: Any,
+        y: Any,
+        z: Any,
+        target: str,
+        records: Optional[str | Path] = None,
+        k: int = 5,
+    ) -> Dict[str, Any]:
+        args = [
+            "cond3d-counterfactual",
+            "--spec",
+            str(spec),
+            "--x",
+            _exact_str(x),
+            "--y",
+            _exact_str(y),
+            "--z",
+            _exact_str(z),
+            "--target",
+            target,
+            "--k",
+            str(int(k)),
+            "--json",
+        ]
+        if records is not None:
+            args.extend(["--records", str(records)])
+        return self._run_json(args)
+
+    def cond3d_bench(
+        self,
+        spec: str | Path,
+        n_records: int = 100_000,
+        n_queries: int = 2_000,
+    ) -> Dict[str, Any]:
+        return self._run_json(
+            [
+                "cond3d-bench",
+                "--spec",
+                str(spec),
+                "--n-records",
+                str(int(n_records)),
+                "--n-queries",
+                str(int(n_queries)),
+                "--json",
+            ]
+        )
 
     def bench(
         self,
