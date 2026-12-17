@@ -181,6 +181,45 @@ char *gl_index_mine_boundary_json(
     size_t k_context
 );
 
+/** Compile JSON or CSV linear decision rules into canonical graphula/v1 atlas2d JSON. */
+char *gl_compile_rules_json(const uint8_t *rules_ptr, size_t rules_len);
+
+/** Derive a conditional 2D slice (axis: 0=x, 1=y, 2=z) + critical z breakpoints from a cond3d spec. */
+char *gl_cond3d_slice_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    uint8_t axis,
+    const uint8_t *val_ptr,
+    size_t val_len
+);
+
+/** Evaluate exact conditional 3D point classification and zero-violation 3D k-NN. */
+char *gl_cond3d_locate_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *records_ptr,
+    size_t records_len,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len,
+    size_t k
+);
+
+/** Evaluate conditional 3D partial-query reachability and cross-axis early-exit. */
+char *gl_cond3d_partial_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len
+);
+
 #ifdef __cplusplus
 }
 #endif

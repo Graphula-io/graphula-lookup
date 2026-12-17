@@ -2,6 +2,7 @@
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -9,7 +10,9 @@ use std::ptr;
 use std::slice;
 
 use graphula_lookup_core::{
-    diff_atlases, mine_boundary, parse_records_jsonl, Atlas2D, PartialAxis, Rat, RegimeIndex,
+    diff_atlases, mine_boundary, parse_records_3d_jsonl, parse_records_jsonl, rat_to_string,
+    Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
+    LOOKUP_SCHEMA_V1,
 };
 
 const ALLOC_ALIGN: usize = 8;
@@ -641,6 +644,166 @@ pub unsafe extern "C" fn gl_index_mine_boundary_json(
     })
 }
 
+/// Compile a linear decision-rule JSON/CSV specification into canonical `graphula/v1` `atlas2d` JSON.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_compile_rules_json(
+    rules_ptr: *const u8,
+    rules_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if rules_len == 0 {
+            return Err("rules payload must be non-empty".to_string());
+        }
+        let raw = utf8_from_raw(rules_ptr, rules_len, "rules")?;
+        let spec = RuleSpec2D::from_auto_str(raw).map_err(|e| e.to_string())?;
+        let atlas = spec.compile_atlas2d().map_err(|e| e.to_string())?;
+        string_to_c_char(atlas.to_graphula_json().to_json_string())
+    })
+}
+
+/// Derive a conditional 2D slice (`axis`: `0=x`, `1=y`, `2=z`) plus critical `z` breakpoints.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_slice_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    axis: u8,
+    val_ptr: *const u8,
+    val_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 || val_len == 0 {
+            return Err("cond3d spec and slice value must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let val_str = utf8_from_raw(val_ptr, val_len, "val")?;
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let val = Rat::parse(val_str).map_err(|e| e.to_string())?;
+        let atlas = match axis {
+            0 => spec.slice_at_x(val),
+            1 => spec.slice_at_y(val),
+            2 => spec.slice_at_z(val),
+            other => return Err(format!("invalid axis {} (expected 0=x, 1=y, 2=z)", other)),
+        }
+        .map_err(|e| e.to_string())?;
+        let bps = spec.critical_z_breakpoints().map_err(|e| e.to_string())?;
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_slice".to_string()),
+        );
+        m.insert("graph_id".to_string(), JsonValue::Str(spec.graph_id));
+        m.insert(
+            "critical_z".to_string(),
+            JsonValue::Array(
+                bps.into_iter()
+                    .map(|r| JsonValue::Str(rat_to_string(r)))
+                    .collect(),
+            ),
+        );
+        m.insert("atlas".to_string(), atlas.to_graphula_json());
+        string_to_c_char(JsonValue::Object(m).to_json_string())
+    })
+}
+
+/// Evaluate exact conditional 3D point localization and zero-violation 3D `k`-NN.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_locate_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+    k: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 || x_len == 0 || y_len == 0 || z_len == 0 {
+            return Err("cond3d spec and x/y/z coordinates must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let zs = utf8_from_raw(z_ptr, z_len, "z")?;
+
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            parse_records_3d_jsonl(rec_str, &spec).map_err(|e| e.to_string())?
+        };
+        let idx = Cond3DIndex::build(spec, &records).map_err(|e| e.to_string())?;
+        let x = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let y = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let z = Rat::parse(zs).map_err(|e| e.to_string())?;
+        let rep = idx.locate3d(x, y, z, k).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Evaluate conditional 3D partial-query reachability and cross-axis early-exit.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_partial_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 {
+            return Err("cond3d spec must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let parse_opt = |p: *const u8, l: usize, name: &str| -> Result<Option<Rat>, String> {
+            if l == 0 {
+                Ok(None)
+            } else {
+                let s = utf8_from_raw(p, l, name)?;
+                if s.is_empty() {
+                    Ok(None)
+                } else {
+                    Rat::parse(s).map(Some).map_err(|e| e.to_string())
+                }
+            }
+        };
+        let x = parse_opt(x_ptr, x_len, "x")?;
+        let y = parse_opt(y_ptr, y_len, "y")?;
+        let z = parse_opt(z_ptr, z_len, "z")?;
+        let idx = Cond3DIndex::build(spec, &[]).map_err(|e| e.to_string())?;
+        let rep = idx.partial3d(x, y, z).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +1035,63 @@ mod tests {
             .is_null());
             assert!(gl_last_error_len() > 0);
             gl_index_free(idx);
+        }
+    }
+
+    #[test]
+    fn ffi_rules_and_cond3d_work_and_fail_closed() {
+        let rules_csv = fixture_bytes("tiered-slo-rules.csv");
+        let spec3d = fixture_bytes("fleet-3d-policy.json");
+        let recs3d = fixture_bytes("fleet-3d-records.jsonl");
+
+        unsafe {
+            let compiled = take_cstr(gl_compile_rules_json(rules_csv.as_ptr(), rules_csv.len()));
+            assert!(compiled.contains("\"graph_id\":\"tiered-slo-csv-v1\""));
+            assert!(compiled.contains("\"regimes\""));
+            assert!(gl_compile_rules_json(b"bad rule".as_ptr(), 8).is_null());
+            assert!(gl_last_error_len() > 0);
+
+            let sliced = take_cstr(gl_cond3d_slice_json(
+                spec3d.as_ptr(),
+                spec3d.len(),
+                2,
+                b"50".as_ptr(),
+                2,
+            ));
+            assert!(sliced.contains("\"kind\":\"cond3d_slice\""));
+            assert!(sliced.contains("\"critical_z\""));
+            assert!(
+                gl_cond3d_slice_json(spec3d.as_ptr(), spec3d.len(), 9, b"50".as_ptr(), 2).is_null()
+            );
+
+            let loc = take_cstr(gl_cond3d_locate_json(
+                spec3d.as_ptr(),
+                spec3d.len(),
+                recs3d.as_ptr(),
+                recs3d.len(),
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                3,
+            ));
+            assert!(loc.contains("\"verdict\":\"healthy\""));
+            assert!(loc.contains("\"cliff_violations\":0"));
+
+            let part = take_cstr(gl_cond3d_partial_json(
+                spec3d.as_ptr(),
+                spec3d.len(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                b"90".as_ptr(),
+                2,
+            ));
+            assert!(part.contains("\"early_exit\":true"));
+            assert!(part.contains("\"verdict\":\"shed\""));
         }
     }
 }
