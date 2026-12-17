@@ -220,6 +220,70 @@ char *gl_cond3d_partial_json(
     size_t z_len
 );
 
+typedef struct GlCond3DIndex GlCond3DIndex;
+
+/** Build stateful 3D spatial CSR index from exact rational coordinate arrays. */
+GlCond3DIndex *gl_cond3d_index_new_rational_arrays(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const int64_t *x_num,
+    const int64_t *x_den,
+    const int64_t *y_num,
+    const int64_t *y_den,
+    const int64_t *z_num,
+    const int64_t *z_den,
+    size_t n_records
+);
+
+/** Destroy a GlCond3DIndex handle. */
+void gl_cond3d_index_free(GlCond3DIndex *handle);
+
+/** Zero-allocation batch conditional 3D exact classification + 3D CSR k-NN. */
+int32_t gl_cond3d_index_batch_locate_knn_raw_rat(
+    const GlCond3DIndex *handle,
+    const int64_t *x_num,
+    const int64_t *x_den,
+    const int64_t *y_num,
+    const int64_t *y_den,
+    const int64_t *z_num,
+    const int64_t *z_den,
+    size_t n_queries,
+    size_t k,
+    int32_t *out_verdict_ids,
+    uint32_t *out_counts,
+    GlRawNeighbor *out_neighbors
+);
+
+/** Full JSON conditional 3D policy blast-radius diff comparing old vs new specs. */
+char *gl_cond3d_diff_json(
+    const uint8_t *old_spec_ptr,
+    size_t old_spec_len,
+    const uint8_t *new_spec_ptr,
+    size_t new_spec_len,
+    const uint8_t *records_ptr,
+    size_t records_len,
+    const uint8_t *eps_ptr,
+    size_t eps_len,
+    size_t limit
+);
+
+/** Full JSON certified conditional 3D counterfactual query. */
+char *gl_cond3d_counterfactual_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *records_ptr,
+    size_t records_len,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len,
+    const uint8_t *target_ptr,
+    size_t target_len,
+    size_t k
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,9 +10,9 @@ use std::ptr;
 use std::slice;
 
 use graphula_lookup_core::{
-    diff_atlases, mine_boundary, parse_records_3d_jsonl, parse_records_jsonl, rat_to_string,
-    Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
-    LOOKUP_SCHEMA_V1,
+    diff_atlases, diff_cond3d, mine_boundary, parse_records_3d_jsonl, parse_records_jsonl,
+    rat_to_string, Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex,
+    RuleSpec2D, LOOKUP_SCHEMA_V1,
 };
 
 const ALLOC_ALIGN: usize = 8;
@@ -117,6 +117,18 @@ unsafe fn utf8_from_raw<'a>(ptr: *const u8, len: usize, name: &str) -> Result<&'
 unsafe fn index_ref<'a>(handle: *const GlIndex) -> Result<&'a RegimeIndex, String> {
     if handle.is_null() {
         return Err("GlIndex handle is null".to_string());
+    }
+    Ok(&(*handle).inner)
+}
+
+#[repr(C)]
+pub struct GlCond3DIndex {
+    inner: Cond3DIndex,
+}
+
+unsafe fn cond3d_ref<'a>(handle: *const GlCond3DIndex) -> Result<&'a Cond3DIndex, String> {
+    if handle.is_null() {
+        return Err("GlCond3DIndex handle is null".to_string());
     }
     Ok(&(*handle).inner)
 }
@@ -804,6 +816,215 @@ pub unsafe extern "C" fn gl_cond3d_partial_json(
     })
 }
 
+/// Build an in-memory conditional 3D index from contiguous rational `(x, y, z)` arrays.
+///
+/// # Safety
+/// All non-zero array pointers must be valid aligned `int64_t` slices of length `n_records`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_new_rational_arrays(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    x_num: *const i64,
+    x_den: *const i64,
+    y_num: *const i64,
+    y_den: *const i64,
+    z_num: *const i64,
+    z_den: *const i64,
+    n_records: usize,
+) -> *mut GlCond3DIndex {
+    guard_ptr(|| {
+        if spec_len == 0 {
+            return Err("cond3d spec payload must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let xn = raw_slice(x_num, n_records, "x_num")?;
+        let xd = raw_slice(x_den, n_records, "x_den")?;
+        let yn = raw_slice(y_num, n_records, "y_num")?;
+        let yd = raw_slice(y_den, n_records, "y_den")?;
+        let zn = raw_slice(z_num, n_records, "z_num")?;
+        let zd = raw_slice(z_den, n_records, "z_den")?;
+        let mut coords = Vec::with_capacity(n_records);
+        for i in 0..n_records {
+            coords.push((
+                rat_from_i64(xn[i], xd[i], "x")?,
+                rat_from_i64(yn[i], yd[i], "y")?,
+                rat_from_i64(zn[i], zd[i], "z")?,
+            ));
+        }
+        let inner = Cond3DIndex::build_from_coords(spec, &coords).map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(GlCond3DIndex { inner })))
+    })
+}
+
+/// Destroy a `GlCond3DIndex` created by `gl_cond3d_index_new_rational_arrays`.
+///
+/// # Safety
+/// `handle` must be null or a pointer returned by `gl_cond3d_index_new_rational_arrays`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_free(handle: *mut GlCond3DIndex) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// Zero-allocation batch conditional 3D exact classification + 3D CSR `k`-NN.
+///
+/// # Safety
+/// Input arrays must have length `n_queries`, `out_verdict_ids`/`out_counts` length `n_queries`,
+/// and `out_neighbors` length `n_queries * k`.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_batch_locate_knn_raw_rat(
+    handle: *const GlCond3DIndex,
+    x_num: *const i64,
+    x_den: *const i64,
+    y_num: *const i64,
+    y_den: *const i64,
+    z_num: *const i64,
+    z_den: *const i64,
+    n_queries: usize,
+    k: usize,
+    out_verdict_ids: *mut i32,
+    out_counts: *mut u32,
+    out_neighbors: *mut GlRawNeighbor,
+) -> i32 {
+    guard_i32(|| {
+        let idx = cond3d_ref(handle)?;
+        let xn = raw_slice(x_num, n_queries, "x_num")?;
+        let xd = raw_slice(x_den, n_queries, "x_den")?;
+        let yn = raw_slice(y_num, n_queries, "y_num")?;
+        let yd = raw_slice(y_den, n_queries, "y_den")?;
+        let zn = raw_slice(z_num, n_queries, "z_num")?;
+        let zd = raw_slice(z_den, n_queries, "z_den")?;
+        let out_v = raw_slice_mut(out_verdict_ids, n_queries, "out_verdict_ids")?;
+        let out_c = raw_slice_mut(out_counts, n_queries, "out_counts")?;
+        let total_nbrs = n_queries
+            .checked_mul(k)
+            .ok_or_else(|| "n_queries * k overflow".to_string())?;
+        let out_n = raw_slice_mut(out_neighbors, total_nbrs, "out_neighbors")?;
+
+        KNN_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.len() < k {
+                scratch.resize(k, (0.0, 0));
+            }
+            for qi in 0..n_queries {
+                let qx = rat_from_i64(xn[qi], xd[qi], "x")?;
+                let qy = rat_from_i64(yn[qi], yd[qi], "y")?;
+                let qz = rat_from_i64(zn[qi], zd[qi], "z")?;
+                match idx.locate3d_knn_raw(qx, qy, qz, k, &mut scratch[..k]) {
+                    Some((v_idx, written)) => {
+                        out_v[qi] = i32::try_from(v_idx).unwrap_or(-2);
+                        out_c[qi] = u32::try_from(written).unwrap_or(0);
+                        let base = qi * k;
+                        for (slot, &(dist_sq, rec_idx)) in scratch[..written].iter().enumerate() {
+                            out_n[base + slot] = GlRawNeighbor {
+                                dist_sq,
+                                rec_idx,
+                                _pad: 0,
+                            };
+                        }
+                    }
+                    None => {
+                        out_v[qi] = -1;
+                        out_c[qi] = 0;
+                    }
+                }
+            }
+            Ok(0)
+        })
+    })
+}
+
+/// Full JSON conditional 3D blast-radius diff comparing `old_spec` vs `new_spec` across 3D JSONL records.
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_diff_json(
+    old_spec_ptr: *const u8,
+    old_spec_len: usize,
+    new_spec_ptr: *const u8,
+    new_spec_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+    eps_ptr: *const u8,
+    eps_len: usize,
+    limit: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if old_spec_len == 0 || new_spec_len == 0 {
+            return Err("old and new cond3d specs must be non-empty".to_string());
+        }
+        let old_str = utf8_from_raw(old_spec_ptr, old_spec_len, "old_spec")?;
+        let new_str = utf8_from_raw(new_spec_ptr, new_spec_len, "new_spec")?;
+        let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+        let eps_str = utf8_from_raw(eps_ptr, eps_len, "eps")?;
+
+        let old_spec = Cond3DSpec::from_json_str(old_str).map_err(|e| e.to_string())?;
+        let new_spec = Cond3DSpec::from_json_str(new_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            parse_records_3d_jsonl(rec_str, &new_spec).map_err(|e| e.to_string())?
+        };
+        let eps = Rat::parse(eps_str).map_err(|e| e.to_string())?;
+        let rep =
+            diff_cond3d(&old_spec, &new_spec, &records, eps, limit).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Full JSON certified 3D counterfactual query (`smallest L2 flip` into target verdict).
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_counterfactual_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+    target_ptr: *const u8,
+    target_len: usize,
+    k: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 || x_len == 0 || y_len == 0 || z_len == 0 || target_len == 0 {
+            return Err("cond3d spec, x/y/z, and target verdict must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let zs = utf8_from_raw(z_ptr, z_len, "z")?;
+        let target = utf8_from_raw(target_ptr, target_len, "target")?;
+
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            parse_records_3d_jsonl(rec_str, &spec).map_err(|e| e.to_string())?
+        };
+        let idx = Cond3DIndex::build(spec, &records).map_err(|e| e.to_string())?;
+        let x = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let y = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let z = Rat::parse(zs).map_err(|e| e.to_string())?;
+        let rep = idx
+            .counterfactual3d(x, y, z, target, k)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1313,113 @@ mod tests {
             ));
             assert!(part.contains("\"early_exit\":true"));
             assert!(part.contains("\"verdict\":\"shed\""));
+        }
+    }
+
+    #[test]
+    fn ffi_cond3d_stateful_batch_diff_and_counterfactual() {
+        let v1 = fixture_bytes("fleet-3d-policy.json");
+        let v2 = fixture_bytes("fleet-3d-v2-policy.json");
+        let recs = fixture_bytes("fleet-3d-records.jsonl");
+
+        unsafe {
+            let xn = [20i64, 92, 150];
+            let xd = [1i64, 1, 1];
+            let yn = [20i64, 15, 20];
+            let yd = [1i64, 1, 1];
+            let zn = [10i64, 20, 10];
+            let zd = [1i64, 1, 1];
+
+            let h = gl_cond3d_index_new_rational_arrays(
+                v1.as_ptr(),
+                v1.len(),
+                xn.as_ptr(),
+                xd.as_ptr(),
+                yn.as_ptr(),
+                yd.as_ptr(),
+                zn.as_ptr(),
+                zd.as_ptr(),
+                2,
+            );
+            assert!(!h.is_null());
+
+            let mut vids = [0i32; 3];
+            let mut cnts = [0u32; 3];
+            let mut nbrs = [GlRawNeighbor {
+                dist_sq: 0.0,
+                rec_idx: 0,
+                _pad: 0,
+            }; 6];
+            let rc = gl_cond3d_index_batch_locate_knn_raw_rat(
+                h,
+                xn.as_ptr(),
+                xd.as_ptr(),
+                yn.as_ptr(),
+                yd.as_ptr(),
+                zn.as_ptr(),
+                zd.as_ptr(),
+                3,
+                2,
+                vids.as_mut_ptr(),
+                cnts.as_mut_ptr(),
+                nbrs.as_mut_ptr(),
+            );
+            assert_eq!(rc, 0);
+            assert!(vids[0] >= 0 && vids[1] >= 0 && vids[0] != vids[1]);
+            assert_eq!(vids[2], -1);
+            assert_eq!(cnts[0], 1);
+            assert_eq!(cnts[2], 0);
+            gl_cond3d_index_free(h);
+
+            let diff = take_cstr(gl_cond3d_diff_json(
+                v1.as_ptr(),
+                v1.len(),
+                v2.as_ptr(),
+                v2.len(),
+                recs.as_ptr(),
+                recs.len(),
+                b"5".as_ptr(),
+                1,
+                10,
+            ));
+            assert!(diff.contains("\"kind\":\"cond3d_diff\""));
+            assert!(diff.contains("\"flipped_count\":5"));
+
+            let cf = take_cstr(gl_cond3d_counterfactual_json(
+                v1.as_ptr(),
+                v1.len(),
+                recs.as_ptr(),
+                recs.len(),
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                b"shed".as_ptr(),
+                4,
+                3,
+            ));
+            assert!(cf.contains("\"kind\":\"cond3d_counterfactual\""));
+            assert!(cf.contains("\"certified_target_regime\":true"));
+
+            assert!(gl_cond3d_counterfactual_json(
+                v1.as_ptr(),
+                v1.len(),
+                ptr::null(),
+                0,
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                b"bad_verdict".as_ptr(),
+                11,
+                1,
+            )
+            .is_null());
+            assert!(gl_last_error_len() > 0);
         }
     }
 }
