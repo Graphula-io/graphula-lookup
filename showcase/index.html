@@ -24,6 +24,22 @@
     <button class="tab-btn" data-mode="covtype3d" type="button">3. USFS Forest Covertype (581k Scorecard)</button>
   </nav>
 
+  <section class="ask-bar" aria-label="Ask the policy engine">
+    <div class="ask-header">
+      <strong>Ask a Question or Test a Record</strong>
+      <span class="muted small">Type numbers in plain English or click an example below — answered live by Rust WASM in this browser tab.</span>
+    </div>
+    <form id="ask-form" class="ask-form">
+      <input id="ask-input" type="text" autocomplete="off" placeholder="e.g. Should I publish a story with trust 60, velocity 40, age 12?" />
+      <button id="btn-ask" class="btn-primary" type="submit">Ask WASM</button>
+    </form>
+    <div id="ask-examples" class="chip-row"></div>
+    <div id="answer-card" class="answer-card">
+      <div id="answer-headline" class="answer-headline">Ready — click an example above or type a record to ask the policy engine.</div>
+      <div id="answer-body" class="answer-body"></div>
+    </div>
+  </section>
+
   <main class="workspace">
     <section class="canvas-pane">
       <div class="canvas-toolbar">

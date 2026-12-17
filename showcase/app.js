@@ -393,7 +393,142 @@
       btnCompileCsv: document.getElementById("btn-compile-csv"),
       btnInvalidCsv: document.getElementById("btn-invalid-csv"),
       csvStatus: document.getElementById("csv-status"),
+      askForm: document.getElementById("ask-form"),
+      askInput: document.getElementById("ask-input"),
+      askExamples: document.getElementById("ask-examples"),
+      answerCard: document.getElementById("answer-card"),
+      answerHeadline: document.getElementById("answer-headline"),
+      answerBody: document.getElementById("answer-body"),
     };
+
+    const ASK_EXAMPLES = {
+      news3d: [
+        "Should I publish a story with trust 60, velocity 40, age 12?",
+        "Trust is 15 — can I skip the velocity / LLM check?",
+        "Trust 70 and age 64 hours — can I skip velocity?",
+        "Show the top borderline stories editors need to review",
+        "What flips if we tighten the editorial rules (v1 -> v2)?",
+      ],
+      csv2d: [
+        "Load 20%, error rate 20 bps — what triggers shed?",
+        "Error rate is 80 bps — can I skip checking load?",
+        "Show the closest borderline traffic records",
+      ],
+      covtype3d: [
+        "Elevation 2950, slope 18, fire 1600 — what risk tier?",
+        "Fire is 300m away — can we skip elevation and slope?",
+        "What flips under tightened fire rules (v1 -> v2)?",
+      ],
+    };
+
+    function answerToneForVerdict(v) {
+      if (v === "auto_publish" || v === "healthy" || v === "low") return "tone-good";
+      if (v === "suppress" || v === "shed" || v === "critical") return "tone-bad";
+      if (v === "archive_only" || v === "escalate" || v === "elevated") return "tone-warn";
+      return "";
+    }
+
+    function renderPlainAnswer(headline, lines, tone) {
+      els.answerCard.className = `answer-card ${tone || ""}`.trim();
+      els.answerHeadline.textContent = headline;
+      clearEl(els.answerBody);
+      for (const ln of lines || []) {
+        const div = document.createElement("div");
+        div.textContent = ln;
+        els.answerBody.appendChild(div);
+      }
+    }
+
+    function parseQuestion(text, mode) {
+      const q = String(text || "").trim();
+      const targetMap = {
+        publish: "auto_publish",
+        auto_publish: "auto_publish",
+        review: "editor_review",
+        editor_review: "editor_review",
+        archive: "archive_only",
+        archive_only: "archive_only",
+        suppress: "suppress",
+        shed: "shed",
+        healthy: "healthy",
+        throttle: "throttle",
+        escalate: "escalate",
+        low: "low",
+        moderate: "moderate",
+        elevated: "elevated",
+        critical: "critical",
+      };
+      let target = null;
+      for (const [kw, mapped] of Object.entries(targetMap)) {
+        if (new RegExp(`\\b${kw.replace("_", "[ _]")}\\b`, "i").test(q)) {
+          target = mapped;
+          break;
+        }
+      }
+
+      if (/\b(diff|rollout|tighten|flip|flips|v1\s*->\s*v2|v2)\b/i.test(q)) {
+        return { intent: "diff" };
+      }
+      if (/\b(borderline|queue|closest|fragile|cliff[- ]band)\b/i.test(q)) {
+        return { intent: "cliff_band" };
+      }
+
+      const numRe = "(-?\\d+(?:\\.\\d+)?(?:\\/\\d+)?)";
+      const matchNamed = (pat) => {
+        const m = q.match(new RegExp(`(?:${pat})\\s*(?:is|of|at|=|:)?\\s*${numRe}`, "i"));
+        return m ? Math.round(ratToNum(m[1])) : null;
+      };
+
+      let xVal = null;
+      let yVal = null;
+      let zVal = null;
+      if (mode === "csv2d") {
+        xVal = matchNamed("load_pct|load|x");
+        yVal = matchNamed("error_rate_bps|error_rate|error|bps|y");
+      } else if (mode === "covtype3d") {
+        xVal = matchNamed("elevation|elev|x");
+        yVal = matchNamed("slope|y");
+        zVal = matchNamed("fire_dist|fire|dist|z");
+      } else {
+        xVal = matchNamed("source_trust|trust|x");
+        yVal = matchNamed("velocity|speed|y");
+        zVal = matchNamed("age_hours|age|hours|z");
+      }
+
+      if (xVal === null && yVal === null && zVal === null) {
+        const bare = Array.from(q.matchAll(/-?\d+(?:\.\d+)?(?:\/\d+)?/g)).map((m) => Math.round(ratToNum(m[0])));
+        if (bare.length >= 1) xVal = bare[0];
+        if (bare.length >= 2) yVal = bare[1];
+        if (mode !== "csv2d" && bare.length >= 3) zVal = bare[2];
+      }
+
+      const provided = [xVal, yVal, ...(mode === "csv2d" ? [] : [zVal])].filter((v) => v !== null).length;
+      const needed = mode === "csv2d" ? 2 : 3;
+      const partialCue = /\b(skip|without|missing|only|need|llm|enrichment|early[- ]exit)\b/i.test(q);
+      if (provided > 0 && (provided < needed || partialCue)) {
+        return { intent: "partial", x: xVal, y: yVal, z: zVal, target };
+      }
+      if (provided >= needed) {
+        return { intent: "locate", x: xVal, y: yVal, z: zVal, target };
+      }
+      return { intent: "help" };
+    }
+
+    function populateAskExamples(mode) {
+      clearEl(els.askExamples);
+      const list = ASK_EXAMPLES[mode] || [];
+      for (const sample of list) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "z-chip";
+        btn.textContent = sample;
+        btn.addEventListener("click", () => {
+          els.askInput.value = sample;
+          runQuestion(sample);
+        });
+        els.askExamples.appendChild(btn);
+      }
+    }
 
     const PAD = { l: 56, r: 22, t: 22, b: 44 };
     const W = 760;
@@ -630,7 +765,7 @@
       return scored.slice(0, 5);
     }
 
-    function runPointInspection() {
+    function runPointInspection(skipAnswerSync) {
       if (!wasm) return;
       const t0 = performance.now();
       const xStr = String(state.query.x);
@@ -688,6 +823,24 @@
 
       renderCanvas(locRes, cfRes, naiveNbrs);
       runPartialCheck();
+
+      if (!skipAnswerSync) {
+        const lines = [
+          `Cliff-safe k=5 precedents match "${qVerdict}" cleanly (${locRes.cliff_violations || 0} cliff violations), whereas naive Euclidean k=5 crosses a policy cliff on ${naiveCross} of ${naiveNbrs.length} neighbors.`,
+        ];
+        if (cfRes && cfRes.certified_target_regime && Array.isArray(cfRes.delta)) {
+          lines.push(
+            `Counterfactual: to move from "${qVerdict}" to "${cfRes.target_verdict}", minimum certified shift is delta=[${cfRes.delta.join(", ")}] (L2 distance ${Number(cfRes.l2_dist).toFixed(2)}).`
+          );
+        } else if (cfRes) {
+          lines.push(`No shift needed (or target "${cfRes.target_verdict}" unreachable on this slice).`);
+        }
+        renderPlainAnswer(
+          `Answer: Verdict is "${qVerdict}" at (${xStr}, ${yStr}${state.mode === "csv2d" ? "" : ", " + zStr}).`,
+          lines,
+          answerToneForVerdict(qVerdict)
+        );
+      }
     }
 
     function runPartialCheck() {
@@ -715,6 +868,7 @@
         els.partialBanner.textContent = `UNRESOLVED — reachable verdicts: [${avail.join(", ")}]`;
       }
       els.partialReceipt.textContent = JSON.stringify(res, null, 2);
+      return res;
     }
 
     function runCliffBandQueue() {
@@ -765,9 +919,143 @@
         });
         els.cliffList.appendChild(row);
       }
+      return { hits: cb.hits || [], total_hits: cb.total_hits, eps: cb.eps };
     }
 
-    function refreshSliceAndQueries() {
+    function runQuestion(text) {
+      if (!wasm) return;
+      const parsed = parseQuestion(text, state.mode);
+      if (parsed.intent === "help") {
+        renderPlainAnswer(
+          "Could not parse coordinates from that question — try naming values like:",
+          [
+            state.mode === "news3d"
+              ? 'Example: "trust 60, velocity 40, age 12" or "trust 15 skip LLM" or "borderline queue" or "diff v1 v2".'
+              : state.mode === "csv2d"
+              ? 'Example: "load 20, error 20 shed" or "error 80 skip load" or "borderline".'
+              : 'Example: "elevation 2950, slope 18, fire 1600" or "fire 300 skip" or "diff v1 v2".',
+          ],
+          "tone-warn"
+        );
+        return;
+      }
+
+      if (parsed.intent === "diff") {
+        if (state.mode === "csv2d") {
+          renderPlainAnswer(
+            "Rollout diff compares 3D policies — switch to Tab 1 (News 3D) or Tab 3 (Forest Covertype).",
+            ["Use the CSV editor on the right in Tab 2 to edit rules and recompile live in WASM."],
+            "tone-warn"
+          );
+          return;
+        }
+        const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
+        const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, "5", 15);
+        els.diffReceipt.textContent = JSON.stringify(
+          {
+            n_records: d.n_records,
+            flipped_count: d.flipped_count,
+            flip_rate: d.flip_rate,
+            newly_near_cliff_count: d.newly_near_cliff_count,
+            transition_matrix: d.transition_matrix,
+            slab_flips: d.slab_flips,
+          },
+          null,
+          2
+        );
+        const topMoves = Object.entries(d.transition_matrix || {})
+          .filter(([k]) => !k.startsWith("same") && k.split("->")[0] !== k.split("->")[1])
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([k, v]) => `${k} (${v})`)
+          .join(", ");
+        renderPlainAnswer(
+          `Answer: Tightening v1 -> v2 flips ${d.flipped_count} of ${d.n_records} archived records (${(Number(d.flip_rate) * 100).toFixed(1)}%).`,
+          [
+            topMoves ? `Largest shifts: ${topMoves}.` : "Inspect full transition counts in Panel 4 on the right.",
+            `${d.newly_near_cliff_count} records moved into the near-cliff watch band.`,
+          ],
+          "tone-warn"
+        );
+        return;
+      }
+
+      if (parsed.intent === "cliff_band") {
+        const cb = runCliffBandQueue();
+        const topPreview = (cb && cb.hits ? cb.hits : [])
+          .slice(0, 3)
+          .map((h) => `${h.id} (${h.verdict} -> ${h.target_verdict}, dist=${Number(h.cliff_dist).toFixed(2)})`)
+          .join("; ");
+        renderPlainAnswer(
+          `Answer: ${cb ? cb.total_hits : 0} records sit inside borderline radius eps=${cb ? cb.eps : state.eps} on this slice.`,
+          [
+            topPreview ? `Closest to flipping: ${topPreview}.` : "Drag eps wider or change the z slice to inspect nearby records.",
+            "Click any item in Panel 3 on the right to inspect its neighbors and counterfactual fix.",
+          ],
+          "tone-warn"
+        );
+        return;
+      }
+
+      if (parsed.x !== null) state.query.x = parsed.x;
+      if (parsed.y !== null) state.query.y = parsed.y;
+      if (parsed.z !== null && state.mode !== "csv2d") {
+        state.z = parsed.z;
+        els.zSlider.value = String(state.z);
+        els.zValue.textContent = String(state.z);
+      }
+      if (parsed.target && Array.from(els.targetSelect.options).some((o) => o.value === parsed.target)) {
+        state.target = parsed.target;
+        els.targetSelect.value = state.target;
+      }
+
+      if (parsed.intent === "partial") {
+        els.chkX.checked = parsed.x !== null;
+        els.chkY.checked = parsed.y !== null;
+        if (state.mode !== "csv2d") els.chkZ.checked = parsed.z !== null;
+        if (state.mode !== "csv2d" && parsed.z !== null) {
+          refreshSliceAndQueries(true);
+        } else {
+          runPointInspection(true);
+        }
+        const partRes = runPartialCheck();
+        const missing = (partRes && (partRes.missing_axes || (partRes.missing_axis ? [partRes.missing_axis] : []))) || [];
+        if (partRes && partRes.early_exit) {
+          renderPlainAnswer(
+            `Answer: YES — verdict "${partRes.verdict}" is already locked; skip ${missing.join(", ") || "remaining checks"}!`,
+            [
+              "With 0 false certainties, every possible value of the missing signal still lands in this exact regime.",
+              "See exact partial proof in Panel 2 on the right.",
+            ],
+            "tone-good"
+          );
+        } else {
+          const avail = (partRes && (partRes.reachable_verdicts || partRes.possible_verdicts)) || [];
+          renderPlainAnswer(
+            `Answer: WAIT — missing ${missing.join(", ") || "fields"} can still change the outcome.`,
+            [
+              `Possible verdicts right now: [${avail.join(", ")}].`,
+              partRes && partRes.intervals_1d
+                ? `Exact thresholds computed along ${partRes.intervals_1d_axis} (see Panel 2 on the right).`
+                : "Cannot safely skip downstream enrichment without risking wrong classification.",
+            ],
+            "tone-warn"
+          );
+        }
+        return;
+      }
+
+      els.chkX.checked = true;
+      els.chkY.checked = true;
+      if (state.mode !== "csv2d") {
+        els.chkZ.checked = true;
+        refreshSliceAndQueries(false);
+      } else {
+        runPointInspection(false);
+      }
+    }
+
+    function refreshSliceAndQueries(skipAnswerSync) {
       const preset = state.mode === "news3d" ? presets.news3d : presets.covtype3d;
       const sliceRep = wasm.cond3dSlice(preset.v1SpecStr, 2, String(state.z));
       state.sliceAtlas = sliceRep.atlas;
@@ -788,7 +1076,7 @@
         els.critZChips.appendChild(chip);
       }
 
-      runPointInspection();
+      runPointInspection(Boolean(skipAnswerSync));
       runCliffBandQueue();
     }
 
@@ -863,6 +1151,8 @@
         state.query = { x: 20, y: 20 };
         state.eps = 6;
         els.epsSlider.value = "6";
+        populateAskExamples("csv2d");
+        els.askInput.value = ASK_EXAMPLES.csv2d[0];
         if (!els.csvEditor.value.trim()) els.csvEditor.value = presets.csv2d.rulesCsv;
         compileCsvMode(els.csvEditor.value);
         return;
@@ -910,11 +1200,17 @@
       els.zSlider.value = String(state.z);
       els.zValue.textContent = String(state.z);
       els.epsSlider.value = String(state.eps);
+      populateAskExamples(mode);
+      els.askInput.value = (ASK_EXAMPLES[mode] && ASK_EXAMPLES[mode][0]) || "";
       els.diffReceipt.textContent = 'Press "Run WASM v1 -> v2 Diff" to audit flips across archived records.';
       refreshSliceAndQueries();
     }
 
     // Bind UI events
+    els.askForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      runQuestion(els.askInput.value);
+    });
     for (const btn of els.tabs) {
       btn.addEventListener("click", () => switchMode(btn.dataset.mode));
     }
