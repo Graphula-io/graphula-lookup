@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M2-done
+current_phase: M3-done
 updated: 2026-12-16
-updated_by: M2 diff-atlas blast-radius audit, multi-atlas N-D slice joins with cross-plane early-exit, and graphula-ml mine-boundary JSONL bridge verified locally
+updated_by: M3 linear rule-table compiler, exact conditional 3D (x, y) | z slabs with cross-axis early-exit, and offline z-slider HTML workbench verified locally
 
 phases:
   - id: M0
@@ -30,6 +30,14 @@ phases:
       - id: M2.1
         title: Policy diff-atlas audit, multi-atlas N-D slice joins with cross-plane early-exit, and mine-boundary bridge
         status: done
+  - id: M3
+    title: Conditional 3D slabs, zero-friction rule-table compiler, and offline z-slider explorer
+    status: done
+    completed: 2026-12-16
+    subphases:
+      - id: M3.1
+        title: Linear CSV/JSON rule-table compiler, conditional 3D (x, y) | z slabs with partial early-exit, z-slider HTML workbench, and FFI/WASM/Go/Python wrappers
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -39,3 +47,4 @@ phases:
 | `M0` | Exact 2D regime, cliff-band, partial-query, and counterfactual lookup engine | `done` | `hack/acceptance/m0.sh` |
 | `M1` | C ABI, wasm32 target, and offline HTML regime/cliff explorer | `done` | `hack/acceptance/m1.sh` |
 | `M2` | Multi-atlas N-D slice joins and graphula-ml boundary mining bridge | `done` | `hack/acceptance/m2.sh` |
+| `M3` | Conditional 3D slabs, zero-friction rule-table compiler, and offline z-slider explorer | `done` | `hack/acceptance/m3.sh` |

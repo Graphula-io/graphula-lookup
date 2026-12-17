@@ -1,6 +1,6 @@
 # Limitations & Scope
 
-- **2D Compiled Atlases & `N`-D Slice Joins (`M0`–`M2`):** Indexes 2D (`atlas2d`) convex regime partitions compiled from `graphula/v1` policies plus circumstance-filtered multi-atlas `N`-D slice joins (`graphula-lookup.multi/v1`); arbitrary undecomposed `N`-D general polytopes remain out of scope for direct single-polytope indexing.
+- **2D Atlases, Conditional 3D Slabs, & `N`-D Slice Joins (`M0`–`M3`):** Indexes 2D (`atlas2d`) convex regime partitions compiled from `graphula/v1` policies or linear CSV/JSON rule tables (`compile-rules`), conditional 3D `(x, y) | z` sweeps (`cond3d-*`, capped at `MAX_COND3D_PLANES = 64` unique planes; `atlas2d` projections use closed half-space tie-breaking by priority rule order), and circumstance-filtered `N`-D slice joins (`graphula-lookup.multi/v1`); arbitrary undecomposed general `N`-D polytopes in `4D+` remain out of scope for explicit vertex enumeration.
 - **Single-Node In-Memory Index (`M0`):** Built for fast in-process or persistent-worker (`serve --jsonl`) queries up to `1M+` records (`105.8–120.3 ms` build at `N=1M`); disk-backed persistence and distributed sharding are out of scope for `M0`.
 - **Where SQLite & KD-Trees Still Win:**
   - Exact primary-key lookups (`WHERE id = ?`) and ad-hoc relational joins belong in a relational database (`sqlite3` takes `1.1 us` on PK lookup).

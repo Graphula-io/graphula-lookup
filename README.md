@@ -10,6 +10,7 @@ Exact rational regime, cliff-band, partial-query early-exit, and counterfactual 
 - **Certified counterfactuals** project in exact `Rat` onto `target_verdict` regimes (`2.3–2.7 us` at `N=1M`) and fail closed unless exact target-regime membership certifies.
 - **Batch RPC, C ABI / `wasm32`, & Offline Explorer (`M1`):** Persistent sessions support `batch_locate`, `batch_partial`, and atomic `reload`; `crates/graphula-lookup-ffi` exports a zero-dependency C99 ABI + standalone `wasm32-unknown-unknown` module (`graphula_lookup_ffi.wasm`); and `graphula-lookup export-html` renders a standalone interactive HTML+SVG regime and cliff explorer.
 - **Policy Blast-Radius Audits, Multi-Atlas `N`-D Joins, & Boundary Mining (`M2`):** `diff-atlas` quantifies exact verdict flips, transition matrices, and newly fragile near-cliff records between `v1` and `v2` atlases (plus an offline diff HTML view); `multi-locate`/`multi-partial` join `N`-D circumstance-gated 2D slices with exact cross-plane early exit and `0`-cliff-violation `R^D` `k`-NN; and `mine-boundary` emits certified exact-rational `graphula-lookup.boundary/v1` records.
+- **Conditional 3D `(x, y) | z` Slabs & Rule Compiler (`M3`):** `compile-rules` turns CSV/JSON linear decision tables directly into canonical `graphula/v1` `atlas2d` polygons; `cond3d-slice`, `cond3d-locate`, and `cond3d-partial` evaluate conditional 3D rules with exact `3x3` Cramer critical `z`-breakpoints, `0`-violation 3D `k`-NN, `1D`/`2D` partial early-exit, and an interactive offline `z`-slider HTML explorer (`export-cond3d-html`).
 
 See [docs/experiments/2026-12-15-falsification-benchmark.md](docs/experiments/2026-12-15-falsification-benchmark.md) and [docs/user/limitations.md](docs/user/limitations.md) for the full comparison (including where SQLite and raw KD-trees still win).
 
@@ -21,6 +22,8 @@ sh hack/ci.sh
 ./target/release/graphula-lookup diff-atlas --old-atlas fixtures/tiered-slo-atlas2d.json --new-atlas fixtures/tiered-slo-v2-atlas2d.json --records fixtures/sample-records.jsonl --eps 5 --out-html /tmp/diff.html --json
 ./target/release/graphula-lookup multi-partial --manifest fixtures/multi-4d-fleet.json --axis error_rate_bps=80 --circumstance service_tier=standard --json
 ./target/release/graphula-lookup export-html --atlas fixtures/tiered-slo-atlas2d.json --records fixtures/sample-records.jsonl --eps 5 --partial-y 80 --target shed --out /tmp/explorer.html
+./target/release/graphula-lookup compile-rules --rules fixtures/tiered-slo-rules.csv --out /tmp/csv-atlas.json --json
+./target/release/graphula-lookup export-cond3d-html --spec fixtures/fleet-3d-policy.json --records fixtures/fleet-3d-records.jsonl --steps 21 --out /tmp/cond3d.html
 ```
 
 - Zero external Cargo dependencies (`crates/graphula-lookup-{core,cli,ffi}`)

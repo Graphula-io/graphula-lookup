@@ -37,7 +37,8 @@ Standard indexes answer different halves of a decision-lookup problem badly:
                                          |
                                          +--> graphula-lookup CLI (locate, partial, cliff-band, counterfactual,
                                          |      diff-atlas, multi-locate, multi-partial, mine-boundary,
-                                         |      export-html, stats, compile-atlas, serve --jsonl, bench)
+                                         |      compile-rules, cond3d-slice/locate/partial,
+                                         |      export-html, export-cond3d-html, stats, compile-atlas, serve --jsonl, bench)
                                          +--> graphula-lookup-ffi (zero-dep C99 cdylib/staticlib + wasm32)
                                          +--> bindings/go/ (stdlib-only CGO_ENABLED=0 SDK + full Session)
                                          +--> bindings/python/ (GraphulaLookupSession + ctypes NativeRegimeIndex)
@@ -45,11 +46,11 @@ Standard indexes answer different halves of a decision-lookup problem badly:
 
 ## 5. Subsystems
 
-- **Exact Arithmetic & JSON (`rational.rs`, `json.rs`):** Reduced `i128` rationals, checked `i128` + `I512` half-space evaluator, arbitrary-precision `BigRat` segment distance predicate, stack `rat_to_string`, bounded-depth (`MAX_JSON_DEPTH = 128`) linear JSON parser rejecting raw IEEE-754 floats fail-closed on exact fields.
-- **2D Regime Atlas (`atlas.rs`):** CCW polygon normalizer, primitive integer inward half-spaces, precomputed `CliffEdge` inverse lengths + checked `dist_sq_le_exact_fast`, `64 x 64` rational tile accelerator with sub-ULP seam fallback, and breakpoint-partitioned exact affine slice intersector.
+- **Exact Arithmetic & JSON (`rational.rs`, `json.rs`):** Reduced `i128` rationals, checked `i128` + `I512` half-space evaluator, arbitrary-precision `BigUInt` Stein GCD / division and `BigRat` reduction + `div_br` / `to_rat`, stack `rat_to_string`, bounded-depth (`MAX_JSON_DEPTH = 128`) linear JSON parser rejecting raw IEEE-754 floats fail-closed on exact fields.
+- **2D Regime Atlas (`atlas.rs`):** CCW polygon normalizer, primitive integer inward half-spaces, precomputed `CliffEdge` inverse lengths + checked `dist_sq_le_exact_fast`, `from_polygons` / `to_graphula_json`, `64 x 64` rational tile accelerator with sub-ULP seam fallback, and breakpoint-partitioned exact affine slice intersector.
 - **Indexed Queries (`index.rs`):** Adaptive `8..384` CSR `GridPoint` per-regime spatial grid (`locate_knn_raw` + `O(k)` insertion sort), stable LSD radix-sorted `cliff_sorted`, tight domain-scaled `cliff-band`, `stats`, certified counterfactual projection, and deterministic `100k`/`1M` benchmark harness.
-
-- **Offline HTML/SVG Explorer & FFI (`explorer.rs`, `graphula-lookup-ffi`):** Self-contained offline SVG/HTML regime and blast-radius diff plotters (`export-html`, `export_diff_html`), plus panic-guarded C99 and pure `wasm32-unknown-unknown` (`imports: []`) bindings exposing raw `k`-NN batch ops, `gl_diff_atlases_json`, and `gl_index_mine_boundary_json`.
+- **Linear Rule-Table Compiler & Conditional 3D Slabs (`rules.rs`, `cond3d.rs`):** Exact linear inequality lexer/normalizer, priority-ordered `BigRat` Sutherland-Hodgman polygon splitter with T-junction collinear cliff extraction (`compile-rules`), `3x3` Cramer critical `z`-breakpoints (`MAX_COND3D_PLANES = 64`), fixed-axis exact `Atlas2D` projection (`cond3d-slice`), `0`-cliff-violation 3D `k`-NN (`cond3d-locate`), and `1D`/`2D` partial sweep early-exit (`cond3d-partial`).
+- **Offline HTML/SVG Explorer & FFI (`explorer.rs`, `graphula-lookup-ffi`):** Self-contained offline SVG/HTML regime, blast-radius diff, and interactive conditional 3D `z`-slider plotters (`export-html`, `export_diff_html`, `export-cond3d-html`), plus panic-guarded C99 and pure `wasm32-unknown-unknown` (`imports: []`) bindings exposing raw `k`-NN batch ops and full JSON M2/M3 entrypoints.
 - **Diff, Multi-Atlas `N`-D Joins, & Boundary Bridge (`diff.rs`, `multi.rs`, `bridge.rs`):** Exact `v1 -> v2` blast-radius attribution with shifted-domain `BigRat` verification, circumstance-filtered `N`-D slice joins supporting exact `Priority` cross-plane early-exit and joint-cell `k`-NN, and `graphula-lookup.boundary/v1` certified counterfactual JSONL emission.
 
 ## 6. Repository Boundaries
@@ -61,6 +62,7 @@ Public Apache-2.0 open-core repository (`Graphula-io/graphula-lookup`), zero com
 - **M0 (Done):** Exact `Rat`/`I512`/`BigRat` + `64 x 64` tile + adaptive `8..384` CSR per-regime `k`-NN + `partial` early-exit + `cliff-band` + `counterfactual` + `stats` + `serve --jsonl` + `CGO_ENABLED=0` Go SDK + Python wrapper + falsification benchmark (`100k`/`1M` vs. `sqlite3` & `cKDTree`).
 - **M1 (Done):** Zero-dep C ABI (`crates/graphula-lookup-ffi`) + pure `wasm32-unknown-unknown` module, `batch_locate`/`batch_partial`/atomic `reload` session ops, stdlib `ctypes` `NativeRegimeIndex` (`0.68–0.79 us` at `N=1M` from Python vs. `1.09–1.13 us` `cKDTree`), and offline HTML+SVG regime/cliff explorer (`export-html`).
 - **M2 (Done):** Exact `diff-atlas` blast-radius audit + offline diff HTML (`export_diff_html`), multi-atlas `N`-D slice joins (`multi-locate`, `multi-partial` with cross-plane early-exit & `0`-violation joint `k`-NN), `mine-boundary` JSONL bridge (`graphula-lookup.boundary/v1`), FFI exports, and Go/Python SDK wrappers.
+- **M3 (Done):** Linear CSV/JSON rule-table compiler (`compile-rules`), conditional 3D `(x, y) | z` critical slabs and exact `2D` projection (`cond3d-slice`, `cond3d-locate`, `cond3d-partial`), interactive `z`-slider offline HTML workbench (`export-cond3d-html`), FFI/WASM exports, Go/Python SDK wrappers, and `hack/acceptance/m3.sh`.
 
 ## 8. Risks and Mitigations
 
