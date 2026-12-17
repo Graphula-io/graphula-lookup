@@ -796,8 +796,9 @@
       try {
         const compiled = wasm.compileRules(csvText);
         const compiledStr = JSON.stringify(compiled);
+        const nextHandle = wasm.newIndex2d(compiledStr, presets.csv2d.recordsJsonl);
         wasm.freeIndex2d(state.handle2d);
-        state.handle2d = wasm.newIndex2d(compiledStr, presets.csv2d.recordsJsonl);
+        state.handle2d = nextHandle;
         state.atlas2d = compiled;
         state.atlas2dStr = compiledStr;
         const dom = compiled.domain;
