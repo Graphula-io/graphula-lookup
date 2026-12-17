@@ -6,11 +6,11 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, export_diff_html, export_explorer_html, mine_boundary, parse_json,
-    parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl, rat_to_string,
-    run_benchmark, Atlas2D, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions, JsonValue,
-    MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1,
-    LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    diff_atlases, export_cond3d_html, export_diff_html, export_explorer_html, mine_boundary,
+    parse_json, parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl,
+    rat_to_string, run_benchmark, Atlas2D, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
+    JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec,
+    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -24,6 +24,7 @@ fn usage() {
            graphula-lookup cond3d-slice --spec <cond3d.json> (--z <q> | --x <q> | --y <q>) [--out-atlas <atlas.json>] [--json]\n\
            graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--json]\n\
            graphula-lookup cond3d-partial --spec <cond3d.json> [--x <q>] [--y <q>] [--z <q>] [--json]\n\
+           graphula-lookup export-cond3d-html --spec <cond3d.json> [--records <records3d.jsonl>] [--steps N] --out <cond3d.html>\n\
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
@@ -1355,6 +1356,51 @@ fn cmd_cond3d_partial(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_export_cond3d_html(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut steps: usize = 21;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--steps" => {
+                let raw = next_arg(args, &mut i, "--steps")?;
+                steps = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --steps '{}'", raw))?;
+            }
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("export-cond3d-html requires --spec")?;
+    let dest = out_path.ok_or("export-cond3d-html requires --out")?;
+    let spec = load_cond3d_spec(&sp)?;
+    let records = match records_path {
+        Some(rp) => {
+            let raw =
+                fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    let html = export_cond3d_html(&spec, &records, steps).map_err(|e| e.to_string())?;
+    write_parent_dir(&dest)?;
+    fs::write(&dest, &html).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+    println!(
+        "exported offline cond3d explorer ({} bytes) -> {}",
+        html.len(),
+        dest
+    );
+    Ok(())
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -1525,6 +1571,7 @@ fn main() {
         "multi-partial" => cmd_multi_query(&args[2..], true),
         "mine-boundary" => cmd_mine_boundary(&args[2..]),
         "export-html" => cmd_export_html(&args[2..]),
+        "export-cond3d-html" => cmd_export_cond3d_html(&args[2..]),
         "stats" => cmd_stats(&args[2..]),
         "serve" => cmd_serve(&args[2..]),
         "bench" => cmd_bench(&args[2..]),

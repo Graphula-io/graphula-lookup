@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::atlas::{Atlas2D, PartialAxis};
+use crate::cond3d::{Cond3DSpec, Record3DInput};
 use crate::diff::{diff_atlases, evaluate_point_cliff, CliffBandWindow};
 use crate::error::LookupError;
 use crate::index::{RecordInput, RegimeIndex};
@@ -1317,6 +1318,447 @@ mod tests {
         }
         assert!(!html.contains("<img src=x"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        let stripped = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+        assert!(!stripped.contains("http://") && !stripped.contains("https://"));
+    }
+}
+
+/// Renders a standalone zero-dependency offline HTML+SVG conditional 3D `z`-slider explorer.
+pub fn export_cond3d_html(
+    spec: &Cond3DSpec,
+    records: &[Record3DInput],
+    n_steps: usize,
+) -> Result<String, LookupError> {
+    let bps = spec.critical_z_breakpoints()?;
+    let target_steps = n_steps.clamp(3, 48);
+    let tf = PlotTransform {
+        x_min: spec.min_x.to_f64(),
+        x_span: (spec.max_x.to_f64() - spec.min_x.to_f64()).abs().max(1e-12),
+        y_min: spec.min_y.to_f64(),
+        y_span: (spec.max_y.to_f64() - spec.min_y.to_f64()).abs().max(1e-12),
+    };
+
+    // Build ordered z stops combining critical breakpoints + slab midpoints + uniform stops.
+    let mut stop_map: BTreeMap<(i128, i128), (Rat, bool)> = BTreeMap::new();
+    fn push_stop(map: &mut BTreeMap<(i128, i128), (Rat, bool)>, r: Rat, is_crit: bool) {
+        map.entry((r.num, r.den))
+            .and_modify(|e| {
+                if is_crit {
+                    e.1 = true;
+                }
+            })
+            .or_insert((r, is_crit));
+    }
+    for &b in &bps {
+        push_stop(&mut stop_map, b, true);
+    }
+    let span_z = spec.max_z.checked_sub(spec.min_z)?;
+    if stop_map.len() < target_steps {
+        for s in 0..target_steps {
+            let frac = Rat::new(s as i128, (target_steps - 1) as i128)?;
+            let zv = spec.min_z.checked_add(span_z.checked_mul(frac)?)?;
+            push_stop(&mut stop_map, zv, false);
+        }
+    }
+    let mut stops: Vec<(Rat, bool)> = stop_map.into_values().collect();
+    stops.sort_by_key(|a| a.0);
+    if stops.len() > 48 {
+        let mut kept: Vec<(Rat, bool)> = stops.iter().copied().filter(|(_, c)| *c).collect();
+        if kept.len() > 48 {
+            kept.truncate(48);
+        }
+        stops = kept;
+    }
+
+    let mut verdict_colors: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    for v in std::iter::once(spec.default_verdict.as_str())
+        .chain(spec.rules.iter().map(|r| r.verdict.as_str()))
+    {
+        let palette = match v {
+            "healthy" | "allow" | "clear" => ("#10b981", "rgba(16, 185, 129, 0.24)"),
+            "throttle" | "review" | "warn" => ("#f59e0b", "rgba(245, 158, 11, 0.24)"),
+            "escalate" | "alert" => ("#3b82f6", "rgba(59, 130, 246, 0.24)"),
+            "shed" | "block" | "deny" | "crit" => ("#ef4444", "rgba(239, 68, 68, 0.28)"),
+            _ => {
+                let ci = verdict_colors.len() % VERDICT_PALETTE.len();
+                VERDICT_PALETTE[ci]
+            }
+        };
+        verdict_colors.entry(v.to_string()).or_insert(palette);
+    }
+
+    let mut j_slices = Vec::with_capacity(stops.len());
+    for (z_val, is_crit) in &stops {
+        let slice = spec.slice_at_z(*z_val)?;
+        let slab = spec
+            .z_slab_for(&bps, *z_val)
+            .unwrap_or((0, spec.min_z, spec.max_z));
+        let mut sm = BTreeMap::new();
+        sm.insert("z_str".to_string(), JsonValue::Str(rat_to_string(*z_val)));
+        sm.insert(
+            "z_f".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", z_val.to_f64())),
+        );
+        sm.insert("is_critical".to_string(), JsonValue::Bool(*is_crit));
+        sm.insert("slab_idx".to_string(), JsonValue::Int(slab.0 as i128));
+        sm.insert(
+            "slab_min".to_string(),
+            JsonValue::Str(rat_to_string(slab.1)),
+        );
+        sm.insert(
+            "slab_max".to_string(),
+            JsonValue::Str(rat_to_string(slab.2)),
+        );
+
+        let mut j_polys = Vec::with_capacity(slice.regimes.len());
+        for r in &slice.regimes {
+            let mut pm = BTreeMap::new();
+            pm.insert("verdict".to_string(), JsonValue::Str(r.verdict.clone()));
+            let pts: String = r
+                .vertices
+                .iter()
+                .map(|v| format!("{:.2},{:.2}", tf.sx(v[0].to_f64()), tf.sy(v[1].to_f64())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            pm.insert("points".to_string(), JsonValue::Str(pts));
+            j_polys.push(JsonValue::Object(pm));
+        }
+        sm.insert("polygons".to_string(), JsonValue::Array(j_polys));
+
+        let mut j_cliffs = Vec::with_capacity(slice.cliffs.len());
+        for c in &slice.cliffs {
+            let mut cm = BTreeMap::new();
+            cm.insert(
+                "x1".to_string(),
+                JsonValue::RawFloat(format!("{:.2}", tf.sx(c.p0f[0]))),
+            );
+            cm.insert(
+                "y1".to_string(),
+                JsonValue::RawFloat(format!("{:.2}", tf.sy(c.p0f[1]))),
+            );
+            cm.insert(
+                "x2".to_string(),
+                JsonValue::RawFloat(format!("{:.2}", tf.sx(c.p1f[0]))),
+            );
+            cm.insert(
+                "y2".to_string(),
+                JsonValue::RawFloat(format!("{:.2}", tf.sy(c.p1f[1]))),
+            );
+            cm.insert(
+                "label".to_string(),
+                JsonValue::Str(format!("{} / {}", c.left_verdict, c.right_verdict)),
+            );
+            j_cliffs.push(JsonValue::Object(cm));
+        }
+        sm.insert("cliffs".to_string(), JsonValue::Array(j_cliffs));
+        j_slices.push(JsonValue::Object(sm));
+    }
+
+    let mut j_records = Vec::new();
+    for rec in records {
+        let Some((_, verdict)) = spec.eval_point_exact(rec.x, rec.y, rec.z) else {
+            continue;
+        };
+        let mut rm = BTreeMap::new();
+        rm.insert("id".to_string(), JsonValue::Str(rec.id.clone()));
+        rm.insert("x_str".to_string(), JsonValue::Str(rat_to_string(rec.x)));
+        rm.insert("y_str".to_string(), JsonValue::Str(rat_to_string(rec.y)));
+        rm.insert("z_str".to_string(), JsonValue::Str(rat_to_string(rec.z)));
+        rm.insert(
+            "z_f".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", rec.z.to_f64())),
+        );
+        rm.insert(
+            "sx".to_string(),
+            JsonValue::RawFloat(format!("{:.2}", tf.sx(rec.x.to_f64()))),
+        );
+        rm.insert(
+            "sy".to_string(),
+            JsonValue::RawFloat(format!("{:.2}", tf.sy(rec.y.to_f64()))),
+        );
+        rm.insert("verdict".to_string(), JsonValue::Str(verdict.to_string()));
+        j_records.push(JsonValue::Object(rm));
+    }
+
+    let mut j_colors = BTreeMap::new();
+    for (v, (stroke, fill)) in &verdict_colors {
+        let mut cobj = BTreeMap::new();
+        cobj.insert("stroke".to_string(), JsonValue::Str((*stroke).to_string()));
+        cobj.insert("fill".to_string(), JsonValue::Str((*fill).to_string()));
+        j_colors.insert(v.clone(), JsonValue::Object(cobj));
+    }
+
+    let mut payload = BTreeMap::new();
+    payload.insert(
+        "graph_id".to_string(),
+        JsonValue::Str(spec.graph_id.clone()),
+    );
+    payload.insert("axis_x".to_string(), JsonValue::Str(spec.axis_x.clone()));
+    payload.insert("axis_y".to_string(), JsonValue::Str(spec.axis_y.clone()));
+    payload.insert("axis_z".to_string(), JsonValue::Str(spec.axis_z.clone()));
+    payload.insert(
+        "z_min_f".to_string(),
+        JsonValue::RawFloat(format!("{:.6}", spec.min_z.to_f64())),
+    );
+    payload.insert(
+        "z_max_f".to_string(),
+        JsonValue::RawFloat(format!("{:.6}", spec.max_z.to_f64())),
+    );
+    payload.insert("colors".to_string(), JsonValue::Object(j_colors));
+    payload.insert("slices".to_string(), JsonValue::Array(j_slices));
+    payload.insert("records".to_string(), JsonValue::Array(j_records));
+    let safe_json = escape_json_for_script(&JsonValue::Object(payload).to_json_string());
+
+    let mut grid_svg = String::new();
+    for ti in 0..=5usize {
+        let frac = (ti as f64) / 5.0;
+        let xv = tf.x_min + frac * tf.x_span;
+        let yv = tf.y_min + frac * tf.y_span;
+        let sx = tf.sx(xv);
+        let sy = tf.sy(yv);
+        let _ = writeln!(
+            grid_svg,
+            r##"<line x1="{sx:.2}" y1="{PAD_T:.2}" x2="{sx:.2}" y2="{:.2}" stroke="#1e293b" stroke-width="1"/>"##,
+            PAD_T + PLOT_H
+        );
+        let _ = writeln!(
+            grid_svg,
+            r##"<line x1="{PAD_L:.2}" y1="{sy:.2}" x2="{:.2}" y2="{sy:.2}" stroke="#1e293b" stroke-width="1"/>"##,
+            PAD_L + PLOT_W
+        );
+        let _ = writeln!(
+            grid_svg,
+            r##"<text x="{sx:.2}" y="{:.2}" text-anchor="middle" fill="#94a3b8" font-size="11">{xv:.0}</text>"##,
+            PAD_T + PLOT_H + 18.0
+        );
+        let _ = writeln!(
+            grid_svg,
+            r##"<text x="{:.2}" y="{:.2}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:.0}</text>"##,
+            PAD_L - 8.0,
+            sy + 4.0
+        );
+    }
+
+    let mut legend_html = String::new();
+    for (v, (stroke, fill)) in &verdict_colors {
+        let _ = write!(
+            legend_html,
+            r##"<span class="legend-chip"><span class="swatch" style="background:{};border-color:{}"></span>{}</span>"##,
+            fill,
+            stroke,
+            escape_html(v)
+        );
+    }
+
+    let max_idx = stops.len().saturating_sub(1);
+    let init_idx = max_idx / 2;
+    let max_dz_default = ((spec.max_z.to_f64() - spec.min_z.to_f64()).abs() * 0.2)
+        .max(1.0)
+        .round() as i64;
+
+    Ok(format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{title} — Conditional 3D Slice Workbench</title>
+<style>
+  body {{ margin: 0; padding: 20px; background: #020617; color: #e2e8f0; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  .wrap {{ max-width: 1180px; margin: 0 auto; display: grid; grid-template-columns: 1fr 340px; gap: 18px; }}
+  .header {{ grid-column: 1 / -1; background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 16px 20px; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 20px; }}
+  .sub {{ color: #94a3b8; font-size: 13px; }}
+  .controls {{ margin-top: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }}
+  input[type=range] {{ flex: 1; min-width: 240px; accent-color: #38bdf8; }}
+  button {{ background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12px; }}
+  button.active {{ background: #0284c7; border-color: #38bdf8; color: #fff; }}
+  .pills {{ margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+  .panel {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 14px; }}
+  .card {{ background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }}
+  .legend-chip {{ display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; font-size: 12px; }}
+  .swatch {{ width: 12px; height: 12px; border: 2px solid; border-radius: 3px; display: inline-block; }}
+  svg {{ width: 100%; height: auto; display: block; border-radius: 8px; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #38bdf8; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>Conditional 3D Slice Explorer — {title}</h1>
+    <div class="sub" id="summary-line"></div>
+    <div class="controls">
+      <button id="play-btn" type="button">Play</button>
+      <label class="mono">{az}: <span id="z-readout"></span></label>
+      <input id="z-slider" type="range" min="0" max="{max_idx}" value="{init_idx}"/>
+      <label class="mono">±d{az}: <input id="dz-input" type="number" min="0" step="1" value="{max_dz_default}" style="width:64px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px;"/></label>
+    </div>
+    <div class="pills" id="crit-pills"><span class="sub">Critical {az} breakpoints:</span></div>
+  </div>
+  <div class="panel">
+    <svg id="cond3d-svg" viewBox="0 0 {SVG_W:.0} {SVG_H:.0}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Conditional 3D 2D cross-section">
+      <defs><clipPath id="c3d-clip"><rect x="72" y="36" width="756" height="566"/></clipPath></defs>
+      <rect x="0" y="0" width="860" height="660" rx="12" fill="#0b1120"/>
+      <rect x="72" y="36" width="756" height="566" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+      <g id="layer-grid">{grid_svg}</g>
+      <g id="layer-polygons" clip-path="url(#c3d-clip)"></g>
+      <g id="layer-cliffs" clip-path="url(#c3d-clip)"></g>
+      <g id="layer-records" clip-path="url(#c3d-clip)"></g>
+      <text x="450" y="646" text-anchor="middle" fill="#cbd5e1" font-size="13">{ax}</text>
+      <text x="20" y="319" text-anchor="middle" fill="#cbd5e1" font-size="13" transform="rotate(-90 20 319)">{ay}</text>
+    </svg>
+  </div>
+  <div class="panel">
+    <div class="card"><strong>Verdicts</strong><div style="margin-top:8px">{legend_html}</div></div>
+    <div class="card"><strong>Active Slab</strong><div id="slab-info" style="margin-top:6px" class="mono"></div></div>
+    <div class="card"><strong>Selected Record</strong><div id="rec-info" style="margin-top:6px;color:#cbd5e1">Click any nearby dot on the map to inspect exact coordinates and distance to this {az} slice.</div></div>
+  </div>
+</div>
+<script type="application/json" id="cond3d-data">{safe_json}</script>
+<script>
+(function() {{
+  const data = JSON.parse(document.getElementById("cond3d-data").textContent);
+  const NS = document.getElementById("cond3d-svg").namespaceURI;
+  const slider = document.getElementById("z-slider");
+  const dzInput = document.getElementById("dz-input");
+  const playBtn = document.getElementById("play-btn");
+  const zReadout = document.getElementById("z-readout");
+  const summary = document.getElementById("summary-line");
+  const slabInfo = document.getElementById("slab-info");
+  const recInfo = document.getElementById("rec-info");
+  const polyLayer = document.getElementById("layer-polygons");
+  const cliffLayer = document.getElementById("layer-cliffs");
+  const recLayer = document.getElementById("layer-records");
+  const pillsWrap = document.getElementById("crit-pills");
+
+  const critButtons = [];
+  data.slices.forEach((s, idx) => {{
+    if (s.is_critical) {{
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = s.z_str;
+      btn.addEventListener("click", () => {{ slider.value = String(idx); render(idx); }});
+      critButtons.push({{ idx, btn }});
+      pillsWrap.appendChild(btn);
+    }}
+  }});
+
+  function clearNode(n) {{ while (n.firstChild) n.removeChild(n.firstChild); }}
+
+  function render(idx) {{
+    const s = data.slices[idx];
+    if (!s) return;
+    zReadout.textContent = s.z_str;
+    summary.textContent = "At " + data.axis_z + " = " + s.z_str + ", showing how " + data.axis_x + " and " + data.axis_y + " divide into exact convex regimes.";
+    slabInfo.textContent = "slab #" + s.slab_idx + ": [" + s.slab_min + ", " + s.slab_max + "]" + (s.is_critical ? " (critical breakpoint)" : "");
+    critButtons.forEach((c) => c.btn.classList.toggle("active", c.idx === idx));
+
+    clearNode(polyLayer);
+    s.polygons.forEach((p) => {{
+      const col = data.colors[p.verdict] || {{ stroke: "#94a3b8", fill: "rgba(148,163,184,0.2)" }};
+      const el = document.createElementNS(NS, "polygon");
+      el.setAttribute("points", p.points);
+      el.setAttribute("fill", col.fill);
+      el.setAttribute("stroke", col.stroke);
+      el.setAttribute("stroke-width", "1.2");
+      polyLayer.appendChild(el);
+    }});
+
+    clearNode(cliffLayer);
+    s.cliffs.forEach((c) => {{
+      const line = document.createElementNS(NS, "line");
+      line.setAttribute("x1", c.x1);
+      line.setAttribute("y1", c.y1);
+      line.setAttribute("x2", c.x2);
+      line.setAttribute("y2", c.y2);
+      line.setAttribute("stroke", "#f8fafc");
+      line.setAttribute("stroke-width", "2.2");
+      line.setAttribute("stroke-dasharray", "5 4");
+      cliffLayer.appendChild(line);
+    }});
+
+    clearNode(recLayer);
+    const dz = Math.max(0, Number(dzInput.value) || 0);
+    data.records.forEach((r) => {{
+      const diff = Math.abs(r.z_f - s.z_f);
+      if (diff > dz) return;
+      const col = (data.colors[r.verdict] || {{ stroke: "#e2e8f0" }}).stroke;
+      const c = document.createElementNS(NS, "circle");
+      c.setAttribute("cx", r.sx);
+      c.setAttribute("cy", r.sy);
+      c.setAttribute("r", diff < 1e-6 ? "6" : "4.5");
+      c.setAttribute("fill", col);
+      c.setAttribute("stroke", "#020617");
+      c.setAttribute("stroke-width", "1.4");
+      c.setAttribute("opacity", (1 - (dz > 0 ? (diff / dz) * 0.65 : 0)).toFixed(2));
+      c.style.cursor = "pointer";
+      c.addEventListener("click", () => {{
+        recInfo.textContent = r.id + " (" + r.verdict + ") — " + data.axis_x + "=" + r.x_str + ", " + data.axis_y + "=" + r.y_str + ", " + data.axis_z + "=" + r.z_str + " (|dz|=" + diff.toFixed(2) + ")";
+      }});
+      recLayer.appendChild(c);
+    }});
+  }}
+
+  slider.addEventListener("input", () => render(Number(slider.value)));
+  dzInput.addEventListener("input", () => render(Number(slider.value)));
+
+  let timer = null;
+  playBtn.addEventListener("click", () => {{
+    if (timer) {{
+      clearInterval(timer);
+      timer = null;
+      playBtn.textContent = "Play";
+      return;
+    }}
+    playBtn.textContent = "Pause";
+    timer = setInterval(() => {{
+      const next = (Number(slider.value) + 1) % data.slices.length;
+      slider.value = String(next);
+      render(next);
+    }}, 450);
+  }});
+
+  render(Number(slider.value));
+}})();
+</script>
+</body>
+</html>
+"##,
+        title = escape_html(&spec.graph_id),
+        ax = escape_html(&spec.axis_x),
+        ay = escape_html(&spec.axis_y),
+        az = escape_html(&spec.axis_z),
+    ))
+}
+
+#[cfg(test)]
+mod cond3d_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cond3d_html_renders_slider_and_escapes_xss() {
+        let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.pop();
+        p.push("fixtures");
+        p.push("fleet-3d-policy.json");
+        let mut spec = Cond3DSpec::from_json_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        spec.graph_id = "<script>alert(1)</script>".to_string();
+        let records = vec![Record3DInput {
+            id: "<img src=x>".to_string(),
+            x: Rat::from_int(20),
+            y: Rat::from_int(20),
+            z: Rat::from_int(45),
+            tags: vec![],
+        }];
+        let html = export_cond3d_html(&spec, &records, 11).unwrap();
+        assert!(html.contains(r#"<input id="z-slider" type="range""#));
+        assert!(html.contains(r#"id="cond3d-svg""#));
+        assert!(html.contains(r#"id="cond3d-data""#));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         let stripped = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
         assert!(!stripped.contains("http://") && !stripped.contains("https://"));
     }

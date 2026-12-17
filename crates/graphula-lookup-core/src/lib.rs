@@ -20,7 +20,7 @@ pub use cond3d::{
 };
 pub use diff::{diff_atlases, AtlasDiffReport, FlippedRecord, FragileRecord};
 pub use error::LookupError;
-pub use explorer::{export_diff_html, export_explorer_html, ExplorerOptions};
+pub use explorer::{export_cond3d_html, export_diff_html, export_explorer_html, ExplorerOptions};
 pub use index::{
     parse_records_jsonl, run_benchmark, BenchReport, CliffBandHit, CliffBandReport,
     CliffThresholdOut, CounterfactualReport, LocateReport, NeighborMatch, PartialIntervalOut,
