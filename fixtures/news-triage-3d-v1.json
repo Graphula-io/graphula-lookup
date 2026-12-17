@@ -1,0 +1,36 @@
+{
+  "schema": "graphula-lookup.cond3d/v1",
+  "graph_id": "news-triage-3d-v1",
+  "output": "verdict",
+  "axis_x": { "name": "source_trust", "min": "0", "max": "100" },
+  "axis_y": { "name": "velocity", "min": "0", "max": "100" },
+  "axis_z": { "name": "age_hours", "min": "0", "max": "72" },
+  "default": "suppress",
+  "rules": [
+    {
+      "id": "hard_untrusted",
+      "verdict": "suppress",
+      "when": "source_trust <= 20"
+    },
+    {
+      "id": "hard_stale_archive",
+      "verdict": "archive_only",
+      "when": "age_hours >= 60"
+    },
+    {
+      "id": "breaking_publish",
+      "verdict": "auto_publish",
+      "when": "2*source_trust + velocity - age_hours >= 175"
+    },
+    {
+      "id": "editorial_queue",
+      "verdict": "editor_review",
+      "when": "source_trust + 2*velocity - age_hours >= 115"
+    },
+    {
+      "id": "baseline_archive",
+      "verdict": "archive_only",
+      "when": "source_trust + velocity >= 60"
+    }
+  ]
+}
