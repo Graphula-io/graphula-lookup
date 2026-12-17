@@ -19,6 +19,11 @@
       "id": "M3",
       "status": "done",
       "gate": "hack/acceptance/m3.sh"
+    },
+    {
+      "id": "M4",
+      "status": "done",
+      "gate": "hack/acceptance/m4.sh"
     }
   ]
 }

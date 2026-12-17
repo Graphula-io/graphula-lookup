@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M3-done
-updated: 2026-12-16
-updated_by: M3 linear rule-table compiler, exact conditional 3D (x, y) | z slabs with cross-axis early-exit, and offline z-slider HTML workbench verified locally
+current_phase: M4-done
+updated: 2026-12-17
+updated_by: M4 production checked-i128 3D CSR grid k-NN, 3D rollout diff, certified 3D counterfactual, serve --cond3d, stateful FFI/SDKs, and 581k UCI Forest Covertype real-world benchmark verified locally
 
 phases:
   - id: M0
@@ -38,6 +38,14 @@ phases:
       - id: M3.1
         title: Linear CSV/JSON rule-table compiler, conditional 3D (x, y) | z slabs with partial early-exit, z-slider HTML workbench, and FFI/WASM/Go/Python wrappers
         status: done
+  - id: M4
+    title: Production Conditional 3D engine and real-world 581k UCI Forest Covertype benchmark
+    status: done
+    completed: 2026-12-17
+    subphases:
+      - id: M4.1
+        title: Fast i128 3D classifier + CSR spatial k-NN, cond3d-diff/counterfactual/bench/serve, stateful FFI/WASM/Go/Python SDKs, and 581k covtype benchmark vs DuckDB, SQLite, and cKDTree
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -48,3 +56,4 @@ phases:
 | `M1` | C ABI, wasm32 target, and offline HTML regime/cliff explorer | `done` | `hack/acceptance/m1.sh` |
 | `M2` | Multi-atlas N-D slice joins and graphula-ml boundary mining bridge | `done` | `hack/acceptance/m2.sh` |
 | `M3` | Conditional 3D slabs, zero-friction rule-table compiler, and offline z-slider explorer | `done` | `hack/acceptance/m3.sh` |
+| `M4` | Production Conditional 3D engine and real-world 581k UCI Forest Covertype benchmark | `done` | `hack/acceptance/m4.sh` |
