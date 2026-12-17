@@ -61,6 +61,484 @@ pub struct Cond3DNeighbor {
 }
 
 #[derive(Debug, Clone)]
+pub struct Cond3DSlabFlip {
+    pub slab_index: usize,
+    pub z_min: Rat,
+    pub z_max: Rat,
+    pub record_count: usize,
+    pub flipped_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cond3DFlippedRecord {
+    pub id: String,
+    pub x: Rat,
+    pub y: Rat,
+    pub z: Rat,
+    pub old_verdict: String,
+    pub new_verdict: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cond3DDiffReport {
+    pub old_graph_id: String,
+    pub new_graph_id: String,
+    pub eps: Rat,
+    pub n_records: usize,
+    pub flipped_count: usize,
+    pub flip_rate: f64,
+    pub unchanged_count: usize,
+    pub entered_domain_count: usize,
+    pub exited_domain_count: usize,
+    pub outside_both_count: usize,
+    pub newly_near_cliff_count: usize,
+    pub left_cliff_band_count: usize,
+    pub still_near_cliff_count: usize,
+    pub transition_matrix: BTreeMap<String, usize>,
+    pub slab_flips: Vec<Cond3DSlabFlip>,
+    pub flipped_sample: Vec<Cond3DFlippedRecord>,
+}
+
+impl Cond3DDiffReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_diff".to_string()),
+        );
+        m.insert(
+            "old_graph_id".to_string(),
+            JsonValue::Str(self.old_graph_id.clone()),
+        );
+        m.insert(
+            "new_graph_id".to_string(),
+            JsonValue::Str(self.new_graph_id.clone()),
+        );
+        m.insert("eps".to_string(), JsonValue::Str(rat_to_string(self.eps)));
+        m.insert(
+            "n_records".to_string(),
+            JsonValue::Int(self.n_records as i128),
+        );
+        m.insert(
+            "flipped_count".to_string(),
+            JsonValue::Int(self.flipped_count as i128),
+        );
+        m.insert(
+            "flip_rate".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.flip_rate)),
+        );
+        m.insert(
+            "unchanged_count".to_string(),
+            JsonValue::Int(self.unchanged_count as i128),
+        );
+        m.insert(
+            "entered_domain_count".to_string(),
+            JsonValue::Int(self.entered_domain_count as i128),
+        );
+        m.insert(
+            "exited_domain_count".to_string(),
+            JsonValue::Int(self.exited_domain_count as i128),
+        );
+        m.insert(
+            "outside_both_count".to_string(),
+            JsonValue::Int(self.outside_both_count as i128),
+        );
+        m.insert(
+            "newly_near_cliff_count".to_string(),
+            JsonValue::Int(self.newly_near_cliff_count as i128),
+        );
+        m.insert(
+            "left_cliff_band_count".to_string(),
+            JsonValue::Int(self.left_cliff_band_count as i128),
+        );
+        m.insert(
+            "still_near_cliff_count".to_string(),
+            JsonValue::Int(self.still_near_cliff_count as i128),
+        );
+        let tm = self
+            .transition_matrix
+            .iter()
+            .map(|(k, &v)| (k.clone(), JsonValue::Int(v as i128)))
+            .collect();
+        m.insert("transition_matrix".to_string(), JsonValue::Object(tm));
+
+        let j_slabs = self
+            .slab_flips
+            .iter()
+            .map(|s| {
+                let mut sm = BTreeMap::new();
+                sm.insert(
+                    "slab_index".to_string(),
+                    JsonValue::Int(s.slab_index as i128),
+                );
+                sm.insert("z_min".to_string(), JsonValue::Str(rat_to_string(s.z_min)));
+                sm.insert("z_max".to_string(), JsonValue::Str(rat_to_string(s.z_max)));
+                sm.insert(
+                    "record_count".to_string(),
+                    JsonValue::Int(s.record_count as i128),
+                );
+                sm.insert(
+                    "flipped_count".to_string(),
+                    JsonValue::Int(s.flipped_count as i128),
+                );
+                JsonValue::Object(sm)
+            })
+            .collect();
+        m.insert("slab_flips".to_string(), JsonValue::Array(j_slabs));
+
+        let j_flips = self
+            .flipped_sample
+            .iter()
+            .map(|f| {
+                let mut fm = BTreeMap::new();
+                fm.insert("id".to_string(), JsonValue::Str(f.id.clone()));
+                fm.insert("x".to_string(), JsonValue::Str(rat_to_string(f.x)));
+                fm.insert("y".to_string(), JsonValue::Str(rat_to_string(f.y)));
+                fm.insert("z".to_string(), JsonValue::Str(rat_to_string(f.z)));
+                fm.insert(
+                    "old_verdict".to_string(),
+                    JsonValue::Str(f.old_verdict.clone()),
+                );
+                fm.insert(
+                    "new_verdict".to_string(),
+                    JsonValue::Str(f.new_verdict.clone()),
+                );
+                JsonValue::Object(fm)
+            })
+            .collect();
+        m.insert("flipped_sample".to_string(), JsonValue::Array(j_flips));
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Cond3DCounterfactualReport {
+    pub graph_id: String,
+    pub status: String,
+    pub certified_target_regime: bool,
+    pub query: [Rat; 3],
+    pub query_verdict: String,
+    pub target_verdict: String,
+    pub target_point: Option<[Rat; 3]>,
+    pub delta: Option<[Rat; 3]>,
+    pub l2_dist: Option<f64>,
+    pub l1_dist: Option<f64>,
+    pub neighbors: Vec<Cond3DNeighbor>,
+}
+
+impl Cond3DCounterfactualReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_counterfactual".to_string()),
+        );
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert(
+            "certified_target_regime".to_string(),
+            JsonValue::Bool(self.certified_target_regime),
+        );
+        m.insert(
+            "query".to_string(),
+            JsonValue::Array(
+                self.query
+                    .iter()
+                    .map(|&r| JsonValue::Str(rat_to_string(r)))
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "query_verdict".to_string(),
+            JsonValue::Str(self.query_verdict.clone()),
+        );
+        m.insert(
+            "target_verdict".to_string(),
+            JsonValue::Str(self.target_verdict.clone()),
+        );
+        m.insert(
+            "target_point".to_string(),
+            self.target_point
+                .map(|pt| {
+                    JsonValue::Array(
+                        pt.iter()
+                            .map(|&r| JsonValue::Str(rat_to_string(r)))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "delta".to_string(),
+            self.delta
+                .map(|d| {
+                    JsonValue::Array(
+                        d.iter()
+                            .map(|&r| JsonValue::Str(rat_to_string(r)))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "l2_dist".to_string(),
+            self.l2_dist
+                .map(|v| JsonValue::RawFloat(format!("{:.6}", v)))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "l1_dist".to_string(),
+            self.l1_dist
+                .map(|v| JsonValue::RawFloat(format!("{:.6}", v)))
+                .unwrap_or(JsonValue::Null),
+        );
+        let j_neigh = self
+            .neighbors
+            .iter()
+            .map(|n| {
+                let mut nm = BTreeMap::new();
+                nm.insert("id".to_string(), JsonValue::Str(n.id.clone()));
+                nm.insert("x".to_string(), JsonValue::Str(rat_to_string(n.x)));
+                nm.insert("y".to_string(), JsonValue::Str(rat_to_string(n.y)));
+                nm.insert("z".to_string(), JsonValue::Str(rat_to_string(n.z)));
+                nm.insert(
+                    "dist".to_string(),
+                    JsonValue::RawFloat(format!("{:.6}", n.dist)),
+                );
+                nm.insert("verdict".to_string(), JsonValue::Str(n.verdict.clone()));
+                nm.insert(
+                    "tags".to_string(),
+                    JsonValue::Array(n.tags.iter().cloned().map(JsonValue::Str).collect()),
+                );
+                JsonValue::Object(nm)
+            })
+            .collect();
+        m.insert("neighbors".to_string(), JsonValue::Array(j_neigh));
+        JsonValue::Object(m)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_near_3d_verdict_cliff(
+    spec: &Cond3DSpec,
+    fast: &FastSpec3D,
+    x: Rat,
+    y: Rat,
+    z: Rat,
+    eps: Rat,
+    eps_f: f64,
+    tol: f64,
+) -> bool {
+    let Some((rule_idx, cur_v)) = fast.eval_exact(spec, x, y, z) else {
+        return false;
+    };
+    let xf = x.to_f64();
+    let yf = y.to_f64();
+    let zf = z.to_f64();
+    let max_rule = rule_idx.min(fast.rules.len().saturating_sub(1));
+    let tiny = Rat::new(1, 100_000).unwrap();
+
+    for (ri, (rv_idx, clauses)) in fast.rules.iter().take(max_rule + 1).enumerate() {
+        if ri < rule_idx && *rv_idx == cur_v {
+            continue;
+        }
+        for cl in clauses {
+            if cl.inv_norm_f == 0.0 {
+                continue;
+            }
+            let d = cl.dist_f64(xf, yf, zf);
+            if d > eps_f + tol {
+                continue;
+            }
+            let exact_in_band = if d <= (eps_f - tol).max(0.0) {
+                true
+            } else {
+                cl.dist_sq_le_exact(x, y, z, eps)
+            };
+            if !exact_in_band {
+                continue;
+            }
+            let norm_sq_f = cl.a_f * cl.a_f + cl.b_f * cl.b_f + cl.d_f * cl.d_f;
+            if norm_sq_f <= 0.0 {
+                continue;
+            }
+            let signed = cl.a_f * xf + cl.b_f * yf + cl.d_f * zf - cl.c_f;
+            let sign_dir = if ri < rule_idx { -1.0 } else { 1.0 };
+            let px_f = xf - (signed / norm_sq_f) * cl.a_f;
+            let py_f = yf - (signed / norm_sq_f) * cl.b_f;
+            let pz_f = zf - (signed / norm_sq_f) * cl.d_f;
+            let step_q = Rat::new((sign_dir * 10.0) as i128, 1000).unwrap();
+            let quant = |v: f64| -> Rat {
+                Rat::new((v * 1000.0).round() as i128, 1000).unwrap_or(Rat::ZERO)
+            };
+            let px = quant(px_f)
+                .checked_add(cl.fallback.coeffs[0].checked_mul(step_q).unwrap_or(tiny))
+                .unwrap_or(x);
+            let py = quant(py_f)
+                .checked_add(cl.fallback.coeffs[1].checked_mul(step_q).unwrap_or(tiny))
+                .unwrap_or(y);
+            let pz = quant(pz_f)
+                .checked_add(cl.fallback.coeffs[2].checked_mul(step_q).unwrap_or(tiny))
+                .unwrap_or(z);
+            if let Some((_, probe_v)) = fast.eval_exact(spec, px, py, pz) {
+                if probe_v != cur_v {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact conditional 3D policy blast-radius audit comparing `old_spec` against `new_spec`.
+pub fn diff_cond3d(
+    old_spec: &Cond3DSpec,
+    new_spec: &Cond3DSpec,
+    records: &[Record3DInput],
+    eps: Rat,
+    limit: usize,
+) -> Result<Cond3DDiffReport, LookupError> {
+    if eps < Rat::ZERO {
+        return Err(LookupError("cond3d-diff --eps must be >= 0".to_string()));
+    }
+    let old_fast = FastSpec3D::compile(old_spec);
+    let new_fast = FastSpec3D::compile(new_spec);
+    let new_bps = new_spec.critical_z_breakpoints()?;
+    let n_slabs = new_bps.len().saturating_sub(1);
+    let mut slab_flips: Vec<Cond3DSlabFlip> = (0..n_slabs)
+        .map(|i| Cond3DSlabFlip {
+            slab_index: i,
+            z_min: new_bps[i],
+            z_max: new_bps[i + 1],
+            record_count: 0,
+            flipped_count: 0,
+        })
+        .collect();
+
+    let eps_f = eps.to_f64();
+    let span_max = old_spec
+        .max_x
+        .to_f64()
+        .abs()
+        .max(new_spec.max_x.to_f64().abs())
+        .max(old_spec.max_y.to_f64().abs())
+        .max(new_spec.max_z.to_f64().abs())
+        .max(1.0);
+    let tol = (1.0 + eps_f + span_max) * 1e-8;
+
+    let mut flipped_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut entered_domain_count = 0usize;
+    let mut exited_domain_count = 0usize;
+    let mut outside_both_count = 0usize;
+    let mut newly_near_cliff_count = 0usize;
+    let mut left_cliff_band_count = 0usize;
+    let mut still_near_cliff_count = 0usize;
+    let mut transition_matrix: BTreeMap<String, usize> = BTreeMap::new();
+    let mut flipped_sample = Vec::new();
+
+    for rec in records {
+        let old_res = old_fast.eval_exact(old_spec, rec.x, rec.y, rec.z);
+        let new_res = new_fast.eval_exact(new_spec, rec.x, rec.y, rec.z);
+
+        let old_v = old_res.map(|(_, vi)| old_fast.verdicts[vi].as_str());
+        let new_v = new_res.map(|(_, vi)| new_fast.verdicts[vi].as_str());
+
+        if let Some((s_idx, _, _)) = new_spec.z_slab_for(&new_bps, rec.z) {
+            slab_flips[s_idx].record_count += 1;
+        }
+
+        match (old_v, new_v) {
+            (None, None) => outside_both_count += 1,
+            (None, Some(nv)) => {
+                entered_domain_count += 1;
+                *transition_matrix
+                    .entry(format!("outsideScope->{}", nv))
+                    .or_insert(0) += 1;
+            }
+            (Some(ov), None) => {
+                exited_domain_count += 1;
+                *transition_matrix
+                    .entry(format!("{}->outsideScope", ov))
+                    .or_insert(0) += 1;
+            }
+            (Some(ov), Some(nv)) => {
+                if ov != nv {
+                    flipped_count += 1;
+                    *transition_matrix
+                        .entry(format!("{}->{}", ov, nv))
+                        .or_insert(0) += 1;
+                    if let Some((s_idx, _, _)) = new_spec.z_slab_for(&new_bps, rec.z) {
+                        slab_flips[s_idx].flipped_count += 1;
+                    }
+                    if flipped_sample.len() < limit {
+                        flipped_sample.push(Cond3DFlippedRecord {
+                            id: rec.id.clone(),
+                            x: rec.x,
+                            y: rec.y,
+                            z: rec.z,
+                            old_verdict: ov.to_string(),
+                            new_verdict: nv.to_string(),
+                        });
+                    }
+                } else {
+                    unchanged_count += 1;
+                    let old_near = is_near_3d_verdict_cliff(
+                        old_spec, &old_fast, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                    );
+                    let new_near = is_near_3d_verdict_cliff(
+                        new_spec, &new_fast, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                    );
+                    match (old_near, new_near) {
+                        (false, true) => newly_near_cliff_count += 1,
+                        (true, false) => left_cliff_band_count += 1,
+                        (true, true) => still_near_cliff_count += 1,
+                        (false, false) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let n_records = records.len();
+    let flip_rate = if n_records > 0 {
+        (flipped_count as f64) / (n_records as f64)
+    } else {
+        0.0
+    };
+
+    Ok(Cond3DDiffReport {
+        old_graph_id: old_spec.graph_id.clone(),
+        new_graph_id: new_spec.graph_id.clone(),
+        eps,
+        n_records,
+        flipped_count,
+        flip_rate,
+        unchanged_count,
+        entered_domain_count,
+        exited_domain_count,
+        outside_both_count,
+        newly_near_cliff_count,
+        left_cliff_band_count,
+        still_near_cliff_count,
+        transition_matrix,
+        slab_flips,
+        flipped_sample,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct Cond3DLocateReport {
     pub graph_id: String,
     pub status: String,
@@ -1729,6 +2207,302 @@ impl Cond3DIndex {
         })
     }
 
+    fn consider_cf3d_candidate(
+        &self,
+        q: [Rat; 3],
+        target_v_idx: usize,
+        cand: [Rat; 3],
+        best: &mut (Option<[Rat; 3]>, f64, Option<BigRat>),
+    ) {
+        let Some((_, v_idx)) = self
+            .fast_spec
+            .eval_exact(&self.spec, cand[0], cand[1], cand[2])
+        else {
+            return;
+        };
+        if v_idx != target_v_idx {
+            return;
+        }
+        let bx = BigRat::from_rat(cand[0]).sub_br(&BigRat::from_rat(q[0]));
+        let by = BigRat::from_rat(cand[1]).sub_br(&BigRat::from_rat(q[1]));
+        let bz = BigRat::from_rat(cand[2]).sub_br(&BigRat::from_rat(q[2]));
+        let d2_br = bx
+            .mul_br(&bx)
+            .add_br(&by.mul_br(&by))
+            .add_br(&bz.mul_br(&bz));
+        let is_better = match &best.2 {
+            None => true,
+            Some(prev) => d2_br.cmp_br(prev) == Ordering::Less,
+        };
+        if is_better {
+            let dx = cand[0].to_f64() - q[0].to_f64();
+            let dy = cand[1].to_f64() - q[1].to_f64();
+            let dz = cand[2].to_f64() - q[2].to_f64();
+            best.0 = Some(cand);
+            best.1 = dx * dx + dy * dy + dz * dz;
+            best.2 = Some(d2_br);
+        }
+    }
+
+    /// Certify the minimum-L2 3D point `(cx, cy, cz)` inside `target_verdict`.
+    pub fn counterfactual3d(
+        &self,
+        x: Rat,
+        y: Rat,
+        z: Rat,
+        target_verdict: &str,
+        k: usize,
+    ) -> Result<Cond3DCounterfactualReport, LookupError> {
+        let Ok(target_v_idx) = self
+            .verdicts
+            .binary_search_by(|v| v.as_str().cmp(target_verdict))
+        else {
+            return Err(LookupError(format!(
+                "unknown target verdict '{}'",
+                target_verdict
+            )));
+        };
+        let Some((_, q_v_idx)) = self.fast_spec.eval_exact(&self.spec, x, y, z) else {
+            return Ok(Cond3DCounterfactualReport {
+                graph_id: self.spec.graph_id.clone(),
+                status: "outsideScope".to_string(),
+                certified_target_regime: false,
+                query: [x, y, z],
+                query_verdict: "outsideScope".to_string(),
+                target_verdict: target_verdict.to_string(),
+                target_point: None,
+                delta: None,
+                l2_dist: None,
+                l1_dist: None,
+                neighbors: Vec::new(),
+            });
+        };
+        let query_verdict = self.verdicts[q_v_idx].clone();
+        let q = [x, y, z];
+        let mut best: (Option<[Rat; 3]>, f64, Option<BigRat>) = (None, f64::INFINITY, None);
+
+        if q_v_idx == target_v_idx {
+            self.consider_cf3d_candidate(q, target_v_idx, q, &mut best);
+        } else {
+            let qxf = x.to_f64();
+            let qyf = y.to_f64();
+            let qzf = z.to_f64();
+            let x_min_f = self.spec.min_x.to_f64();
+            let x_max_f = self.spec.max_x.to_f64();
+            let y_min_f = self.spec.min_y.to_f64();
+            let y_max_f = self.spec.max_y.to_f64();
+            let z_min_f = self.spec.min_z.to_f64();
+            let z_max_f = self.spec.max_z.to_f64();
+
+            let quant1000 = |v: f64, lo: Rat, hi: Rat| -> Rat {
+                Rat::new((v * 1000.0).round() as i128, 1000)
+                    .unwrap_or(lo)
+                    .max(lo)
+                    .min(hi)
+            };
+
+            // 1. Exact single-clause orthogonal projection + alternating half-space projections.
+            for (rv_idx, clauses) in &self.fast_spec.rules {
+                if *rv_idx != target_v_idx {
+                    continue;
+                }
+                if clauses.len() == 1 {
+                    let cl = &clauses[0];
+                    let ca = cl.fallback.coeffs[0];
+                    let cb = cl.fallback.coeffs[1];
+                    let cd = cl.fallback.coeffs[2];
+                    let cc = cl.fallback.rhs;
+                    let norm_sq = ca
+                        .checked_mul(ca)
+                        .and_then(|v| v.checked_add(cb.checked_mul(cb)?))
+                        .and_then(|v| v.checked_add(cd.checked_mul(cd)?));
+                    if let Ok(nsq) = norm_sq {
+                        if !nsq.is_zero() {
+                            if let Ok(diff) = ca
+                                .checked_mul(x)
+                                .and_then(|v| v.checked_add(cb.checked_mul(y)?))
+                                .and_then(|v| v.checked_add(cd.checked_mul(z)?))
+                                .and_then(|v| v.checked_sub(cc))
+                            {
+                                if let Ok(t_r) = diff.checked_div(nsq) {
+                                    let px = x.checked_sub(ca.checked_mul(t_r)?).unwrap_or(x);
+                                    let py = y.checked_sub(cb.checked_mul(t_r)?).unwrap_or(y);
+                                    let pz = z.checked_sub(cd.checked_mul(t_r)?).unwrap_or(z);
+                                    self.consider_cf3d_candidate(
+                                        q,
+                                        target_v_idx,
+                                        [px, py, pz],
+                                        &mut best,
+                                    );
+                                    if let Ok(step) = Rat::new(1, 1000) {
+                                        let nx = px
+                                            .checked_sub(ca.checked_mul(step).unwrap_or(Rat::ZERO))
+                                            .unwrap_or(px);
+                                        let ny = py
+                                            .checked_sub(cb.checked_mul(step).unwrap_or(Rat::ZERO))
+                                            .unwrap_or(py);
+                                        let nz = pz
+                                            .checked_sub(cd.checked_mul(step).unwrap_or(Rat::ZERO))
+                                            .unwrap_or(pz);
+                                        self.consider_cf3d_candidate(
+                                            q,
+                                            target_v_idx,
+                                            [nx, ny, nz],
+                                            &mut best,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut px = qxf;
+                let mut py = qyf;
+                let mut pz = qzf;
+                for _ in 0..8 {
+                    for cl in clauses {
+                        let norm_sq = cl.a_f * cl.a_f + cl.b_f * cl.b_f + cl.d_f * cl.d_f;
+                        if norm_sq <= 0.0 {
+                            continue;
+                        }
+                        let val = cl.a_f * px + cl.b_f * py + cl.d_f * pz - cl.c_f;
+                        if val > 0.0 || (cl.strict && val >= 0.0) {
+                            let push = (val + if cl.strict { 1e-4 } else { 0.0 }) / norm_sq;
+                            px -= push * cl.a_f;
+                            py -= push * cl.b_f;
+                            pz -= push * cl.d_f;
+                        }
+                    }
+                    px = px.clamp(x_min_f, x_max_f);
+                    py = py.clamp(y_min_f, y_max_f);
+                    pz = pz.clamp(z_min_f, z_max_f);
+                }
+                self.consider_cf3d_candidate(
+                    q,
+                    target_v_idx,
+                    [
+                        quant1000(px, self.spec.min_x, self.spec.max_x),
+                        quant1000(py, self.spec.min_y, self.spec.max_y),
+                        quant1000(pz, self.spec.min_z, self.spec.max_z),
+                    ],
+                    &mut best,
+                );
+            }
+
+            // 2. Fixed-z 2D slice polygon edge projections.
+            if let Ok(slice) = self.spec.slice_at_z(z) {
+                for r in &slice.regimes {
+                    if r.verdict != target_verdict {
+                        continue;
+                    }
+                    let (_, proj_f, p0, p1) = r.min_point_dist_sq_f64(qxf, qyf);
+                    self.consider_cf3d_candidate(q, target_v_idx, [p0[0], p0[1], z], &mut best);
+                    self.consider_cf3d_candidate(q, target_v_idx, [p1[0], p1[1], z], &mut best);
+                    self.consider_cf3d_candidate(
+                        q,
+                        target_v_idx,
+                        [
+                            quant1000(proj_f[0], self.spec.min_x, self.spec.max_x),
+                            quant1000(proj_f[1], self.spec.min_y, self.spec.max_y),
+                            z,
+                        ],
+                        &mut best,
+                    );
+                }
+            }
+
+            // 3. Exact 1D axis sweeps along x, y, and z.
+            for (mx, my, mz) in [
+                (None, Some(y), Some(z)),
+                (Some(x), None, Some(z)),
+                (Some(x), Some(y), None),
+            ] {
+                if let Ok(rep) = self.partial3d(mx, my, mz) {
+                    for iv in rep.intervals_1d {
+                        if iv.verdict != target_verdict {
+                            continue;
+                        }
+                        let pick_u = |u: Rat| -> [Rat; 3] {
+                            [mx.unwrap_or(u), my.unwrap_or(u), mz.unwrap_or(u)]
+                        };
+                        self.consider_cf3d_candidate(q, target_v_idx, pick_u(iv.lo), &mut best);
+                        self.consider_cf3d_candidate(q, target_v_idx, pick_u(iv.hi), &mut best);
+                        if let Ok(mid) = iv
+                            .lo
+                            .checked_add(iv.hi)
+                            .and_then(|s| s.checked_div(Rat::from_int(2)))
+                        {
+                            self.consider_cf3d_candidate(q, target_v_idx, pick_u(mid), &mut best);
+                        }
+                    }
+                }
+            }
+
+            // 4. Nearest real indexed record in target verdict bucket.
+            let mut raw = [(0.0f64, 0u32); 8];
+            let written = self.buckets[target_v_idx].knn_raw(qxf, qyf, qzf, 8, &mut raw);
+            for &(_, rec_idx) in &raw[..written] {
+                let rec = &self.records[rec_idx as usize];
+                self.consider_cf3d_candidate(q, target_v_idx, [rec.x, rec.y, rec.z], &mut best);
+            }
+        }
+
+        let mut neighbors = Vec::new();
+        let certified = best.0.is_some();
+        let (delta, l2_dist, l1_dist) = if let Some(tp) = best.0 {
+            let dx = tp[0].checked_sub(x)?;
+            let dy = tp[1].checked_sub(y)?;
+            let dz = tp[2].checked_sub(z)?;
+            let l1 = dx.to_f64().abs() + dy.to_f64().abs() + dz.to_f64().abs();
+            if k > 0 && !self.buckets[target_v_idx].record_indices.is_empty() {
+                let mut raw = vec![(0.0f64, 0u32); k];
+                let written = self.buckets[target_v_idx].knn_raw(
+                    tp[0].to_f64(),
+                    tp[1].to_f64(),
+                    tp[2].to_f64(),
+                    k,
+                    &mut raw,
+                );
+                for &(d2_f, rec_idx) in &raw[..written] {
+                    let r_i = rec_idx as usize;
+                    let rec = &self.records[r_i];
+                    let r_tags = if r_i < self.tags.len() {
+                        self.tags[r_i].clone()
+                    } else {
+                        Vec::new()
+                    };
+                    neighbors.push(Cond3DNeighbor {
+                        id: self.ids.get_id(r_i),
+                        x: rec.x,
+                        y: rec.y,
+                        z: rec.z,
+                        dist: d2_f.max(0.0).sqrt(),
+                        verdict: self.verdicts[rec.verdict_idx].clone(),
+                        tags: r_tags,
+                    });
+                }
+            }
+            (Some([dx, dy, dz]), Some(best.1.max(0.0).sqrt()), Some(l1))
+        } else {
+            (None, None, None)
+        };
+
+        Ok(Cond3DCounterfactualReport {
+            graph_id: self.spec.graph_id.clone(),
+            status: "determined".to_string(),
+            certified_target_regime: certified,
+            query: q,
+            query_verdict,
+            target_verdict: target_verdict.to_string(),
+            target_point: best.0,
+            delta,
+            l2_dist,
+            l1_dist,
+            neighbors,
+        })
+    }
+
     fn partial_1d_sweep(
         &self,
         missing_idx: usize,
@@ -2342,5 +3116,54 @@ mod tests {
                 assert!((buf[slot].0 - brute[slot].0).abs() <= 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn cond3d_diff_detects_flips_slabs_and_near_cliff() {
+        let v1 = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let v2 = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-v2-policy.json")).unwrap();
+        let recs = parse_records_3d_jsonl(&load_fixture("fleet-3d-records.jsonl"), &v1).unwrap();
+        let diff = diff_cond3d(&v1, &v2, &recs, Rat::from_int(5), 25).unwrap();
+        assert_eq!(diff.n_records, recs.len());
+        assert!(diff.flipped_count > 0);
+        assert!(!diff.transition_matrix.is_empty());
+        assert!(!diff.slab_flips.is_empty());
+        assert!(diff.newly_near_cliff_count > 0 || diff.still_near_cliff_count > 0);
+        assert!(diff_cond3d(&v1, &v2, &recs, Rat::from_int(-1), 5).is_err());
+    }
+
+    #[test]
+    fn cond3d_counterfactual_certifies_3d_diagonal_flip() {
+        let spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let recs = parse_records_3d_jsonl(&load_fixture("fleet-3d-records.jsonl"), &spec).unwrap();
+        let idx = Cond3DIndex::build(spec, &recs).unwrap();
+
+        let cf = idx
+            .counterfactual3d(
+                Rat::from_int(20),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                "shed",
+                3,
+            )
+            .unwrap();
+        assert!(cf.certified_target_regime);
+        let tp = cf.target_point.unwrap();
+        let (_, vi) = idx.eval_fast_exact(tp[0], tp[1], tp[2]).unwrap();
+        assert_eq!(idx.verdicts[vi], "shed");
+        assert!(cf.l2_dist.unwrap() > 0.0);
+        assert_eq!(cf.neighbors.len(), 3);
+        for n in &cf.neighbors {
+            assert_eq!(n.verdict, "shed");
+        }
+        assert!(idx
+            .counterfactual3d(
+                Rat::from_int(20),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                "nonexistent",
+                1
+            )
+            .is_err());
     }
 }

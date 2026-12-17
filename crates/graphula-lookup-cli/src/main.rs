@@ -6,11 +6,12 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, export_cond3d_html, export_diff_html, export_explorer_html, mine_boundary,
-    parse_json, parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl,
-    rat_to_string, run_benchmark, Atlas2D, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
-    JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec,
-    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    diff_atlases, diff_cond3d, export_cond3d_html, export_diff_html, export_explorer_html,
+    mine_boundary, parse_json, parse_multi_records_jsonl, parse_records_3d_jsonl,
+    parse_records_jsonl, rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CombineMode,
+    Cond3DIndex, Cond3DSpec, ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat,
+    RegimeIndex, RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1,
+    VERSION,
 };
 
 fn usage() {
@@ -24,6 +25,9 @@ fn usage() {
            graphula-lookup cond3d-slice --spec <cond3d.json> (--z <q> | --x <q> | --y <q>) [--out-atlas <atlas.json>] [--json]\n\
            graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--json]\n\
            graphula-lookup cond3d-partial --spec <cond3d.json> [--x <q>] [--y <q>] [--z <q>] [--json]\n\
+           graphula-lookup cond3d-diff --old-spec <v1.json> --new-spec <v2.json> --records <records3d.jsonl> [--eps <q>] [--limit N] [--json]\n\
+           graphula-lookup cond3d-counterfactual --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup cond3d-bench --spec <cond3d.json> [--n-records N] [--n-queries Q] [--json]\n\
            graphula-lookup export-cond3d-html --spec <cond3d.json> [--records <records3d.jsonl>] [--steps N] --out <cond3d.html>\n\
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
@@ -1401,6 +1405,326 @@ fn cmd_export_cond3d_html(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_cond3d_index(spec_path: &str, records_path: Option<&str>) -> Result<Cond3DIndex, String> {
+    let spec = load_cond3d_spec(spec_path)?;
+    let records = match records_path {
+        Some(rp) => {
+            let raw =
+                fs::read_to_string(rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
+        }
+        None => Vec::new(),
+    };
+    Cond3DIndex::build(spec, &records).map_err(|e| e.to_string())
+}
+
+fn cmd_cond3d_diff(args: &[String]) -> Result<(), String> {
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut eps = Rat::from_int(5);
+    let mut limit: usize = 25;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--old-spec" => old_path = Some(next_arg(args, &mut i, "--old-spec")?.to_string()),
+            "--new-spec" => new_path = Some(next_arg(args, &mut i, "--new-spec")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--eps" => {
+                eps = Rat::parse(next_arg(args, &mut i, "--eps")?).map_err(|e| e.to_string())?;
+            }
+            "--limit" => {
+                let raw = next_arg(args, &mut i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let op = old_path.ok_or("cond3d-diff requires --old-spec")?;
+    let np = new_path.ok_or("cond3d-diff requires --new-spec")?;
+    let rp = records_path.ok_or("cond3d-diff requires --records")?;
+    let old_spec = load_cond3d_spec(&op)?;
+    let new_spec = load_cond3d_spec(&np)?;
+    let raw_rec = fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+    let records = parse_records_3d_jsonl(&raw_rec, &new_spec).map_err(|e| e.to_string())?;
+    let rep = diff_cond3d(&old_spec, &new_spec, &records, eps, limit).map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-diff ({} -> {}) N={} flipped={} ({:.2}%) newly_near_cliff={}",
+            rep.old_graph_id,
+            rep.new_graph_id,
+            rep.n_records,
+            rep.flipped_count,
+            rep.flip_rate * 100.0,
+            rep.newly_near_cliff_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cond3d_counterfactual(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut records_path: Option<String> = None;
+    let mut x_str: Option<String> = None;
+    let mut y_str: Option<String> = None;
+    let mut z_str: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut k: usize = 5;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
+            "--x" => x_str = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--y" => y_str = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--z" => z_str = Some(next_arg(args, &mut i, "--z")?.to_string()),
+            "--target" => target = Some(next_arg(args, &mut i, "--target")?.to_string()),
+            "--k" => {
+                let raw = next_arg(args, &mut i, "--k")?;
+                k = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --k '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-counterfactual requires --spec")?;
+    let tgt = target.ok_or("cond3d-counterfactual requires --target")?;
+    let x = Rat::parse(&x_str.ok_or("cond3d-counterfactual requires --x")?)
+        .map_err(|e| e.to_string())?;
+    let y = Rat::parse(&y_str.ok_or("cond3d-counterfactual requires --y")?)
+        .map_err(|e| e.to_string())?;
+    let z = Rat::parse(&z_str.ok_or("cond3d-counterfactual requires --z")?)
+        .map_err(|e| e.to_string())?;
+    let idx = load_cond3d_index(&sp, records_path.as_deref())?;
+    let rep = idx
+        .counterfactual3d(x, y, z, &tgt, k)
+        .map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-counterfactual ({}) {} -> {} certified={} l2={:?}",
+            rep.graph_id,
+            rep.query_verdict,
+            rep.target_verdict,
+            rep.certified_target_regime,
+            rep.l2_dist
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cond3d_bench(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut n_records: usize = 100_000;
+    let mut n_queries: usize = 5_000;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--n-records" => {
+                let raw = next_arg(args, &mut i, "--n-records")?;
+                n_records = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --n-records '{}'", raw))?;
+            }
+            "--n-queries" => {
+                let raw = next_arg(args, &mut i, "--n-queries")?;
+                n_queries = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --n-queries '{}'", raw))?;
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-bench requires --spec")?;
+    let spec = load_cond3d_spec(&sp)?;
+    let rep = run_cond3d_benchmark(spec, n_records, n_queries).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-bench ({}) N={} Q={} crit_z={} build={:.2}ms locate={:.4}us knn5_raw={:.4}us partial={:.2}us (early_exit={:.1}%, cliff_violations={})",
+            rep.graph_id,
+            rep.n_records,
+            rep.n_queries,
+            rep.critical_z_count,
+            rep.build_ms,
+            rep.locate_avg_us,
+            rep.knn5_raw_avg_us,
+            rep.partial_avg_us,
+            rep.partial_early_exit_rate * 100.0,
+            rep.cliff_violations
+        );
+    }
+    Ok(())
+}
+
+fn handle_cond3d_serve_line(
+    idx: &mut Cond3DIndex,
+    spec_path: &mut String,
+    records_path: &mut Option<String>,
+    line_no: usize,
+    trimmed: &str,
+) -> Result<JsonValue, String> {
+    let val = parse_json(trimmed).map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+    let obj = val
+        .as_obj()
+        .map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+    let op = obj
+        .get("op")
+        .ok_or_else(|| format!("line {}: missing 'op'", line_no + 1))?
+        .as_str()
+        .map_err(|e| e.to_string())?;
+
+    match op {
+        "cond3d_locate" => {
+            let x = obj
+                .get("x")
+                .ok_or("cond3d_locate missing 'x'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let y = obj
+                .get("y")
+                .ok_or("cond3d_locate missing 'y'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let z = obj
+                .get("z")
+                .ok_or("cond3d_locate missing 'z'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let k = obj
+                .get("k")
+                .map(|v| json_as_usize(v, "k"))
+                .transpose()?
+                .unwrap_or(5);
+            idx.locate3d(x, y, z, k)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "cond3d_partial" => {
+            let parse_opt = |k: &str| -> Result<Option<Rat>, String> {
+                match obj.get(k) {
+                    None | Some(JsonValue::Null) => Ok(None),
+                    Some(v) => v.as_exact_rat().map(Some).map_err(|e| e.to_string()),
+                }
+            };
+            let x = parse_opt("x")?;
+            let y = parse_opt("y")?;
+            let z = parse_opt("z")?;
+            idx.partial3d(x, y, z)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "cond3d_counterfactual" => {
+            let x = obj
+                .get("x")
+                .ok_or("cond3d_counterfactual missing 'x'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let y = obj
+                .get("y")
+                .ok_or("cond3d_counterfactual missing 'y'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let z = obj
+                .get("z")
+                .ok_or("cond3d_counterfactual missing 'z'")?
+                .as_exact_rat()
+                .map_err(|e| e.to_string())?;
+            let tgt = obj
+                .get("target")
+                .ok_or("cond3d_counterfactual missing 'target'")?
+                .as_str()
+                .map_err(|e| e.to_string())?;
+            let k = obj
+                .get("k")
+                .map(|v| json_as_usize(v, "k"))
+                .transpose()?
+                .unwrap_or(5);
+            idx.counterfactual3d(x, y, z, tgt, k)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "reload" => {
+            let next_spec = match obj.get("cond3d").or_else(|| obj.get("spec")) {
+                None | Some(JsonValue::Null) => spec_path.clone(),
+                Some(v) => v
+                    .as_str()
+                    .map_err(|e| format!("reload 'cond3d': {}", e))?
+                    .to_string(),
+            };
+            let next_records = match obj.get("records") {
+                None => records_path.clone(),
+                Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().map_err(|e| format!("reload 'records': {}", e))?;
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                }
+            };
+            let new_idx = load_cond3d_index(&next_spec, next_records.as_deref())?;
+            let in_dom = new_idx.in_domain_count();
+            let out_sc = new_idx.outside_scope_count();
+            let crit_n = new_idx.critical_z.len();
+            *idx = new_idx;
+            *spec_path = next_spec;
+            *records_path = next_records;
+            let mut m = BTreeMap::new();
+            m.insert(
+                "schema".to_string(),
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+            );
+            m.insert("kind".to_string(), JsonValue::Str("reload".to_string()));
+            m.insert("status".to_string(), JsonValue::Str("ok".to_string()));
+            m.insert(
+                "in_domain_records".to_string(),
+                JsonValue::Int(in_dom as i128),
+            );
+            m.insert(
+                "outside_scope_records".to_string(),
+                JsonValue::Int(out_sc as i128),
+            );
+            m.insert(
+                "critical_z_count".to_string(),
+                JsonValue::Int(crit_n as i128),
+            );
+            Ok(JsonValue::Object(m))
+        }
+        other => Err(format!(
+            "line {}: unknown cond3d op '{}'",
+            line_no + 1,
+            other
+        )),
+    }
+}
+
 fn cmd_stats(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -1444,6 +1768,7 @@ fn cmd_stats(args: &[String]) -> Result<(), String> {
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut atlas_path: Option<String> = None;
+    let mut cond3d_path: Option<String> = None;
     let mut records_path: Option<String> = None;
     let mut jsonl = false;
 
@@ -1451,6 +1776,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--cond3d" => cond3d_path = Some(next_arg(args, &mut i, "--cond3d")?.to_string()),
             "--records" => records_path = Some(next_arg(args, &mut i, "--records")?.to_string()),
             "--jsonl" => jsonl = true,
             other => return Err(format!("unknown flag '{}'", other)),
@@ -1460,13 +1786,39 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if !jsonl {
         return Err("serve requires --jsonl".to_string());
     }
-    let mut ap = atlas_path.ok_or("serve requires --atlas")?;
-    let mut rp = records_path;
-    let mut idx = load_index(&ap, rp.as_deref())?;
+    if atlas_path.is_some() && cond3d_path.is_some() {
+        return Err("serve cannot combine --atlas and --cond3d".to_string());
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+
+    if let Some(mut sp) = cond3d_path {
+        let mut rp = records_path;
+        let mut idx3d = load_cond3d_index(&sp, rp.as_deref())?;
+        for (line_no, line_res) in stdin.lock().lines().enumerate() {
+            let line = line_res.map_err(|e| format!("stdin read error: {}", e))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp_json =
+                match handle_cond3d_serve_line(&mut idx3d, &mut sp, &mut rp, line_no, trimmed) {
+                    Ok(resp) => resp,
+                    Err(err_msg) => serve_error_json(&err_msg),
+                };
+            writeln!(out, "{}", resp_json.to_json_string())
+                .map_err(|e| format!("stdout write error: {}", e))?;
+            out.flush()
+                .map_err(|e| format!("stdout flush error: {}", e))?;
+        }
+        return Ok(());
+    }
+
+    let mut ap = atlas_path.ok_or("serve requires --atlas or --cond3d")?;
+    let mut rp = records_path;
+    let mut idx = load_index(&ap, rp.as_deref())?;
     for (line_no, line_res) in stdin.lock().lines().enumerate() {
         let line = line_res.map_err(|e| format!("stdin read error: {}", e))?;
         let trimmed = line.trim();
@@ -1562,6 +1914,9 @@ fn main() {
         "cond3d-slice" => cmd_cond3d_slice(&args[2..]),
         "cond3d-locate" => cmd_cond3d_locate(&args[2..]),
         "cond3d-partial" => cmd_cond3d_partial(&args[2..]),
+        "cond3d-diff" => cmd_cond3d_diff(&args[2..]),
+        "cond3d-counterfactual" => cmd_cond3d_counterfactual(&args[2..]),
+        "cond3d-bench" => cmd_cond3d_bench(&args[2..]),
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
