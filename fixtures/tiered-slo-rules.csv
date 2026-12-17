@@ -1,0 +1,11 @@
+# graph_id=tiered-slo-csv-v1
+# output=verdict
+# axis_x=load_pct:0..100
+# axis_y=error_rate_bps:0..100
+# default=healthy
+rule_id,verdict,expr
+hard_error_shed,shed,error_rate_bps >= 75
+hard_load_shed,shed,load_pct >= 90
+oblique_shed,shed,3*load_pct + 7*error_rate_bps >= 660
+oblique_escalate,escalate,3*load_pct + 7*error_rate_bps >= 450
+oblique_throttle,throttle,3*load_pct + 7*error_rate_bps >= 240

@@ -8,8 +8,8 @@ use std::process::{self, Command};
 use graphula_lookup_core::{
     diff_atlases, export_diff_html, export_explorer_html, mine_boundary, parse_json,
     parse_multi_records_jsonl, parse_records_jsonl, run_benchmark, Atlas2D, CombineMode,
-    ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, SliceSpec,
-    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
+    SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -19,6 +19,7 @@ fn usage() {
          Usage:\n\
            graphula-lookup version [--json]\n\
            graphula-lookup compile-atlas --graph <graph.json> --axis-x <name> --min-x <q> --max-x <q> --axis-y <name> --min-y <q> --max-y <q> --output <node> [--param k=v]... [--graphula-bin <bin>] --out <atlas.json>\n\
+           graphula-lookup compile-rules --rules <rules.json|rules.csv> [--out <atlas.json>] [--json]\n\
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
@@ -171,6 +172,79 @@ fn cmd_compile_atlas(args: &[String]) -> Result<(), String> {
         atlas.cliffs.len(),
         dest
     );
+    Ok(())
+}
+
+fn write_parent_dir(path: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_compile_rules(args: &[String]) -> Result<(), String> {
+    let mut rules_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rules" => rules_path = Some(next_arg(args, &mut i, "--rules")?.to_string()),
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let rp = rules_path.ok_or("compile-rules requires --rules")?;
+    let raw = fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+    let spec = RuleSpec2D::from_auto_str(&raw).map_err(|e| e.to_string())?;
+    let atlas = spec.compile_atlas2d().map_err(|e| e.to_string())?;
+    let atlas_json = atlas.to_graphula_json().to_json_string();
+
+    if let Some(dest) = out_path {
+        write_parent_dir(&dest)?;
+        fs::write(&dest, &atlas_json).map_err(|e| format!("failed writing '{}': {}", dest, e))?;
+        if as_json {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "schema".to_string(),
+                JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+            );
+            m.insert(
+                "kind".to_string(),
+                JsonValue::Str("compile_rules".to_string()),
+            );
+            m.insert(
+                "graph_id".to_string(),
+                JsonValue::Str(atlas.graph_id.clone()),
+            );
+            m.insert(
+                "n_regimes".to_string(),
+                JsonValue::Int(atlas.regimes.len() as i128),
+            );
+            m.insert(
+                "n_cliffs".to_string(),
+                JsonValue::Int(atlas.cliffs.len() as i128),
+            );
+            m.insert("out".to_string(), JsonValue::Str(dest));
+            println!("{}", JsonValue::Object(m).to_json_string());
+        } else {
+            println!(
+                "compiled rules {} ({} regimes, {} cliffs) -> {}",
+                atlas.graph_id,
+                atlas.regimes.len(),
+                atlas.cliffs.len(),
+                dest
+            );
+        }
+    } else {
+        println!("{}", atlas_json);
+    }
     Ok(())
 }
 
@@ -1239,6 +1313,7 @@ fn main() {
     let res = match args[1].as_str() {
         "version" => cmd_version(&args[2..]),
         "compile-atlas" => cmd_compile_atlas(&args[2..]),
+        "compile-rules" => cmd_compile_rules(&args[2..]),
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),

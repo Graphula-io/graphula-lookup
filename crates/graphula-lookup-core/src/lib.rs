@@ -7,6 +7,7 @@ pub mod index;
 pub mod json;
 pub mod multi;
 pub mod rational;
+pub mod rules;
 
 pub use atlas::{
     Atlas2D, CliffEdge, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
@@ -26,5 +27,6 @@ pub use multi::{
     MultiRecordInput, MultiSliceResult, SliceSpec, MULTI_SCHEMA_V1,
 };
 pub use rational::{rat_to_string, BigInt, BigRat, BigUInt, Rat, I512, U512};
+pub use rules::{LinearClause, RuleEntry2D, RuleSpec2D, RULES_SCHEMA_V1};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
