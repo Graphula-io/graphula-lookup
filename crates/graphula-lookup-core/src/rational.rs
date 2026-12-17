@@ -337,6 +337,120 @@ impl BigUInt {
         res.trim();
         res
     }
+
+    pub fn is_even(&self) -> bool {
+        self.limbs.first().map(|&l| (l & 1) == 0).unwrap_or(true)
+    }
+
+    pub fn bit_len(&self) -> usize {
+        if self.limbs.is_empty() {
+            0
+        } else {
+            (self.limbs.len() - 1) * 64 + (64 - self.limbs.last().unwrap().leading_zeros() as usize)
+        }
+    }
+
+    pub fn shr1(&mut self) {
+        let mut carry = 0u64;
+        for limb in self.limbs.iter_mut().rev() {
+            let next_carry = (*limb & 1) << 63;
+            *limb = (*limb >> 1) | carry;
+            carry = next_carry;
+        }
+        self.trim();
+    }
+
+    pub fn shl1(&mut self) {
+        let mut carry = 0u64;
+        for limb in self.limbs.iter_mut() {
+            let next_carry = *limb >> 63;
+            *limb = (*limb << 1) | carry;
+            carry = next_carry;
+        }
+        if carry != 0 {
+            self.limbs.push(carry);
+        }
+        self.trim();
+    }
+
+    /// Exact binary Stein's greatest common divisor.
+    pub fn gcd(&self, other: &Self) -> Self {
+        if self.is_zero() {
+            return other.clone();
+        }
+        if other.is_zero() {
+            return self.clone();
+        }
+        let mut u = self.clone();
+        let mut v = other.clone();
+        let mut shift = 0usize;
+        while u.is_even() && v.is_even() {
+            u.shr1();
+            v.shr1();
+            shift += 1;
+        }
+        while u.is_even() {
+            u.shr1();
+        }
+        loop {
+            while v.is_even() {
+                v.shr1();
+            }
+            if u > v {
+                std::mem::swap(&mut u, &mut v);
+            }
+            v = v.sub_ge(&u);
+            if v.is_zero() {
+                break;
+            }
+        }
+        for _ in 0..shift {
+            u.shl1();
+        }
+        u
+    }
+
+    /// Exact unsigned binary restoring division returning `(quotient, remainder)`.
+    pub fn div_rem(&self, rhs: &Self) -> Result<(Self, Self), LookupError> {
+        if rhs.is_zero() {
+            return Err(LookupError("BigUInt division by zero".to_string()));
+        }
+        if self < rhs {
+            return Ok((Self::zero(), self.clone()));
+        }
+        if rhs.limbs.len() == 1 && rhs.limbs[0] == 1 {
+            return Ok((self.clone(), Self::zero()));
+        }
+        let nbits = self.bit_len();
+        let mut q_limbs = vec![0u64; self.limbs.len()];
+        let mut r = Self::zero();
+        for bit in (0..nbits).rev() {
+            r.shl1();
+            if (self.limbs[bit / 64] >> (bit % 64)) & 1 == 1 {
+                if r.limbs.is_empty() {
+                    r.limbs.push(1);
+                } else {
+                    r.limbs[0] |= 1;
+                }
+            }
+            if r >= *rhs {
+                r = r.sub_ge(rhs);
+                q_limbs[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        let mut q = Self { limbs: q_limbs };
+        q.trim();
+        Ok((q, r))
+    }
+
+    pub fn to_u128(&self) -> Option<u128> {
+        match self.limbs.len() {
+            0 => Some(0),
+            1 => Some(self.limbs[0] as u128),
+            2 => Some((self.limbs[0] as u128) | ((self.limbs[1] as u128) << 64)),
+            _ => None,
+        }
+    }
 }
 
 impl Ord for BigUInt {
@@ -475,6 +589,13 @@ pub struct BigRat {
 }
 
 impl BigRat {
+    pub fn from_i128(v: i128) -> Self {
+        Self {
+            num: BigInt::from_i128(v),
+            den: BigUInt::from_u128(1),
+        }
+    }
+
     pub fn from_rat(r: Rat) -> Self {
         Self {
             num: BigInt::from_i128(r.num),
@@ -484,6 +605,76 @@ impl BigRat {
 
     pub fn is_zero(&self) -> bool {
         self.num.is_zero()
+    }
+
+    pub fn neg_br(&self) -> Self {
+        if self.is_zero() {
+            return Self::from_i128(0);
+        }
+        Self {
+            num: BigInt {
+                neg: !self.num.neg,
+                mag: self.num.mag.clone(),
+            },
+            den: self.den.clone(),
+        }
+    }
+
+    pub fn div_br(&self, rhs: &Self) -> Result<Self, LookupError> {
+        if rhs.is_zero() {
+            return Err(LookupError("BigRat division by zero".to_string()));
+        }
+        if self.is_zero() {
+            return Ok(Self::from_i128(0));
+        }
+        Ok(Self {
+            num: BigInt {
+                neg: self.num.neg ^ rhs.num.neg,
+                mag: self.num.mag.mul_big(&rhs.den),
+            },
+            den: self.den.mul_big(&rhs.num.mag),
+        }
+        .reduce())
+    }
+
+    pub fn reduce(&self) -> Self {
+        if self.is_zero() {
+            return Self::from_i128(0);
+        }
+        let g = self.num.mag.gcd(&self.den);
+        if g.limbs.len() == 1 && g.limbs[0] == 1 {
+            return self.clone();
+        }
+        let (n, _) = self.num.mag.div_rem(&g).unwrap();
+        let (d, _) = self.den.div_rem(&g).unwrap();
+        Self {
+            num: BigInt {
+                neg: self.num.neg,
+                mag: n,
+            },
+            den: d,
+        }
+    }
+
+    pub fn to_rat(&self) -> Result<Rat, LookupError> {
+        if self.is_zero() {
+            return Ok(Rat::ZERO);
+        }
+        let r = self.reduce();
+        let d_u = r
+            .den
+            .to_u128()
+            .ok_or_else(|| LookupError("BigRat denominator overflows u128".to_string()))?;
+        let d = i128::try_from(d_u)
+            .map_err(|_| LookupError("BigRat denominator overflows i128".to_string()))?;
+        let n_u = r
+            .num
+            .mag
+            .to_u128()
+            .ok_or_else(|| LookupError("BigRat numerator overflows u128".to_string()))?;
+        let n = i128::try_from(n_u)
+            .map_err(|_| LookupError("BigRat numerator overflows i128".to_string()))?;
+        Rat::new(if r.num.neg { -n } else { n }, d)
     }
 
     pub fn add_br(&self, rhs: &Self) -> Self {
@@ -904,5 +1095,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bigrat_gcd_div_rem_and_to_rat_handle_large_intermediates() {
+        let p1 = BigUInt::from_u128(1_000_000_000_000_000_000_000_003_u128);
+        let p2 = BigUInt::from_u128(9_876_543_210_987_654_321_u128);
+        let scale = BigUInt::from_u128(17_000_000_000_000_000_000_000_007_u128);
+
+        let big_n = p1.mul_big(&scale);
+        let big_d = p2.mul_big(&scale);
+        // Products exceed 128 bits, yet exact GCD strips `scale` so the reduced Rat fits cleanly.
+        assert!(big_n.to_u128().is_none());
+        let g = big_n.gcd(&big_d);
+        assert_eq!(g, scale);
+        let (q, r) = big_n.div_rem(&scale).unwrap();
+        assert_eq!(q, p1);
+        assert!(r.is_zero());
+
+        let br = BigRat {
+            num: BigInt {
+                neg: true,
+                mag: big_n.clone(),
+            },
+            den: big_d,
+        };
+        let reduced = br.to_rat().unwrap();
+        assert_eq!(
+            reduced,
+            Rat::new(
+                -(p1.to_u128().unwrap() as i128),
+                p2.to_u128().unwrap() as i128
+            )
+            .unwrap()
+        );
+
+        let br_div = BigRat::from_rat(Rat::new(22, 7).unwrap())
+            .div_br(&BigRat::from_rat(Rat::new(-11, 14).unwrap()))
+            .unwrap();
+        assert_eq!(br_div.to_rat().unwrap(), Rat::from_int(-4));
+        assert!(BigRat::from_i128(1).div_br(&BigRat::from_i128(0)).is_err());
+
+        let unreduced_overflow = BigRat {
+            num: BigInt {
+                neg: false,
+                mag: big_n,
+            },
+            den: BigUInt::from_u128(1),
+        };
+        assert!(unreduced_overflow.to_rat().is_err());
     }
 }

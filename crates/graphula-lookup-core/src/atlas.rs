@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::LookupError;
 use crate::json::{parse_json, JsonValue};
-use crate::rational::{gcd_u128, halfspace_eval_sign, BigRat, Rat, I512};
+use crate::rational::{gcd_u128, halfspace_eval_sign, rat_to_string, BigRat, Rat, I512};
 
 pub const GRAPHULA_SCHEMA_V1: &str = "graphula/v1";
 pub const TILE_GRID: usize = 64;
@@ -295,6 +295,7 @@ pub struct SliceInterval {
 #[derive(Debug, Clone)]
 pub struct Atlas2D {
     pub graph_id: String,
+    pub output: String,
     pub axis_x: String,
     pub axis_y: String,
     pub x_min: Rat,
@@ -443,6 +444,23 @@ fn polygon_intersects_box(poly: &RegimePolygon, x0: Rat, x1: Rat, y0: Rat, y1: R
 }
 
 impl Atlas2D {
+    /// Construct an `Atlas2D` directly from verified convex polygon vertices and adjacent cliffs.
+    pub fn from_polygons(
+        graph_id: String,
+        axis_x: String,
+        axis_y: String,
+        output: String,
+        raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
+        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+    ) -> Result<Self, LookupError> {
+        let indexed: Vec<(usize, String, Vec<[Rat; 2]>)> = raw_regimes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, pts))| (i, v, pts))
+            .collect();
+        Self::build_from_parts(graph_id, axis_x, axis_y, output, indexed, raw_adjacencies)
+    }
+
     pub fn from_json_str(raw: &str) -> Result<Self, LookupError> {
         let val = parse_json(raw)?;
         Self::from_json_value(&val)
@@ -488,12 +506,23 @@ impl Atlas2D {
             return Err(LookupError("atlas has zero regimes".to_string()));
         }
 
-        let mut regimes = Vec::with_capacity(regimes_arr.len());
-        let mut gx_min: Option<Rat> = None;
-        let mut gx_max: Option<Rat> = None;
-        let mut gy_min: Option<Rat> = None;
-        let mut gy_max: Option<Rat> = None;
+        let output = match obj.get("output") {
+            Some(v) => v.as_str()?.to_string(),
+            None => {
+                let first_outputs = regimes_arr[0]
+                    .as_obj()?
+                    .get("outputs")
+                    .ok_or_else(|| LookupError("regime missing 'outputs'".to_string()))?
+                    .as_obj()?;
+                first_outputs
+                    .get_key_value("verdict")
+                    .or_else(|| first_outputs.iter().next())
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| "verdict".to_string())
+            }
+        };
 
+        let mut indexed_regimes = Vec::with_capacity(regimes_arr.len());
         for (pos, rv) in regimes_arr.iter().enumerate() {
             let robj = rv.as_obj()?;
             let idx = robj
@@ -517,6 +546,74 @@ impl Atlas2D {
             for pv in v_arr {
                 vertices.push(parse_vertex(pv)?);
             }
+            indexed_regimes.push((idx, verdict, vertices));
+        }
+
+        let mut raw_adjacencies = Vec::new();
+        if let Some(adj_val) = obj.get("adjacencies") {
+            for av in adj_val.as_arr()? {
+                let aobj = av.as_obj()?;
+                let left_raw = aobj
+                    .get("left_regime")
+                    .ok_or_else(|| LookupError("adjacency missing 'left_regime'".to_string()))?
+                    .as_i128()?;
+                let right_raw = aobj
+                    .get("right_regime")
+                    .ok_or_else(|| LookupError("adjacency missing 'right_regime'".to_string()))?
+                    .as_i128()?;
+                let left = usize::try_from(left_raw).map_err(|_| {
+                    LookupError(format!("adjacency left_regime out of range: {}", left_raw))
+                })?;
+                let right = usize::try_from(right_raw).map_err(|_| {
+                    LookupError(format!(
+                        "adjacency right_regime out of range: {}",
+                        right_raw
+                    ))
+                })?;
+                let edge_arr = aobj
+                    .get("edge")
+                    .ok_or_else(|| LookupError("adjacency missing 'edge'".to_string()))?
+                    .as_arr()?;
+                if edge_arr.len() != 2 {
+                    return Err(LookupError(
+                        "adjacency edge must have 2 endpoints".to_string(),
+                    ));
+                }
+                let p0 = parse_vertex(&edge_arr[0])?;
+                let p1 = parse_vertex(&edge_arr[1])?;
+                raw_adjacencies.push((left, right, p0, p1));
+            }
+        }
+
+        Self::build_from_parts(
+            graph_id,
+            axis_x,
+            axis_y,
+            output,
+            indexed_regimes,
+            raw_adjacencies,
+        )
+    }
+
+    fn build_from_parts(
+        graph_id: String,
+        axis_x: String,
+        axis_y: String,
+        output: String,
+        raw_regimes: Vec<(usize, String, Vec<[Rat; 2]>)>,
+        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+    ) -> Result<Self, LookupError> {
+        if raw_regimes.is_empty() {
+            return Err(LookupError("atlas has zero regimes".to_string()));
+        }
+
+        let mut regimes = Vec::with_capacity(raw_regimes.len());
+        let mut gx_min: Option<Rat> = None;
+        let mut gx_max: Option<Rat> = None;
+        let mut gy_min: Option<Rat> = None;
+        let mut gy_max: Option<Rat> = None;
+
+        for (idx, verdict, mut vertices) in raw_regimes {
             ensure_ccw(&mut vertices)?;
 
             let mut half_spaces = Vec::with_capacity(vertices.len());
@@ -598,65 +695,35 @@ impl Atlas2D {
         }
 
         let mut cliffs = Vec::new();
-        if let Some(adj_val) = obj.get("adjacencies") {
-            for av in adj_val.as_arr()? {
-                let aobj = av.as_obj()?;
-                let left_raw = aobj
-                    .get("left_regime")
-                    .ok_or_else(|| LookupError("adjacency missing 'left_regime'".to_string()))?
-                    .as_i128()?;
-                let right_raw = aobj
-                    .get("right_regime")
-                    .ok_or_else(|| LookupError("adjacency missing 'right_regime'".to_string()))?
-                    .as_i128()?;
-                let left = usize::try_from(left_raw).map_err(|_| {
-                    LookupError(format!("adjacency left_regime out of range: {}", left_raw))
-                })?;
-                let right = usize::try_from(right_raw).map_err(|_| {
-                    LookupError(format!(
-                        "adjacency right_regime out of range: {}",
-                        right_raw
-                    ))
-                })?;
-                if left >= regimes.len() || right >= regimes.len() {
-                    return Err(LookupError(
-                        "adjacency regime index out of range".to_string(),
-                    ));
-                }
-                if left == right {
-                    return Err(LookupError(format!(
-                        "adjacency cannot connect regime {} to itself",
-                        left
-                    )));
-                }
-                let lv = &regimes[left].verdict;
-                let rv = &regimes[right].verdict;
-                if lv == rv {
-                    continue;
-                }
-                let edge_arr = aobj
-                    .get("edge")
-                    .ok_or_else(|| LookupError("adjacency missing 'edge'".to_string()))?
-                    .as_arr()?;
-                if edge_arr.len() != 2 {
-                    return Err(LookupError(
-                        "adjacency edge must have 2 endpoints".to_string(),
-                    ));
-                }
-                let p0 = parse_vertex(&edge_arr[0])?;
-                let p1 = parse_vertex(&edge_arr[1])?;
-                let c_idx = cliffs.len();
-                cliffs.push(CliffEdge::new(
-                    c_idx,
-                    left,
-                    right,
-                    lv.clone(),
-                    rv.clone(),
-                    p0,
-                    p1,
+        for (left, right, p0, p1) in raw_adjacencies {
+            if left >= regimes.len() || right >= regimes.len() {
+                return Err(LookupError(
+                    "adjacency regime index out of range".to_string(),
                 ));
             }
+            if left == right {
+                return Err(LookupError(format!(
+                    "adjacency cannot connect regime {} to itself",
+                    left
+                )));
+            }
+            let lv = &regimes[left].verdict;
+            let rv = &regimes[right].verdict;
+            if lv == rv {
+                continue;
+            }
+            let c_idx = cliffs.len();
+            cliffs.push(CliffEdge::new(
+                c_idx,
+                left,
+                right,
+                lv.clone(),
+                rv.clone(),
+                p0,
+                p1,
+            ));
         }
+
         for r in &mut regimes {
             for ce in &cliffs {
                 if (ce.left_verdict == r.verdict) != (ce.right_verdict == r.verdict) {
@@ -724,6 +791,7 @@ impl Atlas2D {
 
         Ok(Self {
             graph_id,
+            output,
             axis_x,
             axis_y,
             x_min,
@@ -738,6 +806,83 @@ impl Atlas2D {
             cliffs,
             tiles,
         })
+    }
+
+    /// Serialize to canonical `graphula/v1` `atlas2d` JSON with exact rational vertices/edges.
+    pub fn to_graphula_json(&self) -> JsonValue {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "schema".to_string(),
+            JsonValue::Str(GRAPHULA_SCHEMA_V1.to_string()),
+        );
+        root.insert("kind".to_string(), JsonValue::Str("atlas2d".to_string()));
+        root.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        root.insert("output".to_string(), JsonValue::Str(self.output.clone()));
+        root.insert("axis_x".to_string(), JsonValue::Str(self.axis_x.clone()));
+        root.insert("axis_y".to_string(), JsonValue::Str(self.axis_y.clone()));
+
+        let mut axes_map = BTreeMap::new();
+        axes_map.insert("x".to_string(), JsonValue::Str(self.axis_x.clone()));
+        axes_map.insert("y".to_string(), JsonValue::Str(self.axis_y.clone()));
+        root.insert("axes".to_string(), JsonValue::Object(axes_map));
+
+        let mut j_regimes = Vec::with_capacity(self.regimes.len());
+        for r in &self.regimes {
+            let mut rm = BTreeMap::new();
+            rm.insert("index".to_string(), JsonValue::Int(r.index as i128));
+            let mut at_w = BTreeMap::new();
+            at_w.insert(
+                "status".to_string(),
+                JsonValue::Str("determined".to_string()),
+            );
+            at_w.insert("sym".to_string(), JsonValue::Str(r.verdict.clone()));
+            at_w.insert("type".to_string(), JsonValue::Str("sym".to_string()));
+            let mut out_entry = BTreeMap::new();
+            out_entry.insert("at_witness".to_string(), JsonValue::Object(at_w));
+            let mut outs = BTreeMap::new();
+            outs.insert(self.output.clone(), JsonValue::Object(out_entry));
+            rm.insert("outputs".to_string(), JsonValue::Object(outs));
+
+            let mut verts = Vec::with_capacity(r.vertices.len());
+            for v in &r.vertices {
+                let mut vm = BTreeMap::new();
+                vm.insert("x".to_string(), JsonValue::Str(rat_to_string(v[0])));
+                vm.insert("y".to_string(), JsonValue::Str(rat_to_string(v[1])));
+                verts.push(JsonValue::Object(vm));
+            }
+            rm.insert("vertices".to_string(), JsonValue::Array(verts));
+            j_regimes.push(JsonValue::Object(rm));
+        }
+        root.insert("regimes".to_string(), JsonValue::Array(j_regimes));
+
+        let mut j_adjs = Vec::with_capacity(self.cliffs.len());
+        for c in &self.cliffs {
+            let mut am = BTreeMap::new();
+            am.insert(
+                "left_regime".to_string(),
+                JsonValue::Int(c.left_regime as i128),
+            );
+            am.insert(
+                "right_regime".to_string(),
+                JsonValue::Int(c.right_regime as i128),
+            );
+            am.insert("kind".to_string(), JsonValue::Str("label_flip".to_string()));
+            let mut pts = Vec::with_capacity(2);
+            for pt in [c.p0, c.p1] {
+                let mut pm = BTreeMap::new();
+                pm.insert("x".to_string(), JsonValue::Str(rat_to_string(pt[0])));
+                pm.insert("y".to_string(), JsonValue::Str(rat_to_string(pt[1])));
+                pts.push(JsonValue::Object(pm));
+            }
+            am.insert("edge".to_string(), JsonValue::Array(pts));
+            j_adjs.push(JsonValue::Object(am));
+        }
+        root.insert("adjacencies".to_string(), JsonValue::Array(j_adjs));
+
+        JsonValue::Object(root)
     }
 
     #[inline]
@@ -1105,5 +1250,67 @@ mod tests {
 
         let self_loop = r#"{"schema":"graphula/v1","graph_id":"g","axis_x":"x","axis_y":"y","regimes":[{"index":0,"outputs":{"verdict":{"at_witness":{"status":"determined","sym":"a"}}},"vertices":[{"x":"0","y":"0"},{"x":"1","y":"0"},{"x":"0","y":"1"}]}],"adjacencies":[{"left_regime":0,"right_regime":0,"edge":[{"x":"0","y":"0"},{"x":"1","y":"0"}]}]}"#;
         assert!(Atlas2D::from_json_str(self_loop).is_err());
+    }
+
+    #[test]
+    fn to_graphula_json_round_trips_tiered_slo_and_from_polygons_exact() {
+        let orig = load_fixture("tiered-slo-atlas2d.json");
+        let rt = Atlas2D::from_json_str(&orig.to_graphula_json().to_json_string()).unwrap();
+        assert_eq!(orig.graph_id, rt.graph_id);
+        assert_eq!(orig.output, rt.output);
+        assert_eq!(orig.regimes.len(), rt.regimes.len());
+        assert_eq!(orig.cliffs.len(), rt.cliffs.len());
+        for (a, b) in orig.regimes.iter().zip(rt.regimes.iter()) {
+            assert_eq!(a.verdict, b.verdict);
+            assert_eq!(a.half_spaces, b.half_spaces);
+        }
+        for ix in (0..=100).step_by(7) {
+            for iy in (0..=100).step_by(7) {
+                let x = Rat::from_int(ix);
+                let y = Rat::from_int(iy);
+                assert_eq!(orig.classify_exact(x, y), rt.classify_exact(x, y));
+            }
+        }
+
+        let built = Atlas2D::from_polygons(
+            "poly-build".to_string(),
+            "x".to_string(),
+            "y".to_string(),
+            "verdict".to_string(),
+            vec![
+                (
+                    "low".to_string(),
+                    vec![
+                        [Rat::from_int(0), Rat::from_int(0)],
+                        [Rat::from_int(10), Rat::from_int(0)],
+                        [Rat::from_int(0), Rat::from_int(10)],
+                    ],
+                ),
+                (
+                    "high".to_string(),
+                    vec![
+                        [Rat::from_int(10), Rat::from_int(0)],
+                        [Rat::from_int(10), Rat::from_int(10)],
+                        [Rat::from_int(0), Rat::from_int(10)],
+                    ],
+                ),
+            ],
+            vec![(
+                0,
+                1,
+                [Rat::from_int(10), Rat::from_int(0)],
+                [Rat::from_int(0), Rat::from_int(10)],
+            )],
+        )
+        .unwrap();
+        assert_eq!(built.cliffs.len(), 1);
+        assert_eq!(
+            built.classify_exact(Rat::from_int(2), Rat::from_int(2)),
+            Some(0)
+        );
+        assert_eq!(
+            built.classify_exact(Rat::from_int(8), Rat::from_int(8)),
+            Some(1)
+        );
     }
 }
