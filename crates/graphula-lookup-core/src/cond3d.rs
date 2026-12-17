@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use crate::atlas::Atlas2D;
 use crate::diff::{evaluate_point_cliff, CliffBandWindow};
 use crate::error::LookupError;
 use crate::index::LOOKUP_SCHEMA_V1;
 use crate::json::{parse_json, JsonValue};
-use crate::rational::{rat_to_string, BigRat, Rat};
+use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
 use crate::rules::{
     extract_verdict_adjacencies, parse_linear_clause, partition_rect_by_rules, HalfSpace2DBr,
     LinearClause,
@@ -784,58 +785,832 @@ pub fn parse_records_3d_jsonl(
 }
 
 #[derive(Debug, Clone)]
-struct Stored3DRecord {
-    id: String,
+pub struct FastClause3D {
+    pub fast: Option<(i128, i128, i128, i128)>,
+    pub strict: bool,
+    pub a_f: f64,
+    pub b_f: f64,
+    pub d_f: f64,
+    pub c_f: f64,
+    pub inv_norm_f: f64,
+    pub fallback: LinearClause,
+}
+
+fn lcm_u128_opt(a: u128, b: u128) -> Option<u128> {
+    let g = gcd_u128(a, b);
+    (a / g).checked_mul(b)
+}
+
+impl FastClause3D {
+    pub fn from_linear(cl: &LinearClause) -> Self {
+        let ca = cl.coeffs[0];
+        let cb = cl.coeffs[1];
+        let cd = cl.coeffs[2];
+        let cc = cl.rhs;
+
+        let fast = (|| {
+            let l0 = lcm_u128_opt(ca.den as u128, cb.den as u128)?;
+            let l1 = lcm_u128_opt(l0, cd.den as u128)?;
+            let l_all = lcm_u128_opt(l1, cc.den as u128)?;
+            let scale = |r: Rat| -> Option<i128> {
+                I512::mul_i128(r.num, 1)
+                    .scale_u128(l_all / (r.den as u128))
+                    .try_to_i128()
+            };
+            let ai = scale(ca)?;
+            let bi = scale(cb)?;
+            let di = scale(cd)?;
+            let ci = scale(cc)?;
+            let g0 = gcd_u128(ai.unsigned_abs(), bi.unsigned_abs());
+            let g1 = gcd_u128(g0, di.unsigned_abs());
+            let g = gcd_u128(g1, ci.unsigned_abs()).max(1) as i128;
+            Some((ai / g, bi / g, di / g, ci / g))
+        })();
+
+        let a_f = ca.to_f64();
+        let b_f = cb.to_f64();
+        let d_f = cd.to_f64();
+        let c_f = cc.to_f64();
+        let norm = (a_f * a_f + b_f * b_f + d_f * d_f).sqrt();
+        let inv_norm_f = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+
+        Self {
+            fast,
+            strict: cl.strict,
+            a_f,
+            b_f,
+            d_f,
+            c_f,
+            inv_norm_f,
+            fallback: cl.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn matches_fast(&self, x: Rat, y: Rat, z: Rat) -> bool {
+        if let Some((a, b, d, c)) = self.fast {
+            if x.den == 1 && y.den == 1 && z.den == 1 {
+                if let (Some(ax), Some(by), Some(dz)) = (
+                    a.checked_mul(x.num),
+                    b.checked_mul(y.num),
+                    d.checked_mul(z.num),
+                ) {
+                    if let Some(lhs) = ax.checked_add(by).and_then(|v| v.checked_add(dz)) {
+                        return if self.strict { lhs < c } else { lhs <= c };
+                    }
+                }
+            } else if x.den == y.den && y.den == z.den {
+                if let (Some(ax), Some(by), Some(dz), Some(rhs)) = (
+                    a.checked_mul(x.num),
+                    b.checked_mul(y.num),
+                    d.checked_mul(z.num),
+                    c.checked_mul(x.den),
+                ) {
+                    if let Some(lhs) = ax.checked_add(by).and_then(|v| v.checked_add(dz)) {
+                        return if self.strict { lhs < rhs } else { lhs <= rhs };
+                    }
+                }
+            } else if let Some(dyz) = y.den.checked_mul(z.den) {
+                if let (Some(dxz), Some(dxy), Some(d_all)) = (
+                    x.den.checked_mul(z.den),
+                    x.den.checked_mul(y.den),
+                    x.den.checked_mul(dyz),
+                ) {
+                    if let (Some(ax), Some(by), Some(dz), Some(rhs)) = (
+                        a.checked_mul(x.num).and_then(|v| v.checked_mul(dyz)),
+                        b.checked_mul(y.num).and_then(|v| v.checked_mul(dxz)),
+                        d.checked_mul(z.num).and_then(|v| v.checked_mul(dxy)),
+                        c.checked_mul(d_all),
+                    ) {
+                        if let Some(lhs) = ax.checked_add(by).and_then(|v| v.checked_add(dz)) {
+                            return if self.strict { lhs < rhs } else { lhs <= rhs };
+                        }
+                    }
+                }
+            }
+        }
+        self.fallback.matches(&[x, y, z]).unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn dist_f64(&self, xf: f64, yf: f64, zf: f64) -> f64 {
+        (self.a_f * xf + self.b_f * yf + self.d_f * zf - self.c_f).abs() * self.inv_norm_f
+    }
+
+    pub fn dist_sq_le_exact(&self, x: Rat, y: Rat, z: Rat, eps: Rat) -> bool {
+        let ca = BigRat::from_rat(self.fallback.coeffs[0]);
+        let cb = BigRat::from_rat(self.fallback.coeffs[1]);
+        let cd = BigRat::from_rat(self.fallback.coeffs[2]);
+        let cc = BigRat::from_rat(self.fallback.rhs);
+        let rx = BigRat::from_rat(x);
+        let ry = BigRat::from_rat(y);
+        let rz = BigRat::from_rat(z);
+        let diff = ca
+            .mul_br(&rx)
+            .add_br(&cb.mul_br(&ry))
+            .add_br(&cd.mul_br(&rz))
+            .sub_br(&cc);
+        let norm_sq = ca
+            .mul_br(&ca)
+            .add_br(&cb.mul_br(&cb))
+            .add_br(&cd.mul_br(&cd));
+        let re = BigRat::from_rat(eps);
+        let lhs = diff.mul_br(&diff);
+        let rhs = re.mul_br(&re).mul_br(&norm_sq);
+        lhs.cmp_br(&rhs) != Ordering::Greater
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FastSpec3D {
+    pub rules: Vec<(usize, Vec<FastClause3D>)>,
+    pub verdicts: Vec<String>,
+    pub default_verdict_idx: usize,
+}
+
+impl FastSpec3D {
+    pub fn compile(spec: &Cond3DSpec) -> Self {
+        let mut v_set: BTreeSet<String> = BTreeSet::new();
+        v_set.insert(spec.default_verdict.clone());
+        for r in &spec.rules {
+            v_set.insert(r.verdict.clone());
+        }
+        let verdicts: Vec<String> = v_set.into_iter().collect();
+        let idx_of = |s: &str| verdicts.binary_search_by(|k| k.as_str().cmp(s)).unwrap();
+
+        let default_verdict_idx = idx_of(&spec.default_verdict);
+        let rules = spec
+            .rules
+            .iter()
+            .map(|r| {
+                let v_idx = idx_of(&r.verdict);
+                let cls = r.clauses.iter().map(FastClause3D::from_linear).collect();
+                (v_idx, cls)
+            })
+            .collect();
+
+        Self {
+            rules,
+            verdicts,
+            default_verdict_idx,
+        }
+    }
+
+    #[inline]
+    pub fn eval_exact(&self, spec: &Cond3DSpec, x: Rat, y: Rat, z: Rat) -> Option<(usize, usize)> {
+        if !spec.in_domain(x, y, z) {
+            return None;
+        }
+        for (rule_idx, (v_idx, clauses)) in self.rules.iter().enumerate() {
+            if clauses.iter().all(|c| c.matches_fast(x, y, z)) {
+                return Some((rule_idx, *v_idx));
+            }
+        }
+        Some((self.rules.len(), self.default_verdict_idx))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GridPoint3D {
+    xf: f64,
+    yf: f64,
+    zf: f64,
+    rec_idx: u32,
+}
+
+#[derive(Debug, Clone)]
+enum IdStore3D {
+    Explicit(Vec<String>),
+    Synthetic { prefix: &'static str, len: usize },
+}
+
+impl IdStore3D {
+    #[inline]
+    fn get_id(&self, idx: usize) -> String {
+        match self {
+            IdStore3D::Explicit(v) => v[idx].clone(),
+            IdStore3D::Synthetic { prefix, len } => {
+                debug_assert!(idx < *len);
+                format!("{}{:06}", prefix, idx)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactRecord3D {
     x: Rat,
     y: Rat,
     z: Rat,
     xf: f64,
     yf: f64,
     zf: f64,
-    verdict: String,
-    tags: Vec<String>,
+    verdict_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct VerdictBucket3D {
+    record_indices: Vec<u32>,
+    grid_n: usize,
+    x_min_f: f64,
+    x_span_f: f64,
+    y_min_f: f64,
+    y_span_f: f64,
+    z_min_f: f64,
+    z_span_f: f64,
+    inv_step_x: f64,
+    inv_step_y: f64,
+    inv_step_z: f64,
+    pad_x: f64,
+    pad_y: f64,
+    pad_z: f64,
+    cell_offsets: Vec<u32>,
+    cell_points: Vec<GridPoint3D>,
+}
+
+#[inline]
+fn clamp_bin(val: f64, min_f: f64, inv_step: f64, grid_n: usize) -> usize {
+    if inv_step == 0.0 || grid_n <= 1 {
+        0
+    } else {
+        let raw = ((val - min_f) * inv_step).floor() as isize;
+        raw.clamp(0, (grid_n as isize) - 1) as usize
+    }
+}
+
+#[inline]
+fn insert_sorted_slice(
+    out: &mut [(f64, u32)],
+    count: &mut usize,
+    k: usize,
+    kth_sq: &mut f64,
+    dsq: f64,
+    rec_idx: u32,
+) {
+    if *count < k || dsq < *kth_sq || (dsq == *kth_sq && rec_idx < out[k - 1].1) {
+        let mut pos = *count;
+        while pos > 0 {
+            let prev = out[pos - 1];
+            if dsq < prev.0 || (dsq == prev.0 && rec_idx < prev.1) {
+                pos -= 1;
+            } else {
+                break;
+            }
+        }
+        if *count < k {
+            out.copy_within(pos..*count, pos + 1);
+            out[pos] = (dsq, rec_idx);
+            *count += 1;
+        } else if pos < k {
+            out.copy_within(pos..(k - 1), pos + 1);
+            out[pos] = (dsq, rec_idx);
+        }
+        if *count == k {
+            *kth_sq = out[k - 1].0;
+        }
+    }
+}
+
+impl VerdictBucket3D {
+    fn build(rec_indices: Vec<u32>, records: &[CompactRecord3D]) -> Self {
+        let len = rec_indices.len();
+        if len == 0 {
+            return Self {
+                record_indices: rec_indices,
+                grid_n: 1,
+                x_min_f: 0.0,
+                x_span_f: 0.0,
+                y_min_f: 0.0,
+                y_span_f: 0.0,
+                z_min_f: 0.0,
+                z_span_f: 0.0,
+                inv_step_x: 0.0,
+                inv_step_y: 0.0,
+                inv_step_z: 0.0,
+                pad_x: 0.0,
+                pad_y: 0.0,
+                pad_z: 0.0,
+                cell_offsets: vec![0, 0],
+                cell_points: Vec::new(),
+            };
+        }
+
+        let mut x0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        let mut z0 = f64::INFINITY;
+        let mut z1 = f64::NEG_INFINITY;
+        for &ri in &rec_indices {
+            let r = &records[ri as usize];
+            x0 = x0.min(r.xf);
+            x1 = x1.max(r.xf);
+            y0 = y0.min(r.yf);
+            y1 = y1.max(r.yf);
+            z0 = z0.min(r.zf);
+            z1 = z1.max(r.zf);
+        }
+
+        let grid_n = (((len as f64) / 6.0).cbrt().ceil() as usize).clamp(4, 64);
+        let x_span_f = (x1 - x0).max(0.0);
+        let y_span_f = (y1 - y0).max(0.0);
+        let z_span_f = (z1 - z0).max(0.0);
+        let gn_f = grid_n as f64;
+        let step_x = x_span_f / gn_f;
+        let step_y = y_span_f / gn_f;
+        let step_z = z_span_f / gn_f;
+        let inv_step_x = if step_x > 0.0 { 1.0 / step_x } else { 0.0 };
+        let inv_step_y = if step_y > 0.0 { 1.0 / step_y } else { 0.0 };
+        let inv_step_z = if step_z > 0.0 { 1.0 / step_z } else { 0.0 };
+
+        let x_abs_max = x0.abs().max(x1.abs()).max(x_span_f);
+        let y_abs_max = y0.abs().max(y1.abs()).max(y_span_f);
+        let z_abs_max = z0.abs().max(z1.abs()).max(z_span_f);
+        let mut pad_x = 16.0 * f64::EPSILON * x_abs_max;
+        let mut pad_y = 16.0 * f64::EPSILON * y_abs_max;
+        let mut pad_z = 16.0 * f64::EPSILON * z_abs_max;
+
+        let n_cells = grid_n * grid_n * grid_n;
+        let mut counts = vec![0u32; n_cells];
+        for &ri in &rec_indices {
+            let r = &records[ri as usize];
+            let cx = clamp_bin(r.xf, x0, inv_step_x, grid_n);
+            let cy = clamp_bin(r.yf, y0, inv_step_y, grid_n);
+            let cz = clamp_bin(r.zf, z0, inv_step_z, grid_n);
+            counts[(cz * grid_n + cy) * grid_n + cx] += 1;
+        }
+
+        let mut cell_offsets = Vec::with_capacity(n_cells + 1);
+        let mut cursors = Vec::with_capacity(n_cells);
+        let mut total = 0u32;
+        cell_offsets.push(0);
+        for &c in &counts {
+            cursors.push(total);
+            total += c;
+            cell_offsets.push(total);
+        }
+
+        let mut cell_points = vec![
+            GridPoint3D {
+                xf: 0.0,
+                yf: 0.0,
+                zf: 0.0,
+                rec_idx: 0,
+            };
+            len
+        ];
+        for &ri in &rec_indices {
+            let r = &records[ri as usize];
+            let cx = clamp_bin(r.xf, x0, inv_step_x, grid_n);
+            let cy = clamp_bin(r.yf, y0, inv_step_y, grid_n);
+            let cz = clamp_bin(r.zf, z0, inv_step_z, grid_n);
+
+            let check_slip = |coord: f64,
+                              c_idx: usize,
+                              min_f: f64,
+                              max_f: f64,
+                              step: f64,
+                              abs_m: f64,
+                              pad: &mut f64| {
+                let c_lo = min_f + (c_idx as f64) * step;
+                let c_hi = if c_idx + 1 >= grid_n {
+                    max_f
+                } else {
+                    min_f + ((c_idx + 1) as f64) * step
+                };
+                let slip = (c_lo - coord).max(coord - c_hi);
+                if slip > 0.0 && slip * 1.125 >= *pad {
+                    *pad = slip * 1.125 + 8.0 * f64::EPSILON * abs_m;
+                }
+            };
+            check_slip(r.xf, cx, x0, x1, step_x, x_abs_max, &mut pad_x);
+            check_slip(r.yf, cy, y0, y1, step_y, y_abs_max, &mut pad_y);
+            check_slip(r.zf, cz, z0, z1, step_z, z_abs_max, &mut pad_z);
+
+            let flat = (cz * grid_n + cy) * grid_n + cx;
+            let dst = cursors[flat] as usize;
+            cursors[flat] += 1;
+            cell_points[dst] = GridPoint3D {
+                xf: r.xf,
+                yf: r.yf,
+                zf: r.zf,
+                rec_idx: ri,
+            };
+        }
+
+        Self {
+            record_indices: rec_indices,
+            grid_n,
+            x_min_f: x0,
+            x_span_f,
+            y_min_f: y0,
+            y_span_f,
+            z_min_f: z0,
+            z_span_f,
+            inv_step_x,
+            inv_step_y,
+            inv_step_z,
+            pad_x,
+            pad_y,
+            pad_z,
+            cell_offsets,
+            cell_points,
+        }
+    }
+
+    #[inline]
+    fn axis_gap_sq(q: f64, idx: usize, gn: usize, min_f: f64, span_f: f64, pad: f64) -> f64 {
+        let gn_f = gn as f64;
+        let step = span_f / gn_f;
+        let c0 = min_f + (idx as f64) * step - pad;
+        let c1 = if idx + 1 >= gn {
+            min_f + span_f
+        } else {
+            min_f + ((idx + 1) as f64) * step
+        } + pad;
+        let d = if q < c0 {
+            c0 - q
+        } else if q > c1 {
+            q - c1
+        } else {
+            0.0
+        };
+        d * d
+    }
+
+    #[inline]
+    fn cell_min_dist_sq(&self, qx: f64, qy: f64, qz: f64, cx: usize, cy: usize, cz: usize) -> f64 {
+        Self::axis_gap_sq(qx, cx, self.grid_n, self.x_min_f, self.x_span_f, self.pad_x)
+            + Self::axis_gap_sq(qy, cy, self.grid_n, self.y_min_f, self.y_span_f, self.pad_y)
+            + Self::axis_gap_sq(qz, cz, self.grid_n, self.z_min_f, self.z_span_f, self.pad_z)
+    }
+
+    fn knn_raw(&self, qx: f64, qy: f64, qz: f64, k: usize, out: &mut [(f64, u32)]) -> usize {
+        let target_k = k.min(out.len());
+        if target_k == 0 || self.record_indices.is_empty() {
+            return 0;
+        }
+
+        let gn = self.grid_n;
+        let gn_i = gn as isize;
+        let qcx = clamp_bin(qx, self.x_min_f, self.inv_step_x, gn);
+        let qcy = clamp_bin(qy, self.y_min_f, self.inv_step_y, gn);
+        let qcz = clamp_bin(qz, self.z_min_f, self.inv_step_z, gn);
+
+        let mut count = 0usize;
+        let mut kth_sq = f64::INFINITY;
+
+        let scan_cell = |cx: usize,
+                         cy: usize,
+                         cz: usize,
+                         out: &mut [(f64, u32)],
+                         count: &mut usize,
+                         kth_sq: &mut f64,
+                         shell_min_lb: &mut f64| {
+            let cell_lb = self.cell_min_dist_sq(qx, qy, qz, cx, cy, cz);
+            if cell_lb < *shell_min_lb {
+                *shell_min_lb = cell_lb;
+            }
+            if *count >= target_k && cell_lb > *kth_sq {
+                return;
+            }
+            let flat = (cz * gn + cy) * gn + cx;
+            let start = self.cell_offsets[flat] as usize;
+            let end = self.cell_offsets[flat + 1] as usize;
+            for gp in &self.cell_points[start..end] {
+                let dx = gp.xf - qx;
+                let dy = gp.yf - qy;
+                let dz = gp.zf - qz;
+                let dsq = dx * dx + dy * dy + dz * dz;
+                insert_sorted_slice(out, count, target_k, kth_sq, dsq, gp.rec_idx);
+            }
+        };
+
+        let mut shell0_lb = f64::INFINITY;
+        scan_cell(qcx, qcy, qcz, out, &mut count, &mut kth_sq, &mut shell0_lb);
+
+        for shell in 1..gn_i {
+            let mut shell_min_lb = f64::INFINITY;
+            let mut any_cell = false;
+
+            let x0 = (qcx as isize - shell).max(0) as usize;
+            let x1 = (qcx as isize + shell).min(gn_i - 1) as usize;
+            let y0 = (qcy as isize - shell).max(0) as usize;
+            let y1 = (qcy as isize + shell).min(gn_i - 1) as usize;
+
+            let top_z = qcz as isize + shell;
+            if top_z >= 0 && top_z < gn_i {
+                any_cell = true;
+                let cz = top_z as usize;
+                for cy in y0..=y1 {
+                    for cx in x0..=x1 {
+                        scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
+                    }
+                }
+            }
+            let bot_z = qcz as isize - shell;
+            if bot_z >= 0 && bot_z < gn_i {
+                any_cell = true;
+                let cz = bot_z as usize;
+                for cy in y0..=y1 {
+                    for cx in x0..=x1 {
+                        scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
+                    }
+                }
+            }
+
+            let iz0 = (qcz as isize - shell + 1).max(0);
+            let iz1 = (qcz as isize + shell - 1).min(gn_i - 1);
+            if iz0 <= iz1 {
+                let front_y = qcy as isize + shell;
+                if front_y >= 0 && front_y < gn_i {
+                    any_cell = true;
+                    let cy = front_y as usize;
+                    for cz in (iz0 as usize)..=(iz1 as usize) {
+                        for cx in x0..=x1 {
+                            scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
+                        }
+                    }
+                }
+                let back_y = qcy as isize - shell;
+                if back_y >= 0 && back_y < gn_i {
+                    any_cell = true;
+                    let cy = back_y as usize;
+                    for cz in (iz0 as usize)..=(iz1 as usize) {
+                        for cx in x0..=x1 {
+                            scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
+                        }
+                    }
+                }
+
+                let iy0 = (qcy as isize - shell + 1).max(0);
+                let iy1 = (qcy as isize + shell - 1).min(gn_i - 1);
+                if iy0 <= iy1 {
+                    let right_x = qcx as isize + shell;
+                    if right_x >= 0 && right_x < gn_i {
+                        any_cell = true;
+                        let cx = right_x as usize;
+                        for cz in (iz0 as usize)..=(iz1 as usize) {
+                            for cy in (iy0 as usize)..=(iy1 as usize) {
+                                scan_cell(
+                                    cx,
+                                    cy,
+                                    cz,
+                                    out,
+                                    &mut count,
+                                    &mut kth_sq,
+                                    &mut shell_min_lb,
+                                );
+                            }
+                        }
+                    }
+                    let left_x = qcx as isize - shell;
+                    if left_x >= 0 && left_x < gn_i {
+                        any_cell = true;
+                        let cx = left_x as usize;
+                        for cz in (iz0 as usize)..=(iz1 as usize) {
+                            for cy in (iy0 as usize)..=(iy1 as usize) {
+                                scan_cell(
+                                    cx,
+                                    cy,
+                                    cz,
+                                    out,
+                                    &mut count,
+                                    &mut kth_sq,
+                                    &mut shell_min_lb,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !any_cell || (count >= target_k && shell_min_lb > kth_sq) {
+                break;
+            }
+        }
+
+        count
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Cond3DIndex {
     pub spec: Cond3DSpec,
     pub critical_z: Vec<Rat>,
-    records: Vec<Stored3DRecord>,
-    by_verdict: BTreeMap<String, Vec<usize>>,
+    pub verdicts: Vec<String>,
+    fast_spec: FastSpec3D,
+    ids: IdStore3D,
+    tags: Vec<Vec<String>>,
+    records: Vec<CompactRecord3D>,
+    buckets: Vec<VerdictBucket3D>,
+    in_domain_records: usize,
+    outside_scope_records: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cond3DBenchReport {
+    pub graph_id: String,
+    pub n_records: usize,
+    pub n_queries: usize,
+    pub critical_z_count: usize,
+    pub build_ms: f64,
+    pub locate_avg_us: f64,
+    pub knn5_raw_avg_us: f64,
+    pub partial_avg_us: f64,
+    pub partial_early_exit_rate: f64,
+    pub cliff_violations: usize,
+}
+
+impl Cond3DBenchReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_bench".to_string()),
+        );
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert(
+            "n_records".to_string(),
+            JsonValue::Int(self.n_records as i128),
+        );
+        m.insert(
+            "n_queries".to_string(),
+            JsonValue::Int(self.n_queries as i128),
+        );
+        m.insert(
+            "critical_z_count".to_string(),
+            JsonValue::Int(self.critical_z_count as i128),
+        );
+        m.insert(
+            "build_ms".to_string(),
+            JsonValue::RawFloat(format!("{:.4}", self.build_ms)),
+        );
+        m.insert(
+            "locate_avg_us".to_string(),
+            JsonValue::RawFloat(format!("{:.4}", self.locate_avg_us)),
+        );
+        m.insert(
+            "knn5_raw_avg_us".to_string(),
+            JsonValue::RawFloat(format!("{:.4}", self.knn5_raw_avg_us)),
+        );
+        m.insert(
+            "partial_avg_us".to_string(),
+            JsonValue::RawFloat(format!("{:.4}", self.partial_avg_us)),
+        );
+        m.insert(
+            "partial_early_exit_rate".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.partial_early_exit_rate)),
+        );
+        m.insert(
+            "cliff_violations".to_string(),
+            JsonValue::Int(self.cliff_violations as i128),
+        );
+        JsonValue::Object(m)
+    }
 }
 
 impl Cond3DIndex {
     pub fn build(spec: Cond3DSpec, inputs: &[Record3DInput]) -> Result<Self, LookupError> {
         let critical_z = spec.critical_z_breakpoints()?;
+        let fast_spec = FastSpec3D::compile(&spec);
+        let n_verdicts = fast_spec.verdicts.len();
         let mut records = Vec::new();
-        let mut by_verdict: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut explicit_ids = Vec::new();
+        let mut tags = Vec::new();
+        let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut outside = 0usize;
 
         for rec in inputs {
-            let Some((_, verdict)) = spec.eval_point_exact(rec.x, rec.y, rec.z) else {
+            let Some((_, v_idx)) = fast_spec.eval_exact(&spec, rec.x, rec.y, rec.z) else {
+                outside += 1;
                 continue;
             };
             let idx = records.len();
-            let v_str = verdict.to_string();
-            by_verdict.entry(v_str.clone()).or_default().push(idx);
-            records.push(Stored3DRecord {
-                id: rec.id.clone(),
+            bucket_lists[v_idx].push(idx as u32);
+            explicit_ids.push(rec.id.clone());
+            tags.push(rec.tags.clone());
+            records.push(CompactRecord3D {
                 x: rec.x,
                 y: rec.y,
                 z: rec.z,
                 xf: rec.x.to_f64(),
                 yf: rec.y.to_f64(),
                 zf: rec.z.to_f64(),
-                verdict: v_str,
-                tags: rec.tags.clone(),
+                verdict_idx: v_idx,
             });
         }
 
+        let buckets = bucket_lists
+            .into_iter()
+            .map(|list| VerdictBucket3D::build(list, &records))
+            .collect();
+        let in_domain = records.len();
+
         Ok(Self {
+            verdicts: fast_spec.verdicts.clone(),
             spec,
             critical_z,
+            fast_spec,
+            ids: IdStore3D::Explicit(explicit_ids),
+            tags,
             records,
-            by_verdict,
+            buckets,
+            in_domain_records: in_domain,
+            outside_scope_records: outside,
         })
+    }
+
+    /// Build a zero-overhead `Cond3DIndex` directly from exact `(x, y, z)` coordinates (synthetic IDs).
+    pub fn build_from_coords(
+        spec: Cond3DSpec,
+        coords: &[(Rat, Rat, Rat)],
+    ) -> Result<Self, LookupError> {
+        let critical_z = spec.critical_z_breakpoints()?;
+        let fast_spec = FastSpec3D::compile(&spec);
+        let n_verdicts = fast_spec.verdicts.len();
+        let mut records = Vec::new();
+        let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut outside = 0usize;
+
+        for &(x, y, z) in coords {
+            let Some((_, v_idx)) = fast_spec.eval_exact(&spec, x, y, z) else {
+                outside += 1;
+                continue;
+            };
+            let idx = records.len();
+            bucket_lists[v_idx].push(idx as u32);
+            records.push(CompactRecord3D {
+                x,
+                y,
+                z,
+                xf: x.to_f64(),
+                yf: y.to_f64(),
+                zf: z.to_f64(),
+                verdict_idx: v_idx,
+            });
+        }
+
+        let buckets = bucket_lists
+            .into_iter()
+            .map(|list| VerdictBucket3D::build(list, &records))
+            .collect();
+        let in_domain = records.len();
+
+        Ok(Self {
+            verdicts: fast_spec.verdicts.clone(),
+            spec,
+            critical_z,
+            fast_spec,
+            ids: IdStore3D::Synthetic {
+                prefix: "rec_",
+                len: in_domain,
+            },
+            tags: Vec::new(),
+            records,
+            buckets,
+            in_domain_records: in_domain,
+            outside_scope_records: outside,
+        })
+    }
+
+    pub fn in_domain_count(&self) -> usize {
+        self.in_domain_records
+    }
+
+    pub fn outside_scope_count(&self) -> usize {
+        self.outside_scope_records
+    }
+
+    #[inline]
+    pub fn eval_fast_exact(&self, x: Rat, y: Rat, z: Rat) -> Option<(usize, usize)> {
+        self.fast_spec.eval_exact(&self.spec, x, y, z)
+    }
+
+    /// Zero-allocation exact verdict classification + 3D CSR `k`-NN returning `Some((verdict_idx, count))`.
+    #[inline]
+    pub fn locate3d_knn_raw(
+        &self,
+        x: Rat,
+        y: Rat,
+        z: Rat,
+        k: usize,
+        out: &mut [(f64, u32)],
+    ) -> Option<(usize, usize)> {
+        let (_, v_idx) = self.fast_spec.eval_exact(&self.spec, x, y, z)?;
+        let count = if k > 0 && !out.is_empty() {
+            self.buckets[v_idx].knn_raw(x.to_f64(), y.to_f64(), z.to_f64(), k, out)
+        } else {
+            0
+        };
+        Some((v_idx, count))
     }
 
     pub fn locate3d(
@@ -845,7 +1620,7 @@ impl Cond3DIndex {
         z: Rat,
         k: usize,
     ) -> Result<Cond3DLocateReport, LookupError> {
-        let Some((rule_idx, verdict)) = self.spec.eval_point_exact(x, y, z) else {
+        let Some((rule_idx, v_idx)) = self.fast_spec.eval_exact(&self.spec, x, y, z) else {
             return Ok(Cond3DLocateReport {
                 graph_id: self.spec.graph_id.clone(),
                 status: "outsideScope".to_string(),
@@ -864,6 +1639,7 @@ impl Cond3DIndex {
                 neighbors: Vec::new(),
             });
         };
+        let verdict = &self.verdicts[v_idx];
 
         let (slab_idx, slab_min, slab_max) = self
             .spec
@@ -881,40 +1657,56 @@ impl Cond3DIndex {
         };
 
         let mut neighbors = Vec::new();
-        if k > 0 {
-            if let Some(bucket) = self.by_verdict.get(verdict) {
-                let qx = x.to_f64();
-                let qy = y.to_f64();
-                let qz = z.to_f64();
-                let mut cands: Vec<(f64, BigRat, usize)> = Vec::with_capacity(bucket.len());
-                for &rec_idx in bucket {
-                    let rec = &self.records[rec_idx];
-                    let dx = rec.xf - qx;
-                    let dy = rec.yf - qy;
-                    let dz = rec.zf - qz;
-                    let d2_f = dx * dx + dy * dy + dz * dz;
-                    let bx = BigRat::from_rat(rec.x).sub_br(&BigRat::from_rat(x));
-                    let by = BigRat::from_rat(rec.y).sub_br(&BigRat::from_rat(y));
-                    let bz = BigRat::from_rat(rec.z).sub_br(&BigRat::from_rat(z));
-                    let d2_br = bx
-                        .mul_br(&bx)
-                        .add_br(&by.mul_br(&by))
-                        .add_br(&bz.mul_br(&bz));
-                    cands.push((d2_f, d2_br, rec_idx));
-                }
-                cands.sort_by(|a, b| a.1.cmp_br(&b.1).then_with(|| a.2.cmp(&b.2)));
-                for (d2_f, _, rec_idx) in cands.into_iter().take(k) {
-                    let rec = &self.records[rec_idx];
-                    neighbors.push(Cond3DNeighbor {
-                        id: rec.id.clone(),
-                        x: rec.x,
-                        y: rec.y,
-                        z: rec.z,
-                        dist: d2_f.max(0.0).sqrt(),
-                        verdict: rec.verdict.clone(),
-                        tags: rec.tags.clone(),
-                    });
-                }
+        if k > 0 && !self.buckets[v_idx].record_indices.is_empty() {
+            let mut raw = vec![(0.0f64, 0u32); k];
+            let written =
+                self.buckets[v_idx].knn_raw(x.to_f64(), y.to_f64(), z.to_f64(), k, &mut raw);
+            raw.truncate(written);
+            // Verify any exact floating-point distance ties in arbitrary-precision BigRat
+            if written > 1
+                && raw
+                    .windows(2)
+                    .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0))
+            {
+                raw.sort_by(|a, b| {
+                    let ra = &self.records[a.1 as usize];
+                    let rb = &self.records[b.1 as usize];
+                    let da_br = {
+                        let bx = BigRat::from_rat(ra.x).sub_br(&BigRat::from_rat(x));
+                        let by = BigRat::from_rat(ra.y).sub_br(&BigRat::from_rat(y));
+                        let bz = BigRat::from_rat(ra.z).sub_br(&BigRat::from_rat(z));
+                        bx.mul_br(&bx)
+                            .add_br(&by.mul_br(&by))
+                            .add_br(&bz.mul_br(&bz))
+                    };
+                    let db_br = {
+                        let bx = BigRat::from_rat(rb.x).sub_br(&BigRat::from_rat(x));
+                        let by = BigRat::from_rat(rb.y).sub_br(&BigRat::from_rat(y));
+                        let bz = BigRat::from_rat(rb.z).sub_br(&BigRat::from_rat(z));
+                        bx.mul_br(&bx)
+                            .add_br(&by.mul_br(&by))
+                            .add_br(&bz.mul_br(&bz))
+                    };
+                    da_br.cmp_br(&db_br).then_with(|| a.1.cmp(&b.1))
+                });
+            }
+            for (d2_f, rec_idx) in raw {
+                let r_i = rec_idx as usize;
+                let rec = &self.records[r_i];
+                let r_tags = if r_i < self.tags.len() {
+                    self.tags[r_i].clone()
+                } else {
+                    Vec::new()
+                };
+                neighbors.push(Cond3DNeighbor {
+                    id: self.ids.get_id(r_i),
+                    x: rec.x,
+                    y: rec.y,
+                    z: rec.z,
+                    dist: d2_f.max(0.0).sqrt(),
+                    verdict: self.verdicts[rec.verdict_idx].clone(),
+                    tags: r_tags,
+                });
             }
         }
 
@@ -924,7 +1716,7 @@ impl Cond3DIndex {
             x,
             y,
             z,
-            verdict: Some(verdict.to_string()),
+            verdict: Some(verdict.clone()),
             rule_idx: Some(rule_idx),
             z_slab_index: Some(slab_idx),
             z_slab_min: Some(slab_min),
@@ -1253,6 +2045,120 @@ impl Cond3DIndex {
     }
 }
 
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic 3D benchmark (`build_ms`, `locate_avg_us`, `knn5_raw_avg_us`, `partial_avg_us`).
+pub fn run_cond3d_benchmark(
+    spec: Cond3DSpec,
+    n_records: usize,
+    n_queries: usize,
+) -> Result<Cond3DBenchReport, LookupError> {
+    if n_records == 0 || n_queries == 0 {
+        return Err(LookupError(
+            "cond3d benchmark requires n_records > 0 and n_queries > 0".to_string(),
+        ));
+    }
+    let scale: i128 = 1000;
+    let to_scaled = |v: Rat| -> Result<i128, LookupError> {
+        let s = v.checked_mul(Rat::from_int(scale))?;
+        Ok(s.num / s.den)
+    };
+    let x0 = to_scaled(spec.min_x)?;
+    let sx = (to_scaled(spec.max_x)? - x0).max(1) as u64;
+    let y0 = to_scaled(spec.min_y)?;
+    let sy = (to_scaled(spec.max_y)? - y0).max(1) as u64;
+    let z0 = to_scaled(spec.min_z)?;
+    let sz = (to_scaled(spec.max_z)? - z0).max(1) as u64;
+
+    let mut st: u64 = 0x2026_1217_3D00_0001;
+    let mut coords = Vec::with_capacity(n_records);
+    for _ in 0..n_records {
+        let rx = x0 + ((splitmix64(&mut st) % (sx + 1)) as i128);
+        let ry = y0 + ((splitmix64(&mut st) % (sy + 1)) as i128);
+        let rz = z0 + ((splitmix64(&mut st) % (sz + 1)) as i128);
+        coords.push((
+            Rat::new(rx, scale)?,
+            Rat::new(ry, scale)?,
+            Rat::new(rz, scale)?,
+        ));
+    }
+
+    let t_build = Instant::now();
+    let idx = Cond3DIndex::build_from_coords(spec, &coords)?;
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let mut queries = Vec::with_capacity(n_queries);
+    for _ in 0..n_queries {
+        let rx = x0 + ((splitmix64(&mut st) % (sx + 1)) as i128);
+        let ry = y0 + ((splitmix64(&mut st) % (sy + 1)) as i128);
+        let rz = z0 + ((splitmix64(&mut st) % (sz + 1)) as i128);
+        queries.push((
+            Rat::new(rx, scale)?,
+            Rat::new(ry, scale)?,
+            Rat::new(rz, scale)?,
+        ));
+    }
+
+    let t_loc = Instant::now();
+    let mut sink = 0usize;
+    for &(qx, qy, qz) in &queries {
+        if let Some((ri, vi)) = idx.eval_fast_exact(qx, qy, qz) {
+            sink = sink.wrapping_add(ri ^ vi);
+        }
+    }
+    let locate_avg_us = t_loc.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
+
+    let mut raw_buf = [(0.0f64, 0u32); 5];
+    let t_knn = Instant::now();
+    let mut cliff_violations = 0usize;
+    for &(qx, qy, qz) in &queries {
+        if let Some((v_idx, cnt)) = idx.locate3d_knn_raw(qx, qy, qz, 5, &mut raw_buf) {
+            sink = sink.wrapping_add(cnt);
+            for &(_, ri) in &raw_buf[..cnt] {
+                if idx.records[ri as usize].verdict_idx != v_idx {
+                    cliff_violations += 1;
+                }
+            }
+        }
+    }
+    let knn5_raw_avg_us = t_knn.elapsed().as_secs_f64() * 1_000_000.0 / (n_queries as f64);
+
+    let partial_n = n_queries.min(200);
+    let t_part = Instant::now();
+    let mut early_exits = 0usize;
+    for (qi, &(qx, _qy, qz)) in queries.iter().take(partial_n).enumerate() {
+        let rep = if qi % 2 == 0 {
+            idx.partial3d(None, None, Some(qz))?
+        } else {
+            idx.partial3d(Some(qx), None, None)?
+        };
+        if rep.early_exit {
+            early_exits += 1;
+        }
+    }
+    let partial_avg_us = t_part.elapsed().as_secs_f64() * 1_000_000.0 / (partial_n as f64);
+    let _ = sink;
+
+    Ok(Cond3DBenchReport {
+        graph_id: idx.spec.graph_id.clone(),
+        n_records: idx.in_domain_records,
+        n_queries,
+        critical_z_count: idx.critical_z.len(),
+        build_ms,
+        locate_avg_us,
+        knn5_raw_avg_us,
+        partial_avg_us,
+        partial_early_exit_rate: (early_exits as f64) / (partial_n as f64),
+        cliff_violations,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,5 +2256,91 @@ mod tests {
         let bad_spec =
             load_fixture("fleet-3d-policy.json").replace("\"min\": \"0\"", "\"min\": 0.5");
         assert!(Cond3DSpec::from_json_str(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn cond3d_fast_eval_matches_bigrat_at_large_denominators() {
+        let spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let fast = FastSpec3D::compile(&spec);
+
+        let d1 = 10_000_000_000_000_000_003_i128;
+        let d2 = 10_000_000_000_000_000_007_i128;
+        let d3 = 10_000_000_000_000_000_009_i128;
+        let samples = [
+            Rat::ZERO,
+            Rat::from_int(50),
+            Rat::new(85 * d1 - 1, d1).unwrap(),
+            Rat::new(85 * d2, d2).unwrap(),
+            Rat::new(89 * d3 + d3 - 1, d3).unwrap(),
+            Rat::from_int(95),
+        ];
+        for &x in &samples {
+            for &y in &samples {
+                for &z in &samples {
+                    let ref_ans = spec.eval_point_exact(x, y, z);
+                    let fast_ans = fast.eval_exact(&spec, x, y, z);
+                    assert_eq!(
+                        ref_ans.map(|(ri, vs)| (ri, vs.to_string())),
+                        fast_ans.map(|(ri, vi)| (ri, fast.verdicts[vi].clone()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cond3d_csr_grid_knn_matches_bruteforce_exhaustively() {
+        let spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let mut st: u64 = 0x9123_4567_89AB_CDEF;
+        let mut coords = Vec::with_capacity(600);
+        for i in 0..600 {
+            let rx = if i % 5 == 0 {
+                (splitmix64(&mut st) % 20) as i128
+            } else {
+                (splitmix64(&mut st) % 101) as i128
+            };
+            let ry = (splitmix64(&mut st) % 101) as i128;
+            let rz = (splitmix64(&mut st) % 101) as i128;
+            coords.push((Rat::from_int(rx), Rat::from_int(ry), Rat::from_int(rz)));
+        }
+        let idx = Cond3DIndex::build_from_coords(spec, &coords).unwrap();
+
+        let mut buf = [(0.0f64, 0u32); 5];
+        for qi in 0..80 {
+            let qx = Rat::new((splitmix64(&mut st) % 1000) as i128, 10).unwrap();
+            let qy = Rat::new((splitmix64(&mut st) % 1000) as i128, 10).unwrap();
+            let qz = Rat::new((splitmix64(&mut st) % 1000) as i128, 10).unwrap();
+            let (v_idx, cnt) = idx
+                .locate3d_knn_raw(qx, qy, qz, 5, &mut buf)
+                .expect("in domain");
+
+            let qxf = qx.to_f64();
+            let qyf = qy.to_f64();
+            let qzf = qz.to_f64();
+            let mut brute: Vec<(f64, u32)> = idx
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.verdict_idx == v_idx)
+                .map(|(ri, r)| {
+                    let dx = r.xf - qxf;
+                    let dy = r.yf - qyf;
+                    let dz = r.zf - qzf;
+                    (dx * dx + dy * dy + dz * dz, ri as u32)
+                })
+                .collect();
+            brute.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            brute.truncate(5);
+
+            assert_eq!(cnt, brute.len(), "count mismatch on query {}", qi);
+            for slot in 0..cnt {
+                assert_eq!(
+                    buf[slot].1, brute[slot].1,
+                    "neighbor mismatch at query {}, slot {}",
+                    qi, slot
+                );
+                assert!((buf[slot].0 - brute[slot].0).abs() <= 1e-12);
+            }
+        }
     }
 }

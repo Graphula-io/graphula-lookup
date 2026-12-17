@@ -15,8 +15,9 @@ pub use atlas::{
 };
 pub use bridge::{mine_boundary, BoundaryMiningItem, BoundaryMiningReport, BOUNDARY_SCHEMA_V1};
 pub use cond3d::{
-    parse_records_3d_jsonl, Cond3DIndex, Cond3DLocateReport, Cond3DNeighbor, Cond3DPartialReport,
-    Cond3DRule, Cond3DSpec, Record3DInput, SliceInterval1D, COND3D_SCHEMA_V1,
+    parse_records_3d_jsonl, run_cond3d_benchmark, Cond3DBenchReport, Cond3DIndex,
+    Cond3DLocateReport, Cond3DNeighbor, Cond3DPartialReport, Cond3DRule, Cond3DSpec, FastClause3D,
+    Record3DInput, SliceInterval1D, COND3D_SCHEMA_V1,
 };
 pub use diff::{diff_atlases, AtlasDiffReport, FlippedRecord, FragileRecord};
 pub use error::LookupError;
