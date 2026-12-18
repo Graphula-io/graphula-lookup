@@ -43,20 +43,32 @@
   }
 
   function parseRat(v) {
-    if (typeof v === "number") return parseRat(String(v));
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new Error(`non-finite number '${v}'`);
+      return parseRat(String(v));
+    }
     const s = String(v).trim();
+    if (!s) throw new Error("empty rational");
     if (s.includes("/")) {
-      const [ns, ds] = s.split("/");
-      return normRat(BigInt(ns.trim()), BigInt(ds.trim()));
+      const parts = s.split("/");
+      if (parts.length !== 2) throw new Error(`malformed fraction '${s}'`);
+      const ns = parts[0].trim();
+      const ds = parts[1].trim();
+      if (!/^[+-]?\d+$/.test(ns) || !/^[+-]?\d+$/.test(ds)) {
+        throw new Error(`malformed rational '${s}'`);
+      }
+      return normRat(BigInt(ns), BigInt(ds));
     }
     if (s.includes(".")) {
+      if (!/^[+-]?\d+\.\d+$/.test(s)) throw new Error(`malformed decimal '${s}'`);
       const neg = s.startsWith("-");
       const body = neg || s.startsWith("+") ? s.slice(1) : s;
       const [ip, fp] = body.split(".");
       const scale = 10n ** BigInt(fp.length);
-      const raw = BigInt((ip || "0") + fp);
+      const raw = BigInt(ip + fp);
       return normRat(neg ? -raw : raw, scale);
     }
+    if (!/^[+-]?\d+$/.test(s)) throw new Error(`malformed integer '${s}'`);
     return normRat(BigInt(s), 1n);
   }
 
@@ -66,9 +78,6 @@
   function ratMul(a, b) {
     return normRat(a.n * b.n, a.d * b.d);
   }
-  function ratSub(a, b) {
-    return normRat(a.n * b.d - b.n * a.d, a.d * b.d);
-  }
   function ratCmp(a, b) {
     const diff = a.n * b.d - b.n * a.d;
     return diff < 0n ? -1 : diff > 0n ? 1 : 0;
@@ -77,6 +86,14 @@
     if (typeof v === "number") return v;
     const r = parseRat(v);
     return Number(r.n) / Number(r.d);
+  }
+
+  function regimeOutputVerdict(reg, atlasOutput) {
+    const outObj = (reg && reg.outputs) || {};
+    const key = atlasOutput && outObj[atlasOutput] ? atlasOutput : Object.keys(outObj)[0];
+    const cell = key ? outObj[key] : null;
+    const aw = cell && cell.at_witness ? cell.at_witness : null;
+    return aw ? (aw.sym || String(aw.value)) : "unknown";
   }
 
   function evalLinearSide(expr, vars) {
@@ -122,29 +139,28 @@
   }
 
   function evalSpec3dExact(spec, pt) {
+    const rx = parseRat(pt.x);
+    const ry = parseRat(pt.y);
+    const rz = parseRat(pt.z);
+    if (
+      ratCmp(rx, parseRat(spec.axis_x.min)) < 0 ||
+      ratCmp(rx, parseRat(spec.axis_x.max)) > 0 ||
+      ratCmp(ry, parseRat(spec.axis_y.min)) < 0 ||
+      ratCmp(ry, parseRat(spec.axis_y.max)) > 0 ||
+      ratCmp(rz, parseRat(spec.axis_z.min)) < 0 ||
+      ratCmp(rz, parseRat(spec.axis_z.max)) > 0
+    ) {
+      return "outsideScope";
+    }
     const vars = {
-      [spec.axis_x.name]: parseRat(pt.x),
-      [spec.axis_y.name]: parseRat(pt.y),
-      [spec.axis_z.name]: parseRat(pt.z),
+      [spec.axis_x.name]: rx,
+      [spec.axis_y.name]: ry,
+      [spec.axis_z.name]: rz,
     };
     for (const r of spec.rules) {
       if (evalClause(r.when, vars)) return r.verdict;
     }
     return spec.default;
-  }
-
-  function pointInPolyExact(poly, xNum, yNum) {
-    // Compare ray-casting + boundary exact check in float only for fallback when atlas lookup isn't cached;
-    // primary classification for 2D comes straight from WASM gl_index_locate_json!
-    let inside = false;
-    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-      const xi = ratToNum(poly[i].x), yi = ratToNum(poly[i].y);
-      const xj = ratToNum(poly[j].x), yj = ratToNum(poly[j].y);
-      if ((yi > yNum) !== (yj > yNum) && xNum < ((xj - xi) * (yNum - yi)) / (yj - yi) + xi) {
-        inside = !inside;
-      }
-    }
-    return inside;
   }
 
   class WasmEngine {
@@ -176,8 +192,8 @@
     }
 
     lastError() {
-      const len = Number(this.e.gl_last_error_len());
-      const ptr = Number(this.e.gl_last_error_ptr());
+      const len = this.e.gl_last_error_len() >>> 0;
+      const ptr = this.e.gl_last_error_ptr() >>> 0;
       if (!ptr || len === 0) return "unknown WASM FFI error";
       return this.dec.decode(new Uint8Array(this.e.memory.buffer, ptr, len));
     }
@@ -185,7 +201,7 @@
     withBytes(strOrBytes, fn) {
       const buf = typeof strOrBytes === "string" ? this.enc.encode(strOrBytes) : strOrBytes;
       if (!buf || buf.length === 0) return fn(0, 0);
-      const ptr = Number(this.e.gl_alloc(buf.length));
+      const ptr = this.e.gl_alloc(buf.length) >>> 0;
       if (!ptr) throw new Error("gl_alloc failed");
       new Uint8Array(this.e.memory.buffer, ptr, buf.length).set(buf);
       try {
@@ -196,10 +212,10 @@
     }
 
     takeJson(ptr) {
-      const p = Number(ptr);
+      const p = ptr >>> 0;
       if (!p) throw new Error(this.lastError());
       try {
-        const len = Number(this.e.gl_cstr_len(p));
+        const len = this.e.gl_cstr_len(p) >>> 0;
         const txt = this.dec.decode(new Uint8Array(this.e.memory.buffer, p, len));
         return JSON.parse(txt);
       } finally {
@@ -214,7 +230,7 @@
     newIndex2d(atlasJson, recsJsonl) {
       return this.withBytes(atlasJson, (ap, al) =>
         this.withBytes(recsJsonl, (rp, rl) => {
-          const h = Number(this.e.gl_index_new(ap, al, rp, rl));
+          const h = this.e.gl_index_new(ap, al, rp, rl) >>> 0;
           if (!h) throw new Error(this.lastError());
           return h;
         })
@@ -222,7 +238,7 @@
     }
 
     freeIndex2d(h) {
-      if (h) this.e.gl_index_free(h);
+      if (h) this.e.gl_index_free(h >>> 0);
     }
 
     locate2d(h, xStr, yStr, k) {
@@ -263,26 +279,48 @@
       );
     }
 
-    cond3dLocate(specStr, recsJsonl, xStr, yStr, zStr, k) {
+    newCond3dIndex(specStr, recsJsonl) {
       return this.withBytes(specStr, (sp, sl) =>
-        this.withBytes(recsJsonl, (rp, rl) =>
-          this.withBytes(xStr, (xp, xl) =>
-            this.withBytes(yStr, (yp, yl) =>
-              this.withBytes(zStr, (zp, zl) =>
-                this.takeJson(this.e.gl_cond3d_locate_json(sp, sl, rp, rl, xp, xl, yp, yl, zp, zl, k))
-              )
-            )
+        this.withBytes(recsJsonl, (rp, rl) => {
+          const h = this.e.gl_cond3d_index_new(sp, sl, rp, rl) >>> 0;
+          if (!h) throw new Error(this.lastError());
+          return h;
+        })
+      );
+    }
+
+    freeCond3dIndex(h) {
+      if (h) this.e.gl_cond3d_index_free(h >>> 0);
+    }
+
+    locateCond3dIndex(h, xStr, yStr, zStr, k) {
+      return this.withBytes(xStr, (xp, xl) =>
+        this.withBytes(yStr, (yp, yl) =>
+          this.withBytes(zStr, (zp, zl) =>
+            this.takeJson(this.e.gl_cond3d_index_locate_json(h >>> 0, xp, xl, yp, yl, zp, zl, k))
           )
         )
       );
     }
 
-    cond3dPartial(specStr, xStr, yStr, zStr) {
-      return this.withBytes(specStr, (sp, sl) =>
-        this.withBytes(xStr || "", (xp, xl) =>
-          this.withBytes(yStr || "", (yp, yl) =>
-            this.withBytes(zStr || "", (zp, zl) =>
-              this.takeJson(this.e.gl_cond3d_partial_json(sp, sl, xp, xl, yp, yl, zp, zl))
+    partialCond3dIndex(h, xStr, yStr, zStr) {
+      return this.withBytes(xStr || "", (xp, xl) =>
+        this.withBytes(yStr || "", (yp, yl) =>
+          this.withBytes(zStr || "", (zp, zl) =>
+            this.takeJson(this.e.gl_cond3d_index_partial_json(h >>> 0, xp, xl, yp, yl, zp, zl))
+          )
+        )
+      );
+    }
+
+    counterfactualCond3dIndex(h, xStr, yStr, zStr, targetStr, k) {
+      return this.withBytes(xStr, (xp, xl) =>
+        this.withBytes(yStr, (yp, yl) =>
+          this.withBytes(zStr, (zp, zl) =>
+            this.withBytes(targetStr, (tp, tl) =>
+              this.takeJson(
+                this.e.gl_cond3d_index_counterfactual_json(h >>> 0, xp, xl, yp, yl, zp, zl, tp, tl, k)
+              )
             )
           )
         )
@@ -295,24 +333,6 @@
           this.withBytes(recsJsonl, (rp, rl) =>
             this.withBytes(epsStr, (ep, el) =>
               this.takeJson(this.e.gl_cond3d_diff_json(op, ol, np, nl, rp, rl, ep, el, limit))
-            )
-          )
-        )
-      );
-    }
-
-    cond3dCounterfactual(specStr, recsJsonl, xStr, yStr, zStr, targetStr, k) {
-      return this.withBytes(specStr, (sp, sl) =>
-        this.withBytes(recsJsonl, (rp, rl) =>
-          this.withBytes(xStr, (xp, xl) =>
-            this.withBytes(yStr, (yp, yl) =>
-              this.withBytes(zStr, (zp, zl) =>
-                this.withBytes(targetStr, (tp, tl) =>
-                  this.takeJson(
-                    this.e.gl_cond3d_counterfactual_json(sp, sl, rp, rl, xp, xl, yp, yl, zp, zl, tp, tl, k)
-                  )
-                )
-              )
             )
           )
         )
@@ -473,43 +493,49 @@
         return { intent: "cliff_band" };
       }
 
-      const numRe = "(-?\\d+(?:\\.\\d+)?(?:\\/\\d+)?)";
+      const numTok = "([+-]?\\d+(?:\\.\\d+)?(?:/[+-]?\\d+(?:\\.\\d+)?)?)";
       const matchNamed = (pat) => {
-        const m = q.match(new RegExp(`(?:${pat})\\s*(?:is|of|at|=|:)?\\s*${numRe}`, "i"));
-        return m ? Math.round(ratToNum(m[1])) : null;
+        const m = q.match(new RegExp(`\\b(?:${pat})\\b\\s*(?:is|of|at|=|:)?\\s*${numTok}`, "i"));
+        if (!m) return null;
+        const tok = m[1];
+        parseRat(tok);
+        return tok;
       };
 
-      let xVal = null;
-      let yVal = null;
-      let zVal = null;
+      let xStr = null;
+      let yStr = null;
+      let zStr = null;
       if (mode === "csv2d") {
-        xVal = matchNamed("load_pct|load|x");
-        yVal = matchNamed("error_rate_bps|error_rate|error|bps|y");
+        xStr = matchNamed("load_pct|load|x");
+        yStr = matchNamed("error_rate_bps|error_rate|error|bps|y");
       } else if (mode === "covtype3d") {
-        xVal = matchNamed("elevation|elev|x");
-        yVal = matchNamed("slope|y");
-        zVal = matchNamed("fire_dist|fire|dist|z");
+        xStr = matchNamed("elevation|elev|x");
+        yStr = matchNamed("slope|y");
+        zStr = matchNamed("fire_dist|fire|dist|z");
       } else {
-        xVal = matchNamed("source_trust|trust|x");
-        yVal = matchNamed("velocity|speed|y");
-        zVal = matchNamed("age_hours|age|hours|z");
+        xStr = matchNamed("source_trust|trust|x");
+        yStr = matchNamed("velocity|speed|y");
+        zStr = matchNamed("age_hours|age|hours|z");
       }
 
-      if (xVal === null && yVal === null && zVal === null) {
-        const bare = Array.from(q.matchAll(/-?\d+(?:\.\d+)?(?:\/\d+)?/g)).map((m) => Math.round(ratToNum(m[0])));
-        if (bare.length >= 1) xVal = bare[0];
-        if (bare.length >= 2) yVal = bare[1];
-        if (mode !== "csv2d" && bare.length >= 3) zVal = bare[2];
+      if (xStr === null && yStr === null && zStr === null) {
+        const bare = Array.from(q.matchAll(/[+-]?\d+(?:\.\d+)?(?:\/[+-]?\d+(?:\.\d+)?)?/g)).map((m) => {
+          parseRat(m[0]);
+          return m[0];
+        });
+        if (bare.length >= 1) xStr = bare[0];
+        if (bare.length >= 2) yStr = bare[1];
+        if (mode !== "csv2d" && bare.length >= 3) zStr = bare[2];
       }
 
-      const provided = [xVal, yVal, ...(mode === "csv2d" ? [] : [zVal])].filter((v) => v !== null).length;
+      const provided = [xStr, yStr, ...(mode === "csv2d" ? [] : [zStr])].filter((v) => v !== null).length;
       const needed = mode === "csv2d" ? 2 : 3;
-      const partialCue = /\b(skip|without|missing|only|need|llm|enrichment|early[- ]exit)\b/i.test(q);
+      const partialCue = /\b(skip|without|missing|early[- ]exit|partial)\b/i.test(q);
       if (provided > 0 && (provided < needed || partialCue)) {
-        return { intent: "partial", x: xVal, y: yVal, z: zVal, target };
+        return { intent: "partial", xStr, yStr, zStr, target };
       }
       if (provided >= needed) {
-        return { intent: "locate", x: xVal, y: yVal, z: zVal, target };
+        return { intent: "locate", xStr, yStr, zStr, target };
       }
       return { intent: "help" };
     }
@@ -538,13 +564,17 @@
     let state = {
       mode: "news3d",
       z: 12,
-      query: { x: 60, y: 40 },
+      zStr: "12",
+      query: { x: 60, y: 40, xStr: "60", yStr: "40" },
       target: "auto_publish",
       eps: 8,
       atlas2d: null,
-      atlas2dStr: "",
       handle2d: 0,
+      handle3d: 0,
       sliceAtlas: null,
+      sliceCache: new Map(),
+      sliceHandle2d: 0,
+      sliceHandleKey: "",
       criticalZ: [],
       records: [],
       exactVerdictsByIdx: [],
@@ -617,7 +647,7 @@
       // Regime polygons
       const verdictSet = new Set();
       for (const reg of atlas.regimes || []) {
-        const v = reg.outputs.verdict.at_witness.sym || String(reg.outputs.verdict.at_witness.value);
+        const v = regimeOutputVerdict(reg, atlas.output);
         verdictSet.add(v);
         const st = styleFor(v);
         const ptsAttr = reg.vertices
@@ -633,7 +663,7 @@
       // Active label-flip cliff seams
       const regimeVerdict = {};
       for (const r of atlas.regimes || []) {
-        regimeVerdict[r.index] = r.outputs.verdict.at_witness.sym || String(r.outputs.verdict.at_witness.value);
+        regimeVerdict[r.index] = regimeOutputVerdict(r, atlas.output);
       }
       for (const adj of atlas.adjacencies || []) {
         if (regimeVerdict[adj.left_regime] === regimeVerdict[adj.right_regime]) continue;
@@ -661,9 +691,12 @@
         dot.style.cursor = "pointer";
         dot.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          state.query = { x: Math.round(r.x), y: Math.round(r.y) };
+          const rx = Math.round(r.x);
+          const ry = Math.round(r.y);
+          state.query = { x: rx, y: ry, xStr: String(rx), yStr: String(ry) };
           if (state.mode !== "csv2d") {
             state.z = Math.round(r.z);
+            state.zStr = String(state.z);
             els.zSlider.value = String(state.z);
             els.zValue.textContent = String(state.z);
             refreshSliceAndQueries();
@@ -768,9 +801,9 @@
     function runPointInspection(skipAnswerSync) {
       if (!wasm) return;
       const t0 = performance.now();
-      const xStr = String(state.query.x);
-      const yStr = String(state.query.y);
-      const zStr = String(state.z);
+      const xStr = String(state.query.xStr ?? state.query.x);
+      const yStr = String(state.query.yStr ?? state.query.y);
+      const zStr = String(state.zStr ?? state.z);
       let locRes = null;
       let cfRes = null;
 
@@ -778,9 +811,8 @@
         locRes = wasm.locate2d(state.handle2d, xStr, yStr, 5);
         cfRes = wasm.counterfactual2d(state.handle2d, xStr, yStr, state.target, 5);
       } else {
-        const preset = state.mode === "news3d" ? presets.news3d : presets.covtype3d;
-        locRes = wasm.cond3dLocate(preset.v1SpecStr, preset.recordsJsonl, xStr, yStr, zStr, 5);
-        cfRes = wasm.cond3dCounterfactual(preset.v1SpecStr, preset.recordsJsonl, xStr, yStr, zStr, state.target, 5);
+        locRes = wasm.locateCond3dIndex(state.handle3d, xStr, yStr, zStr, 5);
+        cfRes = wasm.counterfactualCond3dIndex(state.handle3d, xStr, yStr, zStr, state.target, 5);
       }
 
       const elapsedMs = (performance.now() - t0).toFixed(2);
@@ -845,9 +877,9 @@
 
     function runPartialCheck() {
       if (!wasm) return;
-      const kx = els.chkX.checked ? String(state.query.x) : "";
-      const ky = els.chkY.checked ? String(state.query.y) : "";
-      const kz = els.chkZ.checked ? String(state.z) : "";
+      const kx = els.chkX.checked ? String(state.query.xStr ?? state.query.x) : "";
+      const ky = els.chkY.checked ? String(state.query.yStr ?? state.query.y) : "";
+      const kz = els.chkZ.checked ? String(state.zStr ?? state.z) : "";
       let res;
       if (state.mode === "csv2d") {
         if (kx && !ky) res = wasm.partial2d(state.handle2d, 0, kx);
@@ -855,13 +887,18 @@
         else if (kx && ky) res = wasm.locate2d(state.handle2d, kx, ky, 3);
         else res = { status: "unresolved", early_exit: false, note: "check x or y to test partial early-exit" };
       } else {
-        const preset = state.mode === "news3d" ? presets.news3d : presets.covtype3d;
-        res = wasm.cond3dPartial(preset.v1SpecStr, kx, ky, kz);
+        res = wasm.partialCond3dIndex(state.handle3d, kx, ky, kz);
       }
 
       if (res.early_exit) {
         els.partialBanner.className = "partial-banner early";
         els.partialBanner.textContent = `EARLY EXIT — verdict "${res.verdict}" locked; skip remaining enrichment`;
+      } else if (res.status === "determined") {
+        els.partialBanner.className = "partial-banner early";
+        els.partialBanner.textContent = `DETERMINED — verdict "${res.verdict}" (all axes provided)`;
+      } else if (res.status === "outsideScope") {
+        els.partialBanner.className = "partial-banner err";
+        els.partialBanner.textContent = "OUTSIDE SCOPE — provided axes lie outside domain";
       } else {
         els.partialBanner.className = "partial-banner open";
         const avail = res.reachable_verdicts || res.possible_verdicts || [];
@@ -878,26 +915,34 @@
       if (state.mode === "csv2d") {
         cb = wasm.cliffBand2d(state.handle2d, String(state.eps), 12);
       } else {
-        const b = state.axBounds;
-        const projAtlas = JSON.parse(JSON.stringify(state.sliceAtlas));
         const zWin = state.mode === "covtype3d" ? 900 : 14;
-        const subset = state.records
-          .filter((r) => Math.abs(r.z - state.z) <= zWin)
-          .map((r) => JSON.stringify({ id: r.id, x: Math.round(r.x), y: Math.round(r.y) }))
-          .join("\n");
         const scaledEps = state.mode === "covtype3d" ? String(state.eps * 8) : String(state.eps);
-        if (!subset) {
-          els.cliffSummary.textContent = `0 records near z=${state.z} (+/- ${zWin})`;
+        const key = `${state.mode}|${state.zStr ?? state.z}`;
+        if (state.sliceHandleKey !== key) {
+          if (state.sliceHandle2d) {
+            wasm.freeIndex2d(state.sliceHandle2d);
+            state.sliceHandle2d = 0;
+          }
+          state.sliceHandleKey = key;
+          const ax = state.axBounds;
+          const subset = state.records
+            .filter((r) => Math.abs(r.z - state.z) <= zWin)
+            .map((r) => {
+              const xv = r.raw[ax.xName] !== undefined ? r.raw[ax.xName] : (r.raw.x !== undefined ? r.raw.x : r.x);
+              const yv = r.raw[ax.yName] !== undefined ? r.raw[ax.yName] : (r.raw.y !== undefined ? r.raw.y : r.y);
+              return JSON.stringify({ id: r.id, x: xv, y: yv });
+            })
+            .join("\n");
+          if (subset) {
+            state.sliceHandle2d = wasm.newIndex2d(JSON.stringify(state.sliceAtlas), subset);
+          }
+        }
+        if (!state.sliceHandle2d) {
+          els.cliffSummary.textContent = `0 records near z=${state.zStr ?? state.z} (+/- ${zWin})`;
           clearEl(els.cliffList);
           return;
         }
-        const th = wasm.newIndex2d(JSON.stringify(projAtlas), subset);
-        try {
-          cb = wasm.cliffBand2d(th, scaledEps, 12);
-        } finally {
-          wasm.freeIndex2d(th);
-        }
-        void b;
+        cb = wasm.cliffBand2d(state.sliceHandle2d, scaledEps, 12);
       }
 
       els.cliffSummary.textContent = `total_hits=${cb.total_hits} within eps=${cb.eps} (showing top ${(cb.hits || []).length})`;
@@ -912,7 +957,12 @@
         row.appendChild(left);
         row.appendChild(right);
         row.addEventListener("click", () => {
-          state.query = { x: Math.round(ratToNum(hit.x)), y: Math.round(ratToNum(hit.y)) };
+          state.query = {
+            x: ratToNum(hit.x),
+            y: ratToNum(hit.y),
+            xStr: String(hit.x),
+            yStr: String(hit.y),
+          };
           state.target = hit.target_verdict;
           els.targetSelect.value = state.target;
           runPointInspection();
@@ -924,140 +974,174 @@
 
     function runQuestion(text) {
       if (!wasm) return;
-      const parsed = parseQuestion(text, state.mode);
-      if (parsed.intent === "help") {
-        renderPlainAnswer(
-          "Could not parse coordinates from that question — try naming values like:",
-          [
-            state.mode === "news3d"
-              ? 'Example: "trust 60, velocity 40, age 12" or "trust 15 skip LLM" or "borderline queue" or "diff v1 v2".'
-              : state.mode === "csv2d"
-              ? 'Example: "load 20, error 20 shed" or "error 80 skip load" or "borderline".'
-              : 'Example: "elevation 2950, slope 18, fire 1600" or "fire 300 skip" or "diff v1 v2".',
-          ],
-          "tone-warn"
-        );
-        return;
-      }
-
-      if (parsed.intent === "diff") {
-        if (state.mode === "csv2d") {
+      try {
+        const parsed = parseQuestion(text, state.mode);
+        if (parsed.intent === "help") {
           renderPlainAnswer(
-            "Rollout diff compares 3D policies — switch to Tab 1 (News 3D) or Tab 3 (Forest Covertype).",
-            ["Use the CSV editor on the right in Tab 2 to edit rules and recompile live in WASM."],
+            "Could not parse coordinates from that question — try naming values like:",
+            [
+              state.mode === "news3d"
+                ? 'Example: "trust 60, velocity 40, age 12" or "trust 15 skip LLM" or "borderline queue" or "diff v1 v2".'
+                : state.mode === "csv2d"
+                ? 'Example: "load 20, error 20 shed" or "error 80 skip load" or "borderline".'
+                : 'Example: "elevation 2950, slope 18, fire 1600" or "fire 300 skip" or "diff v1 v2".',
+            ],
             "tone-warn"
           );
           return;
         }
-        const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
-        const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, "5", 15);
-        els.diffReceipt.textContent = JSON.stringify(
-          {
-            n_records: d.n_records,
-            flipped_count: d.flipped_count,
-            flip_rate: d.flip_rate,
-            newly_near_cliff_count: d.newly_near_cliff_count,
-            transition_matrix: d.transition_matrix,
-            slab_flips: d.slab_flips,
-          },
-          null,
-          2
-        );
-        const topMoves = Object.entries(d.transition_matrix || {})
-          .filter(([k]) => !k.startsWith("same") && k.split("->")[0] !== k.split("->")[1])
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
-          .map(([k, v]) => `${k} (${v})`)
-          .join(", ");
-        renderPlainAnswer(
-          `Answer: Tightening v1 -> v2 flips ${d.flipped_count} of ${d.n_records} archived records (${(Number(d.flip_rate) * 100).toFixed(1)}%).`,
-          [
-            topMoves ? `Largest shifts: ${topMoves}.` : "Inspect full transition counts in Panel 4 on the right.",
-            `${d.newly_near_cliff_count} records moved into the near-cliff watch band.`,
-          ],
-          "tone-warn"
-        );
-        return;
-      }
 
-      if (parsed.intent === "cliff_band") {
-        const cb = runCliffBandQueue();
-        const topPreview = (cb && cb.hits ? cb.hits : [])
-          .slice(0, 3)
-          .map((h) => `${h.id} (${h.verdict} -> ${h.target_verdict}, dist=${Number(h.cliff_dist).toFixed(2)})`)
-          .join("; ");
-        renderPlainAnswer(
-          `Answer: ${cb ? cb.total_hits : 0} records sit inside borderline radius eps=${cb ? cb.eps : state.eps} on this slice.`,
-          [
-            topPreview ? `Closest to flipping: ${topPreview}.` : "Drag eps wider or change the z slice to inspect nearby records.",
-            "Click any item in Panel 3 on the right to inspect its neighbors and counterfactual fix.",
-          ],
-          "tone-warn"
-        );
-        return;
-      }
-
-      if (parsed.x !== null) state.query.x = parsed.x;
-      if (parsed.y !== null) state.query.y = parsed.y;
-      if (parsed.z !== null && state.mode !== "csv2d") {
-        state.z = parsed.z;
-        els.zSlider.value = String(state.z);
-        els.zValue.textContent = String(state.z);
-      }
-      if (parsed.target && Array.from(els.targetSelect.options).some((o) => o.value === parsed.target)) {
-        state.target = parsed.target;
-        els.targetSelect.value = state.target;
-      }
-
-      if (parsed.intent === "partial") {
-        els.chkX.checked = parsed.x !== null;
-        els.chkY.checked = parsed.y !== null;
-        if (state.mode !== "csv2d") els.chkZ.checked = parsed.z !== null;
-        if (state.mode !== "csv2d" && parsed.z !== null) {
-          refreshSliceAndQueries(true);
-        } else {
-          runPointInspection(true);
-        }
-        const partRes = runPartialCheck();
-        const missing = (partRes && (partRes.missing_axes || (partRes.missing_axis ? [partRes.missing_axis] : []))) || [];
-        if (partRes && partRes.early_exit) {
-          renderPlainAnswer(
-            `Answer: YES — verdict "${partRes.verdict}" is already locked; skip ${missing.join(", ") || "remaining checks"}!`,
-            [
-              "With 0 false certainties, every possible value of the missing signal still lands in this exact regime.",
-              "See exact partial proof in Panel 2 on the right.",
-            ],
-            "tone-good"
+        if (parsed.intent === "diff") {
+          if (state.mode === "csv2d") {
+            renderPlainAnswer(
+              "Rollout diff compares 3D policies — switch to Tab 1 (News 3D) or Tab 3 (Forest Covertype).",
+              ["Use the CSV editor on the right in Tab 2 to edit rules and recompile live in WASM."],
+              "tone-warn"
+            );
+            return;
+          }
+          const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
+          const diffEps = state.mode === "covtype3d" ? "15" : "5";
+          const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, diffEps, 15);
+          els.diffReceipt.textContent = JSON.stringify(
+            {
+              n_records: d.n_records,
+              flipped_count: d.flipped_count,
+              flip_rate: d.flip_rate,
+              newly_near_cliff_count: d.newly_near_cliff_count,
+              transition_matrix: d.transition_matrix,
+              slab_flips: d.slab_flips,
+            },
+            null,
+            2
           );
-        } else {
-          const avail = (partRes && (partRes.reachable_verdicts || partRes.possible_verdicts)) || [];
+          const topMoves = Object.entries(d.transition_matrix || {})
+            .filter(([k]) => !k.startsWith("same") && k.split("->")[0] !== k.split("->")[1])
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([k, v]) => `${k} (${v})`)
+            .join(", ");
           renderPlainAnswer(
-            `Answer: WAIT — missing ${missing.join(", ") || "fields"} can still change the outcome.`,
+            `Answer: Tightening v1 -> v2 flips ${d.flipped_count} of ${d.n_records} archived records (${(Number(d.flip_rate) * 100).toFixed(1)}%).`,
             [
-              `Possible verdicts right now: [${avail.join(", ")}].`,
-              partRes && partRes.intervals_1d
-                ? `Exact thresholds computed along ${partRes.intervals_1d_axis} (see Panel 2 on the right).`
-                : "Cannot safely skip downstream enrichment without risking wrong classification.",
+              topMoves ? `Largest shifts: ${topMoves}.` : "Inspect full transition counts in Panel 4 on the right.",
+              `${d.newly_near_cliff_count} records moved into the near-cliff watch band.`,
             ],
             "tone-warn"
           );
+          return;
         }
-        return;
-      }
 
-      els.chkX.checked = true;
-      els.chkY.checked = true;
-      if (state.mode !== "csv2d") {
-        els.chkZ.checked = true;
-        refreshSliceAndQueries(false);
-      } else {
-        runPointInspection(false);
+        if (parsed.intent === "cliff_band") {
+          const cb = runCliffBandQueue();
+          const topPreview = (cb && cb.hits ? cb.hits : [])
+            .slice(0, 3)
+            .map((h) => `${h.id} (${h.verdict} -> ${h.target_verdict}, dist=${Number(h.cliff_dist).toFixed(2)})`)
+            .join("; ");
+          renderPlainAnswer(
+            `Answer: ${cb ? cb.total_hits : 0} records sit inside borderline radius eps=${cb ? cb.eps : state.eps} on this slice.`,
+            [
+              topPreview ? `Closest to flipping: ${topPreview}.` : "Drag eps wider or change the z slice to inspect nearby records.",
+              "Click any item in Panel 3 on the right to inspect its neighbors and counterfactual fix.",
+            ],
+            "tone-warn"
+          );
+          return;
+        }
+
+        if (parsed.xStr !== null) {
+          state.query.xStr = parsed.xStr;
+          state.query.x = ratToNum(parsed.xStr);
+        }
+        if (parsed.yStr !== null) {
+          state.query.yStr = parsed.yStr;
+          state.query.y = ratToNum(parsed.yStr);
+        }
+        if (parsed.zStr !== null && state.mode !== "csv2d") {
+          state.zStr = parsed.zStr;
+          state.z = ratToNum(parsed.zStr);
+          els.zSlider.value = String(state.z);
+          els.zValue.textContent = parsed.zStr;
+        }
+        if (parsed.target && Array.from(els.targetSelect.options).some((o) => o.value === parsed.target)) {
+          state.target = parsed.target;
+          els.targetSelect.value = state.target;
+        }
+
+        if (parsed.intent === "partial") {
+          els.chkX.checked = parsed.xStr !== null;
+          els.chkY.checked = parsed.yStr !== null;
+          if (state.mode !== "csv2d") els.chkZ.checked = parsed.zStr !== null;
+          if (state.mode !== "csv2d" && parsed.zStr !== null) {
+            refreshSliceAndQueries(true);
+          } else {
+            runPointInspection(true);
+          }
+          const partRes = runPartialCheck();
+          const missing = (partRes && (partRes.missing_axes || (partRes.missing_axis ? [partRes.missing_axis] : []))) || [];
+          if (partRes && partRes.early_exit) {
+            renderPlainAnswer(
+              `Answer: YES — verdict "${partRes.verdict}" is already locked; skip ${missing.join(", ") || "remaining checks"}!`,
+              [
+                "With 0 false certainties, every possible value of the missing signal still lands in this exact regime.",
+                "See exact partial proof in Panel 2 on the right.",
+              ],
+              "tone-good"
+            );
+          } else if (partRes && partRes.status === "determined") {
+            renderPlainAnswer(
+              `Answer: Verdict "${partRes.verdict}" is determined (all axes provided).`,
+              ["See exact receipt in Panel 2 on the right."],
+              answerToneForVerdict(partRes.verdict)
+            );
+          } else if (partRes && partRes.status === "outsideScope") {
+            renderPlainAnswer(
+              "FAIL-CLOSED: Provided axes lie outside the policy domain.",
+              ["Clamp inputs inside the declared axis range."],
+              "tone-bad"
+            );
+          } else {
+            const avail = (partRes && (partRes.reachable_verdicts || partRes.possible_verdicts)) || [];
+            renderPlainAnswer(
+              `Answer: WAIT — missing ${missing.join(", ") || "fields"} can still change the outcome.`,
+              [
+                `Possible verdicts right now: [${avail.join(", ")}].`,
+                partRes && partRes.intervals_1d
+                  ? `Exact thresholds computed along ${partRes.intervals_1d_axis} (see Panel 2 on the right).`
+                  : "Cannot safely skip downstream enrichment without risking wrong classification.",
+              ],
+              "tone-warn"
+            );
+          }
+          return;
+        }
+
+        els.chkX.checked = true;
+        els.chkY.checked = true;
+        if (state.mode !== "csv2d") {
+          els.chkZ.checked = true;
+          refreshSliceAndQueries(false);
+        } else {
+          runPointInspection(false);
+        }
+      } catch (err) {
+        renderPlainAnswer("FAIL-CLOSED: Query rejected", [err.message || String(err)], "tone-bad");
       }
     }
 
     function refreshSliceAndQueries(skipAnswerSync) {
       const preset = state.mode === "news3d" ? presets.news3d : presets.covtype3d;
-      const sliceRep = wasm.cond3dSlice(preset.v1SpecStr, 2, String(state.z));
+      const zKey = String(state.zStr ?? state.z);
+      const cacheKey = `${state.mode}|${zKey}`;
+      let sliceRep = state.sliceCache.get(cacheKey);
+      if (!sliceRep) {
+        sliceRep = wasm.cond3dSlice(preset.v1SpecStr, 2, zKey);
+        if (state.sliceCache.size >= 48) {
+          const oldestKey = state.sliceCache.keys().next().value;
+          state.sliceCache.delete(oldestKey);
+        }
+        state.sliceCache.set(cacheKey, sliceRep);
+      }
       state.sliceAtlas = sliceRep.atlas;
       state.criticalZ = sliceRep.critical_z || [];
 
@@ -1068,9 +1152,10 @@
         chip.className = "z-chip";
         chip.textContent = `z=${cz}`;
         chip.addEventListener("click", () => {
-          state.z = Math.round(ratToNum(cz));
+          state.zStr = String(cz);
+          state.z = ratToNum(cz);
           els.zSlider.value = String(state.z);
-          els.zValue.textContent = String(state.z);
+          els.zValue.textContent = state.zStr;
           refreshSliceAndQueries();
         });
         els.critZChips.appendChild(chip);
@@ -1088,24 +1173,43 @@
         wasm.freeIndex2d(state.handle2d);
         state.handle2d = nextHandle;
         state.atlas2d = compiled;
-        state.atlas2dStr = compiledStr;
-        const dom = compiled.domain;
+        let xMin = Infinity;
+        let xMax = -Infinity;
+        let yMin = Infinity;
+        let yMax = -Infinity;
+        const regimeVerdictSet = new Set();
+        for (const reg of compiled.regimes || []) {
+          regimeVerdictSet.add(regimeOutputVerdict(reg, compiled.output));
+          for (const pt of reg.vertices || []) {
+            const xv = ratToNum(pt.x);
+            const yv = ratToNum(pt.y);
+            if (xv < xMin) xMin = xv;
+            if (xv > xMax) xMax = xv;
+            if (yv < yMin) yMin = yv;
+            if (yv > yMax) yMax = yv;
+          }
+        }
         state.axBounds = {
-          xMin: ratToNum(dom.x[0]),
-          xMax: ratToNum(dom.x[1]),
-          yMin: ratToNum(dom.y[0]),
-          yMax: ratToNum(dom.y[1]),
-          xName: dom.axis_names ? dom.axis_names[0] : "x",
-          yName: dom.axis_names ? dom.axis_names[1] : "y",
+          xMin: Number.isFinite(xMin) ? xMin : 0,
+          xMax: Number.isFinite(xMax) ? xMax : 100,
+          yMin: Number.isFinite(yMin) ? yMin : 0,
+          yMax: Number.isFinite(yMax) ? yMax : 100,
+          xName: compiled.axis_x || "x",
+          yName: compiled.axis_y || "y",
           zName: "",
         };
         state.records = parseJsonlRecords(presets.csv2d.recordsJsonl, "x", "y", null);
         state.exactVerdictsByIdx = state.records.map((r) => {
-          const loc = wasm.locate2d(state.handle2d, String(Math.round(r.x)), String(Math.round(r.y)), 0);
+          const xTok = r.raw.x !== undefined ? String(r.raw.x) : String(Math.round(r.x));
+          const yTok = r.raw.y !== undefined ? String(r.raw.y) : String(Math.round(r.y));
+          const loc = wasm.locate2d(state.handle2d, xTok, yTok, 0);
           return loc.verdict || "outsideScope";
         });
 
-        const verdicts = Array.from(new Set(state.exactVerdictsByIdx));
+        for (const v of state.exactVerdictsByIdx) {
+          if (v && v !== "outsideScope") regimeVerdictSet.add(v);
+        }
+        const verdicts = Array.from(regimeVerdictSet);
         populateTargets(verdicts, verdicts.includes("shed") ? "shed" : verdicts[0]);
         els.csvStatus.className = "partial-banner early";
         els.csvStatus.textContent = `Compiled ${compiled.regimes.length} regimes, ${compiled.adjacencies.length} edges in WASM`;
@@ -1143,12 +1247,23 @@
       els.btnEarly1.classList.toggle("hidden", mode !== "news3d");
       els.btnEarly2.classList.toggle("hidden", mode !== "news3d");
 
+      if (state.handle3d) {
+        wasm.freeCond3dIndex(state.handle3d);
+        state.handle3d = 0;
+      }
+      if (state.sliceHandle2d) {
+        wasm.freeIndex2d(state.sliceHandle2d);
+        state.sliceHandle2d = 0;
+      }
+      state.sliceHandleKey = "";
+      state.sliceCache.clear();
+
       if (is2d) {
         els.lblChkX.textContent = "load_pct (x)";
         els.lblChkY.textContent = "error_rate_bps (y)";
         els.chkX.checked = false;
         els.chkY.checked = true;
-        state.query = { x: 20, y: 20 };
+        state.query = { x: 20, y: 20, xStr: "20", yStr: "20" };
         state.eps = 6;
         els.epsSlider.value = "6";
         populateAskExamples("csv2d");
@@ -1159,6 +1274,7 @@
       }
 
       const preset = isCov ? presets.covtype3d : presets.news3d;
+      state.handle3d = wasm.newCond3dIndex(preset.v1SpecStr, preset.recordsJsonl);
       const spec = JSON.parse(preset.v1SpecStr);
       state.axBounds = {
         xMin: ratToNum(spec.axis_x.min),
@@ -1181,7 +1297,8 @@
 
       if (isCov) {
         state.z = 1600;
-        state.query = { x: 2950, y: 18 };
+        state.zStr = "1600";
+        state.query = { x: 2950, y: 18, xStr: "2950", yStr: "18" };
         state.eps = 8;
         els.chkX.checked = true;
         els.chkY.checked = true;
@@ -1189,7 +1306,8 @@
         populateTargets(["low", "moderate", "elevated", "critical"], "critical");
       } else {
         state.z = 12;
-        state.query = { x: 60, y: 40 };
+        state.zStr = "12";
+        state.query = { x: 60, y: 40, xStr: "60", yStr: "40" };
         state.eps = 6;
         els.chkX.checked = false;
         els.chkY.checked = true;
@@ -1198,7 +1316,7 @@
       }
 
       els.zSlider.value = String(state.z);
-      els.zValue.textContent = String(state.z);
+      els.zValue.textContent = state.zStr;
       els.epsSlider.value = String(state.eps);
       populateAskExamples(mode);
       els.askInput.value = (ASK_EXAMPLES[mode] && ASK_EXAMPLES[mode][0]) || "";
@@ -1216,7 +1334,8 @@
     }
     els.zSlider.addEventListener("input", () => {
       state.z = Number(els.zSlider.value);
-      els.zValue.textContent = String(state.z);
+      state.zStr = String(state.z);
+      els.zValue.textContent = state.zStr;
       refreshSliceAndQueries();
     });
     els.epsSlider.addEventListener("input", () => {
@@ -1231,15 +1350,16 @@
       c.addEventListener("change", runPartialCheck);
     }
     els.btnEarly1.addEventListener("click", () => {
-      state.query = { x: 15, y: state.query.y };
+      state.query = { x: 15, y: state.query.y, xStr: "15", yStr: state.query.yStr ?? String(state.query.y) };
       els.chkX.checked = true;
       els.chkY.checked = false;
       els.chkZ.checked = false;
       runPointInspection();
     });
     els.btnEarly2.addEventListener("click", () => {
-      state.query = { x: 70, y: state.query.y };
+      state.query = { x: 70, y: state.query.y, xStr: "70", yStr: state.query.yStr ?? String(state.query.y) };
       state.z = 64;
+      state.zStr = "64";
       els.zSlider.value = "64";
       els.zValue.textContent = "64";
       els.chkX.checked = true;
@@ -1249,7 +1369,8 @@
     });
     els.btnRunDiff.addEventListener("click", () => {
       const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
-      const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, "5", 15);
+      const diffEps = state.mode === "covtype3d" ? "15" : "5";
+      const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, diffEps, 15);
       els.diffReceipt.textContent = JSON.stringify(
         {
           n_records: d.n_records,
@@ -1273,7 +1394,8 @@
       const rect = els.svg.getBoundingClientRect();
       const px = ((ev.clientX - rect.left) / rect.width) * W;
       const py = ((ev.clientY - rect.top) / rect.height) * H;
-      state.query = fromPx(px, py);
+      const pt = fromPx(px, py);
+      state.query = { x: pt.x, y: pt.y, xStr: String(pt.x), yStr: String(pt.y) };
       runPointInspection();
     });
 
