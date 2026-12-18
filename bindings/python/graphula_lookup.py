@@ -430,6 +430,24 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     ]
     lib.gl_cond3d_diff_json.restype = ctypes.c_void_p
 
+    lib.gl_cond3d_diff_rational_arrays.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        i64_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_diff_rational_arrays.restype = ctypes.c_void_p
+
     lib.gl_cond3d_counterfactual_json.argtypes = [
         u8_p,
         ctypes.c_size_t,
@@ -863,6 +881,42 @@ class NativeCond3DIndex:
         eb, el = _bytes_view(_exact_str(eps).encode("utf-8"))
         return NativeRegimeIndex._take_json_static(
             lib, lib.gl_cond3d_diff_json(ob, ol, nb, nl, rb, rl, eb, el, int(limit))
+        )
+
+    @classmethod
+    def cond3d_diff_rational_arrays(
+        cls,
+        old_spec_bytes: bytes,
+        new_spec_bytes: bytes,
+        x_num: Any,
+        x_den: Any,
+        y_num: Any,
+        y_den: Any,
+        z_num: Any,
+        z_den: Any,
+        eps: Any = "5",
+        limit: int = 25,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        ob, ol = _bytes_view(old_spec_bytes)
+        nb, nl = _bytes_view(new_spec_bytes)
+        xn_p, n_xn, _k0 = _as_i64_array(x_num, "x_num")
+        xd_p, n_xd, _k1 = _as_i64_array(x_den, "x_den")
+        yn_p, n_yn, _k2 = _as_i64_array(y_num, "y_num")
+        yd_p, n_yd, _k3 = _as_i64_array(y_den, "y_den")
+        zn_p, n_zn, _k4 = _as_i64_array(z_num, "z_num")
+        zd_p, n_zd, _k5 = _as_i64_array(z_den, "z_den")
+        if not (n_xn == n_xd == n_yn == n_yd == n_zn == n_zd):
+            raise ValueError(
+                f"3D diff coordinate arrays must share length, got {(n_xn, n_xd, n_yn, n_yd, n_zn, n_zd)}"
+            )
+        eb, el = _bytes_view(_exact_str(eps).encode("utf-8"))
+        return NativeRegimeIndex._take_json_static(
+            lib,
+            lib.gl_cond3d_diff_rational_arrays(
+                ob, ol, nb, nl, xn_p, xd_p, yn_p, yd_p, zn_p, zd_p, n_xn, eb, el, int(limit)
+            ),
         )
 
     @classmethod

@@ -10,9 +10,9 @@ use std::ptr;
 use std::slice;
 
 use graphula_lookup_core::{
-    diff_atlases, diff_cond3d, mine_boundary, parse_records_3d_jsonl, parse_records_jsonl,
-    rat_to_string, Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex,
-    RuleSpec2D, LOOKUP_SCHEMA_V1,
+    diff_atlases, diff_cond3d_coords, diff_cond3d_jsonl, mine_boundary, parse_records_3d_jsonl,
+    parse_records_jsonl, rat_to_string, Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis,
+    Rat, RegimeIndex, RuleSpec2D, LOOKUP_SCHEMA_V1,
 };
 
 const ALLOC_ALIGN: usize = 8;
@@ -773,6 +773,19 @@ pub unsafe extern "C" fn gl_cond3d_locate_json(
     })
 }
 
+unsafe fn parse_opt_rat(p: *const u8, l: usize, name: &str) -> Result<Option<Rat>, String> {
+    if l == 0 {
+        Ok(None)
+    } else {
+        let s = utf8_from_raw(p, l, name)?;
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            Rat::parse(s).map(Some).map_err(|e| e.to_string())
+        }
+    }
+}
+
 /// Evaluate conditional 3D partial-query reachability and cross-axis early-exit.
 /// Caller must free non-null return with `gl_string_free`.
 ///
@@ -795,23 +808,132 @@ pub unsafe extern "C" fn gl_cond3d_partial_json(
         }
         let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
         let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
-        let parse_opt = |p: *const u8, l: usize, name: &str| -> Result<Option<Rat>, String> {
-            if l == 0 {
-                Ok(None)
-            } else {
-                let s = utf8_from_raw(p, l, name)?;
-                if s.is_empty() {
-                    Ok(None)
-                } else {
-                    Rat::parse(s).map(Some).map_err(|e| e.to_string())
-                }
-            }
-        };
-        let x = parse_opt(x_ptr, x_len, "x")?;
-        let y = parse_opt(y_ptr, y_len, "y")?;
-        let z = parse_opt(z_ptr, z_len, "z")?;
+        let x = parse_opt_rat(x_ptr, x_len, "x")?;
+        let y = parse_opt_rat(y_ptr, y_len, "y")?;
+        let z = parse_opt_rat(z_ptr, z_len, "z")?;
         let idx = Cond3DIndex::build(spec, &[]).map_err(|e| e.to_string())?;
         let rep = idx.partial3d(x, y, z).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Build an in-memory conditional 3D index from UTF-8 `Cond3DSpec` JSON and optional JSONL records
+/// (`records_len == 0` builds an empty-records index). Caller must free non-null return via
+/// `gl_cond3d_index_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_new(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    records_ptr: *const u8,
+    records_len: usize,
+) -> *mut GlCond3DIndex {
+    guard_ptr(|| {
+        if spec_len == 0 {
+            return Err("cond3d spec payload must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let records = if records_len == 0 {
+            Vec::new()
+        } else {
+            parse_records_3d_jsonl(rec_str, &spec).map_err(|e| e.to_string())?
+        };
+        let inner = Cond3DIndex::build(spec, &records).map_err(|e| e.to_string())?;
+        Ok(Box::into_raw(Box::new(GlCond3DIndex { inner })))
+    })
+}
+
+/// Stateful exact 3D locate + k-NN JSON on `GlCond3DIndex`. Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be a live pointer from `gl_cond3d_index_new*`, and x/y/z slices valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_locate_json(
+    handle: *const GlCond3DIndex,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+    k: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = cond3d_ref(handle)?;
+        if x_len == 0 || y_len == 0 || z_len == 0 {
+            return Err("cond3d x/y/z coordinates must be non-empty".to_string());
+        }
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let zs = utf8_from_raw(z_ptr, z_len, "z")?;
+        let x = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let y = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let z = Rat::parse(zs).map_err(|e| e.to_string())?;
+        let rep = idx.locate3d(x, y, z, k).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Stateful 3D partial-query reachability JSON on `GlCond3DIndex`. Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be a live pointer from `gl_cond3d_index_new*`, and non-zero slices valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_partial_json(
+    handle: *const GlCond3DIndex,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = cond3d_ref(handle)?;
+        let x = parse_opt_rat(x_ptr, x_len, "x")?;
+        let y = parse_opt_rat(y_ptr, y_len, "y")?;
+        let z = parse_opt_rat(z_ptr, z_len, "z")?;
+        let rep = idx.partial3d(x, y, z).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Stateful certified 3D counterfactual JSON on `GlCond3DIndex`. Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be a live pointer from `gl_cond3d_index_new*`, and x/y/z/target slices valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_counterfactual_json(
+    handle: *const GlCond3DIndex,
+    x_ptr: *const u8,
+    x_len: usize,
+    y_ptr: *const u8,
+    y_len: usize,
+    z_ptr: *const u8,
+    z_len: usize,
+    target_ptr: *const u8,
+    target_len: usize,
+    k: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = cond3d_ref(handle)?;
+        if x_len == 0 || y_len == 0 || z_len == 0 || target_len == 0 {
+            return Err("cond3d x/y/z and target verdict must be non-empty".to_string());
+        }
+        let xs = utf8_from_raw(x_ptr, x_len, "x")?;
+        let ys = utf8_from_raw(y_ptr, y_len, "y")?;
+        let zs = utf8_from_raw(z_ptr, z_len, "z")?;
+        let target = utf8_from_raw(target_ptr, target_len, "target")?;
+        let x = Rat::parse(xs).map_err(|e| e.to_string())?;
+        let y = Rat::parse(ys).map_err(|e| e.to_string())?;
+        let z = Rat::parse(zs).map_err(|e| e.to_string())?;
+        let rep = idx
+            .counterfactual3d(x, y, z, target, k)
+            .map_err(|e| e.to_string())?;
         string_to_c_char(rep.to_json().to_json_string())
     })
 }
@@ -985,14 +1107,65 @@ pub unsafe extern "C" fn gl_cond3d_diff_json(
 
         let old_spec = Cond3DSpec::from_json_str(old_str).map_err(|e| e.to_string())?;
         let new_spec = Cond3DSpec::from_json_str(new_str).map_err(|e| e.to_string())?;
-        let records = if records_len == 0 {
-            Vec::new()
-        } else {
-            parse_records_3d_jsonl(rec_str, &new_spec).map_err(|e| e.to_string())?
-        };
         let eps = Rat::parse(eps_str).map_err(|e| e.to_string())?;
-        let rep =
-            diff_cond3d(&old_spec, &new_spec, &records, eps, limit).map_err(|e| e.to_string())?;
+        let rep = diff_cond3d_jsonl(&old_spec, &new_spec, rec_str, eps, limit)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Columnar exact conditional 3D rollout diff comparing `old_spec` vs `new_spec` over parallel
+/// `int64_t` rational coordinate arrays (synthetic IDs `r_<idx>`). Caller frees return via `gl_string_free`.
+///
+/// # Safety
+/// Spec and eps slices must be valid UTF-8; coordinate pointers must point to `n_records` valid `i64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_diff_rational_arrays(
+    old_spec_ptr: *const u8,
+    old_spec_len: usize,
+    new_spec_ptr: *const u8,
+    new_spec_len: usize,
+    x_num: *const i64,
+    x_den: *const i64,
+    y_num: *const i64,
+    y_den: *const i64,
+    z_num: *const i64,
+    z_den: *const i64,
+    n_records: usize,
+    eps_ptr: *const u8,
+    eps_len: usize,
+    limit: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if old_spec_len == 0 || new_spec_len == 0 {
+            return Err("old and new cond3d specs must be non-empty".to_string());
+        }
+        let old_str = utf8_from_raw(old_spec_ptr, old_spec_len, "old_spec")?;
+        let new_str = utf8_from_raw(new_spec_ptr, new_spec_len, "new_spec")?;
+        let eps_str = utf8_from_raw(eps_ptr, eps_len, "eps")?;
+
+        let old_spec = Cond3DSpec::from_json_str(old_str).map_err(|e| e.to_string())?;
+        let new_spec = Cond3DSpec::from_json_str(new_str).map_err(|e| e.to_string())?;
+        let eps = Rat::parse(eps_str).map_err(|e| e.to_string())?;
+
+        let xn = raw_slice(x_num, n_records, "x_num")?;
+        let xd = raw_slice(x_den, n_records, "x_den")?;
+        let yn = raw_slice(y_num, n_records, "y_num")?;
+        let yd = raw_slice(y_den, n_records, "y_den")?;
+        let zn = raw_slice(z_num, n_records, "z_num")?;
+        let zd = raw_slice(z_den, n_records, "z_den")?;
+
+        let mut xs = Vec::with_capacity(n_records);
+        let mut ys = Vec::with_capacity(n_records);
+        let mut zs = Vec::with_capacity(n_records);
+        for i in 0..n_records {
+            xs.push(rat_from_i64(xn[i], xd[i], "x")?);
+            ys.push(rat_from_i64(yn[i], yd[i], "y")?);
+            zs.push(rat_from_i64(zn[i], zd[i], "z")?);
+        }
+
+        let rep = diff_cond3d_coords(&old_spec, &new_spec, &xs, &ys, &zs, eps, limit)
+            .map_err(|e| e.to_string())?;
         string_to_c_char(rep.to_json().to_json_string())
     })
 }
@@ -1533,6 +1706,125 @@ mod tests {
                 0
             );
             gl_cond3d_index_free(h2);
+
+            // Columnar array diff parity + den == 0 fail-closed
+            let rec_str = std::str::from_utf8(&recs).unwrap();
+            let spec_v1 = Cond3DSpec::from_json_str(std::str::from_utf8(&v1).unwrap()).unwrap();
+            let parsed_recs = parse_records_3d_jsonl(rec_str, &spec_v1).unwrap();
+            let axn: Vec<i64> = parsed_recs.iter().map(|r| r.x.num as i64).collect();
+            let axd: Vec<i64> = parsed_recs.iter().map(|r| r.x.den as i64).collect();
+            let ayn: Vec<i64> = parsed_recs.iter().map(|r| r.y.num as i64).collect();
+            let ayd: Vec<i64> = parsed_recs.iter().map(|r| r.y.den as i64).collect();
+            let azn: Vec<i64> = parsed_recs.iter().map(|r| r.z.num as i64).collect();
+            let azd: Vec<i64> = parsed_recs.iter().map(|r| r.z.den as i64).collect();
+            let diff_jsonl = take_cstr(gl_cond3d_diff_json(
+                v1.as_ptr(),
+                v1.len(),
+                v2.as_ptr(),
+                v2.len(),
+                recs.as_ptr(),
+                recs.len(),
+                b"5".as_ptr(),
+                1,
+                10,
+            ));
+            let diff_arr = take_cstr(gl_cond3d_diff_rational_arrays(
+                v1.as_ptr(),
+                v1.len(),
+                v2.as_ptr(),
+                v2.len(),
+                axn.as_ptr(),
+                axd.as_ptr(),
+                ayn.as_ptr(),
+                ayd.as_ptr(),
+                azn.as_ptr(),
+                azd.as_ptr(),
+                parsed_recs.len(),
+                b"5".as_ptr(),
+                1,
+                10,
+            ));
+            assert!(diff_jsonl.contains("\"flipped_count\":5"));
+            assert!(diff_arr.contains("\"flipped_count\":5"));
+
+            let bad_d = [0i64];
+            let ok_1 = [1i64];
+            assert!(gl_cond3d_diff_rational_arrays(
+                v1.as_ptr(),
+                v1.len(),
+                v2.as_ptr(),
+                v2.len(),
+                ok_1.as_ptr(),
+                bad_d.as_ptr(),
+                ok_1.as_ptr(),
+                ok_1.as_ptr(),
+                ok_1.as_ptr(),
+                ok_1.as_ptr(),
+                1,
+                b"5".as_ptr(),
+                1,
+                5,
+            )
+            .is_null());
+            assert!(gl_last_error_len() > 0);
+
+            // Stateful GlCond3DIndex JSON handle (including empty records_len == 0)
+            let h_empty = gl_cond3d_index_new(v1.as_ptr(), v1.len(), ptr::null(), 0);
+            assert!(!h_empty.is_null());
+            let empty_loc = take_cstr(gl_cond3d_index_locate_json(
+                h_empty,
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                5,
+            ));
+            assert!(empty_loc.contains("\"verdict\":\"healthy\""));
+            gl_cond3d_index_free(h_empty);
+
+            let h_state = gl_cond3d_index_new(v1.as_ptr(), v1.len(), recs.as_ptr(), recs.len());
+            assert!(!h_state.is_null());
+            let loc_st = take_cstr(gl_cond3d_index_locate_json(
+                h_state,
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                3,
+            ));
+            assert!(loc_st.contains("\"verdict\":\"healthy\""));
+            assert!(loc_st.contains("\"cliff_violations\":0"));
+
+            let part_st = take_cstr(gl_cond3d_index_partial_json(
+                h_state,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                b"90".as_ptr(),
+                2,
+            ));
+            assert!(part_st.contains("\"early_exit\":true"));
+            assert!(part_st.contains("\"verdict\":\"shed\""));
+
+            let cf_st = take_cstr(gl_cond3d_index_counterfactual_json(
+                h_state,
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                b"shed".as_ptr(),
+                4,
+                3,
+            ));
+            assert!(cf_st.contains("\"certified_target_regime\":true"));
+            gl_cond3d_index_free(h_state);
         }
     }
 }

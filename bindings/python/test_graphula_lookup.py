@@ -285,6 +285,36 @@ class TestGraphulaLookupPython(unittest.TestCase):
             with self.assertRaises(OverflowError):
                 idx3.batch_locate_knn_raw_rat([2**63], [1], [1], [1], [1], [1], k=1)
 
+        from fractions import Fraction as _Frac
+        import json as _json
+        rec_rows = [_json.loads(line) for line in recs.read_text(encoding="utf-8").splitlines() if line.strip()]
+        fx = [_Frac(str(r.get("error_rate", r.get("x")))) for r in rec_rows]
+        fy = [_Frac(str(r.get("latency", r.get("y")))) for r in rec_rows]
+        fz = [_Frac(str(r.get("queue_depth", r.get("z")))) for r in rec_rows]
+        arr_diff = NativeCond3DIndex.cond3d_diff_rational_arrays(
+            v1.read_bytes(),
+            v2.read_bytes(),
+            [f.numerator for f in fx],
+            [f.denominator for f in fx],
+            [f.numerator for f in fy],
+            [f.denominator for f in fy],
+            [f.numerator for f in fz],
+            [f.denominator for f in fz],
+            eps="5",
+            limit=20,
+        )
+        self.assertEqual(arr_diff["flipped_count"], ffi_diff["flipped_count"])
+        self.assertEqual(arr_diff["transition_matrix"], ffi_diff["transition_matrix"])
+        self.assertEqual(arr_diff["slab_flips"], ffi_diff["slab_flips"])
+        with self.assertRaises(RuntimeError):
+            NativeCond3DIndex.cond3d_diff_rational_arrays(
+                v1.read_bytes(), v2.read_bytes(), [1], [0], [1], [1], [1], [1], eps="5", limit=5
+            )
+        with self.assertRaises(OverflowError):
+            NativeCond3DIndex.cond3d_diff_rational_arrays(
+                v1.read_bytes(), v2.read_bytes(), [2**63], [1], [1], [1], [1], [1], eps="5", limit=5
+            )
+
 
 
 if __name__ == "__main__":

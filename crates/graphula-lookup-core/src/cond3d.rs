@@ -8,7 +8,7 @@ use crate::error::LookupError;
 use crate::index::{
     allocate_anisotropic_grid, axis_gap_sq_f64, cell_bounds_f64, clamp_bin_f64, LOOKUP_SCHEMA_V1,
 };
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json, JsonObjectCursor, JsonValue};
 use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
 use crate::rules::{
     extract_verdict_adjacencies, parse_linear_clause, partition_rect_by_rules, HalfSpace2DBr,
@@ -488,6 +488,249 @@ fn is_near_3d_verdict_cliff(
     false
 }
 
+struct DiffCond3DAcc {
+    old_fast: FastSpec3D,
+    new_fast: FastSpec3D,
+    new_bps: Vec<Rat>,
+    slab_flips: Vec<Cond3DSlabFlip>,
+    unified_verdicts: Vec<String>,
+    old_to_u: Vec<usize>,
+    new_to_u: Vec<usize>,
+    outside_u: usize,
+    stride: usize,
+    trans_counts: Vec<usize>,
+    eps: Rat,
+    eps_f: f64,
+    span_max: f64,
+    tol: f64,
+    limit: usize,
+    n_records: usize,
+    flipped_count: usize,
+    unchanged_count: usize,
+    entered_domain_count: usize,
+    exited_domain_count: usize,
+    outside_both_count: usize,
+    newly_near_cliff_count: usize,
+    left_cliff_band_count: usize,
+    still_near_cliff_count: usize,
+    flipped_sample: Vec<Cond3DFlippedRecord>,
+}
+
+impl DiffCond3DAcc {
+    fn new(
+        old_spec: &Cond3DSpec,
+        new_spec: &Cond3DSpec,
+        eps: Rat,
+        limit: usize,
+    ) -> Result<Self, LookupError> {
+        if eps < Rat::ZERO {
+            return Err(LookupError("cond3d-diff --eps must be >= 0".to_string()));
+        }
+        let old_fast = FastSpec3D::compile(old_spec);
+        let new_fast = FastSpec3D::compile(new_spec);
+        let new_bps = new_spec.critical_z_breakpoints()?;
+        let n_slabs = new_bps.len().saturating_sub(1);
+        let slab_flips: Vec<Cond3DSlabFlip> = (0..n_slabs)
+            .map(|i| Cond3DSlabFlip {
+                slab_index: i,
+                z_min: new_bps[i],
+                z_max: new_bps[i + 1],
+                record_count: 0,
+                flipped_count: 0,
+            })
+            .collect();
+
+        let mut unified_verdicts: Vec<String> = Vec::new();
+        let mut intern = |v: &str| -> usize {
+            if let Some(pos) = unified_verdicts.iter().position(|u| u == v) {
+                pos
+            } else {
+                unified_verdicts.push(v.to_string());
+                unified_verdicts.len() - 1
+            }
+        };
+        let old_to_u: Vec<usize> = old_fast.verdicts.iter().map(|v| intern(v)).collect();
+        let new_to_u: Vec<usize> = new_fast.verdicts.iter().map(|v| intern(v)).collect();
+        let outside_u = unified_verdicts.len();
+        let stride = outside_u + 1;
+
+        let eps_f = eps.to_f64();
+        let span_max = (old_spec.max_x.to_f64() - old_spec.min_x.to_f64())
+            .abs()
+            .max((new_spec.max_x.to_f64() - new_spec.min_x.to_f64()).abs())
+            .max((old_spec.max_y.to_f64() - old_spec.min_y.to_f64()).abs())
+            .max((new_spec.max_y.to_f64() - new_spec.min_y.to_f64()).abs())
+            .max((old_spec.max_z.to_f64() - old_spec.min_z.to_f64()).abs())
+            .max((new_spec.max_z.to_f64() - new_spec.min_z.to_f64()).abs())
+            .max(1e-12);
+        let tol = (eps_f + span_max) * 1e-8;
+
+        Ok(Self {
+            old_fast,
+            new_fast,
+            new_bps,
+            slab_flips,
+            unified_verdicts,
+            old_to_u,
+            new_to_u,
+            outside_u,
+            stride,
+            trans_counts: vec![0usize; stride * stride],
+            eps,
+            eps_f,
+            span_max,
+            tol,
+            limit,
+            n_records: 0,
+            flipped_count: 0,
+            unchanged_count: 0,
+            entered_domain_count: 0,
+            exited_domain_count: 0,
+            outside_both_count: 0,
+            newly_near_cliff_count: 0,
+            left_cliff_band_count: 0,
+            still_near_cliff_count: 0,
+            flipped_sample: Vec::with_capacity(limit.min(64)),
+        })
+    }
+
+    #[inline]
+    fn step_point(
+        &mut self,
+        old_spec: &Cond3DSpec,
+        new_spec: &Cond3DSpec,
+        x: Rat,
+        y: Rat,
+        z: Rat,
+        make_id: impl FnOnce() -> String,
+    ) {
+        self.n_records += 1;
+        let old_res = self.old_fast.eval_exact(old_spec, x, y, z);
+        let new_res = self.new_fast.eval_exact(new_spec, x, y, z);
+
+        let s_idx = if new_res.is_some() {
+            new_spec.z_slab_for(&self.new_bps, z).map(|(i, _, _)| i)
+        } else {
+            None
+        };
+        if let Some(si) = s_idx {
+            self.slab_flips[si].record_count += 1;
+        }
+
+        match (old_res, new_res) {
+            (None, None) => self.outside_both_count += 1,
+            (None, Some((_, nvi))) => {
+                self.entered_domain_count += 1;
+                let nu = self.new_to_u[nvi];
+                self.trans_counts[self.outside_u * self.stride + nu] += 1;
+            }
+            (Some((_, ovi)), None) => {
+                self.exited_domain_count += 1;
+                let ou = self.old_to_u[ovi];
+                self.trans_counts[ou * self.stride + self.outside_u] += 1;
+            }
+            (Some((old_ri, ovi)), Some((new_ri, nvi))) => {
+                let ou = self.old_to_u[ovi];
+                let nu = self.new_to_u[nvi];
+                if ou != nu {
+                    self.flipped_count += 1;
+                    self.trans_counts[ou * self.stride + nu] += 1;
+                    if let Some(si) = s_idx {
+                        self.slab_flips[si].flipped_count += 1;
+                    }
+                    if self.flipped_sample.len() < self.limit {
+                        self.flipped_sample.push(Cond3DFlippedRecord {
+                            id: make_id(),
+                            x,
+                            y,
+                            z,
+                            old_verdict: self.unified_verdicts[ou].clone(),
+                            new_verdict: self.unified_verdicts[nu].clone(),
+                        });
+                    }
+                } else {
+                    self.unchanged_count += 1;
+                    let old_near = is_near_3d_verdict_cliff(
+                        old_spec,
+                        &self.old_fast,
+                        old_ri,
+                        ovi,
+                        x,
+                        y,
+                        z,
+                        self.eps,
+                        self.eps_f,
+                        self.tol,
+                        self.span_max,
+                    );
+                    let new_near = is_near_3d_verdict_cliff(
+                        new_spec,
+                        &self.new_fast,
+                        new_ri,
+                        nvi,
+                        x,
+                        y,
+                        z,
+                        self.eps,
+                        self.eps_f,
+                        self.tol,
+                        self.span_max,
+                    );
+                    match (old_near, new_near) {
+                        (false, true) => self.newly_near_cliff_count += 1,
+                        (true, false) => self.left_cliff_band_count += 1,
+                        (true, true) => self.still_near_cliff_count += 1,
+                        (false, false) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, old_spec: &Cond3DSpec, new_spec: &Cond3DSpec) -> Cond3DDiffReport {
+        let label_for = |u: usize| -> &str {
+            if u == self.outside_u {
+                "outsideScope"
+            } else {
+                self.unified_verdicts[u].as_str()
+            }
+        };
+        let mut transition_matrix = BTreeMap::new();
+        for from in 0..self.stride {
+            for to in 0..self.stride {
+                let cnt = self.trans_counts[from * self.stride + to];
+                if cnt > 0 {
+                    transition_matrix
+                        .insert(format!("{}->{}", label_for(from), label_for(to)), cnt);
+                }
+            }
+        }
+        let flip_rate = if self.n_records > 0 {
+            (self.flipped_count as f64) / (self.n_records as f64)
+        } else {
+            0.0
+        };
+        Cond3DDiffReport {
+            old_graph_id: old_spec.graph_id.clone(),
+            new_graph_id: new_spec.graph_id.clone(),
+            eps: self.eps,
+            n_records: self.n_records,
+            flipped_count: self.flipped_count,
+            flip_rate,
+            unchanged_count: self.unchanged_count,
+            entered_domain_count: self.entered_domain_count,
+            exited_domain_count: self.exited_domain_count,
+            outside_both_count: self.outside_both_count,
+            newly_near_cliff_count: self.newly_near_cliff_count,
+            left_cliff_band_count: self.left_cliff_band_count,
+            still_near_cliff_count: self.still_near_cliff_count,
+            transition_matrix,
+            slab_flips: self.slab_flips,
+            flipped_sample: self.flipped_sample,
+        }
+    }
+}
+
 /// Exact conditional 3D policy blast-radius audit comparing `old_spec` against `new_spec`.
 pub fn diff_cond3d(
     old_spec: &Cond3DSpec,
@@ -496,141 +739,120 @@ pub fn diff_cond3d(
     eps: Rat,
     limit: usize,
 ) -> Result<Cond3DDiffReport, LookupError> {
-    if eps < Rat::ZERO {
-        return Err(LookupError("cond3d-diff --eps must be >= 0".to_string()));
-    }
-    let old_fast = FastSpec3D::compile(old_spec);
-    let new_fast = FastSpec3D::compile(new_spec);
-    let new_bps = new_spec.critical_z_breakpoints()?;
-    let n_slabs = new_bps.len().saturating_sub(1);
-    let mut slab_flips: Vec<Cond3DSlabFlip> = (0..n_slabs)
-        .map(|i| Cond3DSlabFlip {
-            slab_index: i,
-            z_min: new_bps[i],
-            z_max: new_bps[i + 1],
-            record_count: 0,
-            flipped_count: 0,
-        })
-        .collect();
-
-    let eps_f = eps.to_f64();
-    let span_max = (old_spec.max_x.to_f64() - old_spec.min_x.to_f64())
-        .abs()
-        .max((new_spec.max_x.to_f64() - new_spec.min_x.to_f64()).abs())
-        .max((old_spec.max_y.to_f64() - old_spec.min_y.to_f64()).abs())
-        .max((new_spec.max_y.to_f64() - new_spec.min_y.to_f64()).abs())
-        .max((old_spec.max_z.to_f64() - old_spec.min_z.to_f64()).abs())
-        .max((new_spec.max_z.to_f64() - new_spec.min_z.to_f64()).abs())
-        .max(1e-12);
-    let tol = (eps_f + span_max) * 1e-8;
-
-    let mut flipped_count = 0usize;
-    let mut unchanged_count = 0usize;
-    let mut entered_domain_count = 0usize;
-    let mut exited_domain_count = 0usize;
-    let mut outside_both_count = 0usize;
-    let mut newly_near_cliff_count = 0usize;
-    let mut left_cliff_band_count = 0usize;
-    let mut still_near_cliff_count = 0usize;
-    let mut transition_matrix: BTreeMap<String, usize> = BTreeMap::new();
-    let mut flipped_sample = Vec::new();
-
+    let mut acc = DiffCond3DAcc::new(old_spec, new_spec, eps, limit)?;
     for rec in records {
-        let old_res = old_fast.eval_exact(old_spec, rec.x, rec.y, rec.z);
-        let new_res = new_fast.eval_exact(new_spec, rec.x, rec.y, rec.z);
+        acc.step_point(old_spec, new_spec, rec.x, rec.y, rec.z, || rec.id.clone());
+    }
+    Ok(acc.finish(old_spec, new_spec))
+}
 
-        let s_idx = if new_res.is_some() {
-            new_spec.z_slab_for(&new_bps, rec.z).map(|(i, _, _)| i)
-        } else {
-            None
-        };
-        if let Some(si) = s_idx {
-            slab_flips[si].record_count += 1;
+/// Columnar zero-string-allocation conditional 3D policy diff over parallel `Rat` coordinate slices.
+pub fn diff_cond3d_coords(
+    old_spec: &Cond3DSpec,
+    new_spec: &Cond3DSpec,
+    xs: &[Rat],
+    ys: &[Rat],
+    zs: &[Rat],
+    eps: Rat,
+    limit: usize,
+) -> Result<Cond3DDiffReport, LookupError> {
+    if xs.len() != ys.len() || ys.len() != zs.len() {
+        return Err(LookupError(format!(
+            "3D coordinate slices must share length, got ({}, {}, {})",
+            xs.len(),
+            ys.len(),
+            zs.len()
+        )));
+    }
+    let mut acc = DiffCond3DAcc::new(old_spec, new_spec, eps, limit)?;
+    for i in 0..xs.len() {
+        acc.step_point(old_spec, new_spec, xs[i], ys[i], zs[i], || {
+            format!("r_{}", i)
+        });
+    }
+    Ok(acc.finish(old_spec, new_spec))
+}
+
+/// Zero-DOM streaming conditional 3D policy diff over raw JSONL bytes with full fail-closed parsing.
+pub fn diff_cond3d_jsonl(
+    old_spec: &Cond3DSpec,
+    new_spec: &Cond3DSpec,
+    raw: &str,
+    eps: Rat,
+    limit: usize,
+) -> Result<Cond3DDiffReport, LookupError> {
+    let mut acc = DiffCond3DAcc::new(old_spec, new_spec, eps, limit)?;
+    let mut key_buf = String::with_capacity(32);
+    let mut id_buf = String::with_capacity(32);
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_no = idx + 1;
+        let wrap = |e: LookupError| LookupError(format!("line {}: {}", line_no, e));
+
+        let mut cursor = JsonObjectCursor::new_object(trimmed).map_err(wrap)?;
+        let mut first = true;
+        let mut has_id = false;
+        id_buf.clear();
+        let mut xp: Option<Rat> = None;
+        let mut xf: Option<Rat> = None;
+        let mut yp: Option<Rat> = None;
+        let mut yf: Option<Rat> = None;
+        let mut zp: Option<Rat> = None;
+        let mut zf: Option<Rat> = None;
+
+        while cursor.next_field(&mut key_buf, &mut first).map_err(wrap)? {
+            if key_buf == "id" {
+                cursor.read_string_into(&mut id_buf).map_err(wrap)?;
+                has_id = true;
+            } else if key_buf == new_spec.axis_x {
+                xp = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == "x" {
+                xf = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == new_spec.axis_y {
+                yp = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == "y" {
+                yf = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == new_spec.axis_z {
+                zp = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == "z" {
+                zf = Some(cursor.read_exact_rat().map_err(wrap)?);
+            } else if key_buf == "tags" {
+                cursor.expect_string_array().map_err(wrap)?;
+            } else {
+                cursor.skip_value().map_err(wrap)?;
+            }
         }
 
-        match (old_res, new_res) {
-            (None, None) => outside_both_count += 1,
-            (None, Some((_, nvi))) => {
-                let nv = new_fast.verdicts[nvi].as_str();
-                entered_domain_count += 1;
-                *transition_matrix
-                    .entry(format!("outsideScope->{}", nv))
-                    .or_insert(0) += 1;
-            }
-            (Some((_, ovi)), None) => {
-                let ov = old_fast.verdicts[ovi].as_str();
-                exited_domain_count += 1;
-                *transition_matrix
-                    .entry(format!("{}->outsideScope", ov))
-                    .or_insert(0) += 1;
-            }
-            (Some((old_ri, ovi)), Some((new_ri, nvi))) => {
-                let ov = old_fast.verdicts[ovi].as_str();
-                let nv = new_fast.verdicts[nvi].as_str();
-                if ov != nv {
-                    flipped_count += 1;
-                    *transition_matrix
-                        .entry(format!("{}->{}", ov, nv))
-                        .or_insert(0) += 1;
-                    if let Some(si) = s_idx {
-                        slab_flips[si].flipped_count += 1;
-                    }
-                    if flipped_sample.len() < limit {
-                        flipped_sample.push(Cond3DFlippedRecord {
-                            id: rec.id.clone(),
-                            x: rec.x,
-                            y: rec.y,
-                            z: rec.z,
-                            old_verdict: ov.to_string(),
-                            new_verdict: nv.to_string(),
-                        });
-                    }
-                } else {
-                    unchanged_count += 1;
-                    let old_near = is_near_3d_verdict_cliff(
-                        old_spec, &old_fast, old_ri, ovi, rec.x, rec.y, rec.z, eps, eps_f, tol,
-                        span_max,
-                    );
-                    let new_near = is_near_3d_verdict_cliff(
-                        new_spec, &new_fast, new_ri, nvi, rec.x, rec.y, rec.z, eps, eps_f, tol,
-                        span_max,
-                    );
-                    match (old_near, new_near) {
-                        (false, true) => newly_near_cliff_count += 1,
-                        (true, false) => left_cliff_band_count += 1,
-                        (true, true) => still_near_cliff_count += 1,
-                        (false, false) => {}
-                    }
-                }
-            }
+        if !has_id {
+            return Err(LookupError(format!("line {}: missing 'id'", line_no)));
         }
+        let x = xp.or(xf).ok_or_else(|| {
+            LookupError(format!(
+                "line {}: missing '{}'/'x'",
+                line_no, new_spec.axis_x
+            ))
+        })?;
+        let y = yp.or(yf).ok_or_else(|| {
+            LookupError(format!(
+                "line {}: missing '{}'/'y'",
+                line_no, new_spec.axis_y
+            ))
+        })?;
+        let z = zp.or(zf).ok_or_else(|| {
+            LookupError(format!(
+                "line {}: missing '{}'/'z'",
+                line_no, new_spec.axis_z
+            ))
+        })?;
+
+        acc.step_point(old_spec, new_spec, x, y, z, || id_buf.clone());
     }
 
-    let n_records = records.len();
-    let flip_rate = if n_records > 0 {
-        (flipped_count as f64) / (n_records as f64)
-    } else {
-        0.0
-    };
-
-    Ok(Cond3DDiffReport {
-        old_graph_id: old_spec.graph_id.clone(),
-        new_graph_id: new_spec.graph_id.clone(),
-        eps,
-        n_records,
-        flipped_count,
-        flip_rate,
-        unchanged_count,
-        entered_domain_count,
-        exited_domain_count,
-        outside_both_count,
-        newly_near_cliff_count,
-        left_cliff_band_count,
-        still_near_cliff_count,
-        transition_matrix,
-        slab_flips,
-        flipped_sample,
-    })
+    Ok(acc.finish(old_spec, new_spec))
 }
 
 #[derive(Debug, Clone)]
@@ -1162,15 +1384,12 @@ impl Cond3DSpec {
         if z < self.min_z || z > self.max_z || breakpoints.len() < 2 {
             return None;
         }
-        for i in 0..(breakpoints.len() - 1) {
-            let lo = breakpoints[i];
-            let hi = breakpoints[i + 1];
-            let is_last = i + 2 == breakpoints.len();
-            if z >= lo && (z < hi || (is_last && z == hi)) {
-                return Some((i, lo, hi));
-            }
+        if z < breakpoints[0] || z > breakpoints[breakpoints.len() - 1] {
+            return None;
         }
-        None
+        let p = breakpoints.partition_point(|&bp| bp <= z);
+        let idx = p.saturating_sub(1).min(breakpoints.len() - 2);
+        Some((idx, breakpoints[idx], breakpoints[idx + 1]))
     }
 
     fn slice_at_axis(&self, fixed_idx: usize, fixed_val: Rat) -> Result<Atlas2D, LookupError> {
@@ -3953,6 +4172,103 @@ mod tests {
                     qx, qy, qz, k
                 );
             }
+        }
+    }
+
+    #[test]
+    fn streaming_diff_jsonl_and_coords_and_slab_partition_match_dom() {
+        let old_spec = Cond3DSpec::from_json_str(
+            r#"{
+              "schema": "graphula-lookup.cond3d/v1",
+              "graph_id": "diff-parity-v1",
+              "output": "verdict",
+              "axis_x": {"name": "load", "min": "0", "max": "100"},
+              "axis_y": {"name": "err", "min": "0", "max": "100"},
+              "axis_z": {"name": "age", "min": "0", "max": "100"},
+              "default": "ok",
+              "rules": [
+                {"id": "r1", "verdict": "shed", "when": "age >= 80"},
+                {"id": "r2", "verdict": "throttle", "when": "load + err >= 100"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let new_spec = Cond3DSpec::from_json_str(
+            r#"{
+              "schema": "graphula-lookup.cond3d/v1",
+              "graph_id": "diff-parity-v2",
+              "output": "verdict",
+              "axis_x": {"name": "load", "min": "0", "max": "100"},
+              "axis_y": {"name": "err", "min": "0", "max": "100"},
+              "axis_z": {"name": "age", "min": "0", "max": "100"},
+              "default": "ok",
+              "rules": [
+                {"id": "r1", "verdict": "shed", "when": "age >= 70"},
+                {"id": "r2", "verdict": "throttle", "when": "load + err >= 90"}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let bps = new_spec.critical_z_breakpoints().unwrap();
+        let linear_slab = |z: Rat| -> Option<(usize, Rat, Rat)> {
+            for i in 0..(bps.len() - 1) {
+                let lo = bps[i];
+                let hi = bps[i + 1];
+                let is_last = i + 2 == bps.len();
+                if z >= lo && (z < hi || (is_last && z == hi)) {
+                    return Some((i, lo, hi));
+                }
+            }
+            None
+        };
+        for &bp in &bps {
+            assert_eq!(new_spec.z_slab_for(&bps, bp), linear_slab(bp));
+        }
+        for z in [0, 35, 69, 70, 71, 80, 100] {
+            let zr = Rat::from_int(z);
+            assert_eq!(new_spec.z_slab_for(&bps, zr), linear_slab(zr));
+        }
+
+        let jsonl = concat!(
+            r#"{"id":"r_0","load":50,"err":45,"age":10,"extra":{"nested":[1,true,null]}}"#,
+            "\n",
+            r#"{"id":"r_1","x":10,"y":10,"z":75,"tags":["edge","test"]}"#,
+            "\n",
+            r#"{"id":"r_2","load":"20/1","err":20,"age":10,"extra_float":1.25}"#,
+            "\n",
+            r#"{"id":"r_3","load":120,"err":10,"age":10}"#,
+            "\n"
+        );
+        let parsed = parse_records_3d_jsonl(jsonl, &new_spec).unwrap();
+        let dom_rep = diff_cond3d(&old_spec, &new_spec, &parsed, Rat::from_int(5), 10).unwrap();
+        let stream_rep =
+            diff_cond3d_jsonl(&old_spec, &new_spec, jsonl, Rat::from_int(5), 10).unwrap();
+        assert_eq!(
+            dom_rep.to_json().to_json_string(),
+            stream_rep.to_json().to_json_string()
+        );
+        assert_eq!(stream_rep.flipped_count, 2);
+
+        let xs: Vec<Rat> = parsed.iter().map(|r| r.x).collect();
+        let ys: Vec<Rat> = parsed.iter().map(|r| r.y).collect();
+        let zs: Vec<Rat> = parsed.iter().map(|r| r.z).collect();
+        let coord_rep =
+            diff_cond3d_coords(&old_spec, &new_spec, &xs, &ys, &zs, Rat::from_int(5), 10).unwrap();
+        assert_eq!(
+            dom_rep.to_json().to_json_string(),
+            coord_rep.to_json().to_json_string()
+        );
+
+        for bad in [
+            r#"{"id":"f","load":1.5,"err":10,"age":10}"#,
+            r#"{"load":10,"err":10,"age":10}"#,
+            r#"{"id":"m","load":10,"err":10}"#,
+            r#"{"id":"t","load":10,"err":10,"age":10,"tags":[123]}"#,
+            r#"{"id":"tr","load":10,"err":10,"age":10} trailing"#,
+        ] {
+            assert!(parse_records_3d_jsonl(bad, &new_spec).is_err());
+            assert!(diff_cond3d_jsonl(&old_spec, &new_spec, bad, Rat::from_int(5), 5).is_err());
         }
     }
 }

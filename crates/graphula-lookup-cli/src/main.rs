@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, diff_cond3d, export_cond3d_html, export_diff_html, export_explorer_html,
+    diff_atlases, diff_cond3d_jsonl, export_cond3d_html, export_diff_html, export_explorer_html,
     mine_boundary, parse_json, parse_multi_records_jsonl, parse_records_3d_jsonl,
     parse_records_jsonl, rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CombineMode,
     Cond3DIndex, Cond3DSpec, ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat,
@@ -1453,8 +1453,8 @@ fn cmd_cond3d_diff(args: &[String]) -> Result<(), String> {
     let old_spec = load_cond3d_spec(&op)?;
     let new_spec = load_cond3d_spec(&np)?;
     let raw_rec = fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
-    let records = parse_records_3d_jsonl(&raw_rec, &new_spec).map_err(|e| e.to_string())?;
-    let rep = diff_cond3d(&old_spec, &new_spec, &records, eps, limit).map_err(|e| e.to_string())?;
+    let rep =
+        diff_cond3d_jsonl(&old_spec, &new_spec, &raw_rec, eps, limit).map_err(|e| e.to_string())?;
 
     if as_json {
         println!("{}", rep.to_json().to_json_string());

@@ -30,10 +30,25 @@ void gl_string_free(char *ptr);
 /** Returns the byte length (excluding NUL) of a C string, or 0 for NULL. */
 size_t gl_cstr_len(const char *ptr);
 
+/**
+ * Error reporting & ownership:
+ * - Error state from failed FFI calls is stored in thread-local storage
+ *   (`gl_last_error_ptr` / `gl_last_error_len`) on the calling thread and cleared
+ *   before every API invocation on that thread.
+ * - Any non-NULL `char *` returned by `*_json` / `gl_cond3d_diff_rational_arrays`
+ *   is owned by the caller and MUST be freed once via `gl_string_free`.
+ * - Any non-NULL `GlIndex *` or `GlCond3DIndex *` handle MUST be freed once via
+ *   `gl_index_free` or `gl_cond3d_index_free`.
+ * - Output buffers passed to zero-allocation batch APIs (`out_regime_ids`,
+ *   `out_verdict_ids`, `out_counts`, `out_neighbors`) MUST NOT alias input arrays.
+ */
 /** Returns byte length (excluding NUL) of the last thread-local error, or 0 if none. */
 size_t gl_last_error_len(void);
 
-/** Returns a NUL-terminated thread-local error message pointer (empty string if none). */
+/**
+ * Returns a NUL-terminated thread-local error message pointer (empty string if none).
+ * The returned pointer remains valid until the next FFI call on the same thread.
+ */
 const char *gl_last_error_ptr(void);
 
 /**
@@ -222,6 +237,17 @@ char *gl_cond3d_partial_json(
 
 typedef struct GlCond3DIndex GlCond3DIndex;
 
+/**
+ * Build stateful 3D spatial CSR index from UTF-8 Cond3DSpec JSON and optional JSONL records.
+ * `records_len == 0` builds an empty-records index. Returns NULL on error.
+ */
+GlCond3DIndex *gl_cond3d_index_new(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *records_ptr,
+    size_t records_len
+);
+
 /** Build stateful 3D spatial CSR index from exact rational coordinate arrays. */
 GlCond3DIndex *gl_cond3d_index_new_rational_arrays(
     const uint8_t *spec_ptr,
@@ -235,8 +261,45 @@ GlCond3DIndex *gl_cond3d_index_new_rational_arrays(
     size_t n_records
 );
 
-/** Destroy a GlCond3DIndex handle. */
+/** Destroy a GlCond3DIndex handle (NULL is a no-op). */
 void gl_cond3d_index_free(GlCond3DIndex *handle);
+
+/** Stateful exact 3D locate + k-NN JSON on a live GlCond3DIndex. Free with gl_string_free. */
+char *gl_cond3d_index_locate_json(
+    const GlCond3DIndex *handle,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len,
+    size_t k
+);
+
+/** Stateful 3D partial-query reachability JSON on a live GlCond3DIndex. Free with gl_string_free. */
+char *gl_cond3d_index_partial_json(
+    const GlCond3DIndex *handle,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len
+);
+
+/** Stateful certified 3D counterfactual JSON on a live GlCond3DIndex. Free with gl_string_free. */
+char *gl_cond3d_index_counterfactual_json(
+    const GlCond3DIndex *handle,
+    const uint8_t *x_ptr,
+    size_t x_len,
+    const uint8_t *y_ptr,
+    size_t y_len,
+    const uint8_t *z_ptr,
+    size_t z_len,
+    const uint8_t *target_ptr,
+    size_t target_len,
+    size_t k
+);
 
 /** Zero-allocation batch conditional 3D exact classification + 3D CSR k-NN. */
 int32_t gl_cond3d_index_batch_locate_knn_raw_rat(
@@ -262,6 +325,27 @@ char *gl_cond3d_diff_json(
     size_t new_spec_len,
     const uint8_t *records_ptr,
     size_t records_len,
+    const uint8_t *eps_ptr,
+    size_t eps_len,
+    size_t limit
+);
+
+/**
+ * Columnar conditional 3D policy blast-radius diff over parallel exact rational arrays
+ * (synthetic record IDs r_<idx>). Free non-NULL return with gl_string_free.
+ */
+char *gl_cond3d_diff_rational_arrays(
+    const uint8_t *old_spec_ptr,
+    size_t old_spec_len,
+    const uint8_t *new_spec_ptr,
+    size_t new_spec_len,
+    const int64_t *x_num,
+    const int64_t *x_den,
+    const int64_t *y_num,
+    const int64_t *y_den,
+    const int64_t *z_num,
+    const int64_t *z_den,
+    size_t n_records,
     const uint8_t *eps_ptr,
     size_t eps_len,
     size_t limit

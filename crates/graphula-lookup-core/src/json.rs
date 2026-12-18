@@ -297,8 +297,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, LookupError> {
-        self.pos += 1;
         let mut out = String::new();
+        self.parse_string_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn parse_string_into(&mut self, out: &mut String) -> Result<(), LookupError> {
+        out.clear();
+        if self.peek() != Some(b'"') {
+            return Err(LookupError(format!(
+                "JSON error: expected '\"' at {}",
+                self.pos
+            )));
+        }
+        self.pos += 1;
         let mut seg_start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
             if b == b'"' {
@@ -306,7 +318,7 @@ impl<'a> Parser<'a> {
                     .map_err(|_| LookupError("JSON error: invalid UTF-8".to_string()))?;
                 out.push_str(seg);
                 self.pos += 1;
-                return Ok(out);
+                return Ok(());
             }
             if b < 0x20 {
                 return Err(LookupError(format!(
@@ -378,7 +390,7 @@ impl<'a> Parser<'a> {
         Err(LookupError("JSON error: unterminated string".to_string()))
     }
 
-    fn parse_number(&mut self) -> Result<JsonValue, LookupError> {
+    fn scan_number_token(&mut self) -> Result<(&'a str, bool), LookupError> {
         let start = self.pos;
         let mut is_float = false;
         if self.peek() == Some(b'-') {
@@ -418,6 +430,11 @@ impl<'a> Parser<'a> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| LookupError("JSON error: invalid number bytes".to_string()))?;
+        Ok((raw, is_float))
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, LookupError> {
+        let (raw, is_float) = self.scan_number_token()?;
         if is_float {
             Ok(JsonValue::RawFloat(raw.to_string()))
         } else {
@@ -426,6 +443,292 @@ impl<'a> Parser<'a> {
                 .map_err(|_| LookupError(format!("JSON error: invalid integer '{}'", raw)))?;
             Ok(JsonValue::Int(v))
         }
+    }
+
+    fn skip_lit(&mut self, lit: &[u8]) -> Result<(), LookupError> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(LookupError(format!(
+                "JSON error: invalid literal at byte {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn skip_value(&mut self, scratch: &mut String) -> Result<(), LookupError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => {
+                self.enter_container()?;
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    if self.peek() != Some(b'"') {
+                        return Err(LookupError(format!(
+                            "JSON error: expected string key at {}",
+                            self.pos
+                        )));
+                    }
+                    self.parse_string_into(scratch)?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(LookupError(format!(
+                            "JSON error: expected ':' at {}",
+                            self.pos
+                        )));
+                    }
+                    self.pos += 1;
+                    self.skip_value(scratch)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(LookupError(format!(
+                                "JSON error: expected ',' or '}}' at {}",
+                                self.pos
+                            )))
+                        }
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.enter_container()?;
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(scratch)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(LookupError(format!(
+                                "JSON error: expected ',' or ']' at {}",
+                                self.pos
+                            )))
+                        }
+                    }
+                }
+            }
+            Some(b'"') => self.parse_string_into(scratch),
+            Some(b't') => self.skip_lit(b"true"),
+            Some(b'f') => self.skip_lit(b"false"),
+            Some(b'n') => self.skip_lit(b"null"),
+            Some(b'-') | Some(b'0'..=b'9') => {
+                let (raw, is_float) = self.scan_number_token()?;
+                if !is_float {
+                    let _ = raw.parse::<i128>().map_err(|_| {
+                        LookupError(format!("JSON error: invalid integer '{}'", raw))
+                    })?;
+                }
+                Ok(())
+            }
+            Some(b) => Err(LookupError(format!(
+                "JSON error: unexpected byte '{}' at {}",
+                b as char, self.pos
+            ))),
+            None => Err(LookupError(
+                "JSON error: unexpected end of input".to_string(),
+            )),
+        }
+    }
+}
+
+/// Zero-DOM streaming single-object scanner sharing exact parser semantics with `parse_json`.
+pub(crate) struct JsonObjectCursor<'a> {
+    parser: Parser<'a>,
+    scratch: String,
+}
+
+impl<'a> JsonObjectCursor<'a> {
+    pub(crate) fn new_object(input: &'a str) -> Result<Self, LookupError> {
+        let mut parser = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        };
+        parser.skip_ws();
+        if parser.peek() != Some(b'{') {
+            return Err(LookupError("expected JSON object".to_string()));
+        }
+        parser.enter_container()?;
+        parser.pos += 1;
+        Ok(Self {
+            parser,
+            scratch: String::with_capacity(64),
+        })
+    }
+
+    pub(crate) fn next_field(
+        &mut self,
+        key_out: &mut String,
+        first: &mut bool,
+    ) -> Result<bool, LookupError> {
+        self.parser.skip_ws();
+        if *first {
+            *first = false;
+            if self.parser.peek() == Some(b'}') {
+                self.parser.pos += 1;
+                self.parser.depth -= 1;
+                self.finish_eof()?;
+                return Ok(false);
+            }
+        } else {
+            match self.parser.peek() {
+                Some(b',') => {
+                    self.parser.pos += 1;
+                    self.parser.skip_ws();
+                }
+                Some(b'}') => {
+                    self.parser.pos += 1;
+                    self.parser.depth -= 1;
+                    self.finish_eof()?;
+                    return Ok(false);
+                }
+                _ => {
+                    return Err(LookupError(format!(
+                        "JSON error: expected ',' or '}}' at {}",
+                        self.parser.pos
+                    )))
+                }
+            }
+        }
+        if self.parser.peek() != Some(b'"') {
+            return Err(LookupError(format!(
+                "JSON error: expected string key at {}",
+                self.parser.pos
+            )));
+        }
+        self.parser.parse_string_into(key_out)?;
+        self.parser.skip_ws();
+        if self.parser.peek() != Some(b':') {
+            return Err(LookupError(format!(
+                "JSON error: expected ':' at {}",
+                self.parser.pos
+            )));
+        }
+        self.parser.pos += 1;
+        self.parser.skip_ws();
+        Ok(true)
+    }
+
+    pub(crate) fn read_string_into(&mut self, out: &mut String) -> Result<(), LookupError> {
+        self.parser.skip_ws();
+        if self.parser.peek() != Some(b'"') {
+            self.parser.skip_value(&mut self.scratch)?;
+            return Err(LookupError("expected JSON string".to_string()));
+        }
+        self.parser.parse_string_into(out)
+    }
+
+    pub(crate) fn read_exact_rat(&mut self) -> Result<Rat, LookupError> {
+        self.parser.skip_ws();
+        match self.parser.peek() {
+            Some(b'"') => {
+                self.parser.parse_string_into(&mut self.scratch)?;
+                Rat::parse(&self.scratch)
+            }
+            Some(b'-') | Some(b'0'..=b'9') => {
+                let (raw, is_float) = self.parser.scan_number_token()?;
+                if is_float {
+                    return Err(LookupError(format!(
+                        "raw IEEE-754 float '{}' rejected fail-closed; encode exact rationals as strings or integers",
+                        raw
+                    )));
+                }
+                let v = raw
+                    .parse::<i128>()
+                    .map_err(|_| LookupError(format!("JSON error: invalid integer '{}'", raw)))?;
+                if v == i128::MIN {
+                    return Err(LookupError("rational numerator overflows i128".to_string()));
+                }
+                Ok(Rat::from_int(v))
+            }
+            Some(_) => {
+                self.parser.skip_value(&mut self.scratch)?;
+                Err(LookupError(
+                    "expected exact rational (JSON integer or numeric/fraction string)".to_string(),
+                ))
+            }
+            None => Err(LookupError(
+                "JSON error: unexpected end of input".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn expect_string_array(&mut self) -> Result<(), LookupError> {
+        self.parser.skip_ws();
+        if self.parser.peek() != Some(b'[') {
+            self.parser.skip_value(&mut self.scratch)?;
+            return Err(LookupError("expected JSON array".to_string()));
+        }
+        self.parser.enter_container()?;
+        self.parser.pos += 1;
+        self.parser.skip_ws();
+        if self.parser.peek() == Some(b']') {
+            self.parser.pos += 1;
+            self.parser.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            self.parser.skip_ws();
+            if self.parser.peek() != Some(b'"') {
+                return Err(LookupError("expected JSON string".to_string()));
+            }
+            self.parser.parse_string_into(&mut self.scratch)?;
+            self.parser.skip_ws();
+            match self.parser.peek() {
+                Some(b',') => self.parser.pos += 1,
+                Some(b']') => {
+                    self.parser.pos += 1;
+                    self.parser.depth -= 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(LookupError(format!(
+                        "JSON error: expected ',' or ']' at {}",
+                        self.parser.pos
+                    )))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn skip_value(&mut self) -> Result<(), LookupError> {
+        self.parser.skip_value(&mut self.scratch)
+    }
+
+    fn finish_eof(&mut self) -> Result<(), LookupError> {
+        self.parser.skip_ws();
+        if self.parser.pos != self.parser.bytes.len() {
+            return Err(LookupError(format!(
+                "JSON error: trailing input at byte {}",
+                self.parser.pos
+            )));
+        }
+        Ok(())
     }
 }
 
