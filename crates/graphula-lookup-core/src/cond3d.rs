@@ -5,7 +5,9 @@ use std::time::Instant;
 use crate::atlas::Atlas2D;
 use crate::diff::{evaluate_point_cliff, CliffBandWindow};
 use crate::error::LookupError;
-use crate::index::LOOKUP_SCHEMA_V1;
+use crate::index::{
+    allocate_anisotropic_grid, axis_gap_sq_f64, cell_bounds_f64, clamp_bin_f64, LOOKUP_SCHEMA_V1,
+};
 use crate::json::{parse_json, JsonValue};
 use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
 use crate::rules::{
@@ -1077,7 +1079,7 @@ impl Cond3DSpec {
     pub fn critical_z_breakpoints(&self) -> Result<Vec<Rat>, LookupError> {
         let mut seen: BTreeSet<PlaneKey> = BTreeSet::new();
         let mut planes: Vec<[BigRat; 4]> = Vec::new();
-        let mut crit_z: BTreeSet<(RatCmpKey, Rat)> = BTreeSet::new();
+        let mut crit_z: BTreeSet<Rat> = BTreeSet::new();
 
         let mut push_plane = |a: Rat, b: Rat, d: Rat, c: Rat| -> Result<(), LookupError> {
             let Some(key) = normalize_plane_key(a, b, d, c)? else {
@@ -1107,7 +1109,7 @@ impl Cond3DSpec {
                 if a.is_zero() && b.is_zero() && !d.is_zero() {
                     let z_star = cl.rhs.checked_div(d)?;
                     if z_star > self.min_z && z_star < self.max_z {
-                        crit_z.insert((RatCmpKey(z_star), z_star));
+                        crit_z.insert(z_star);
                     }
                 }
                 push_plane(a, b, d, cl.rhs)?;
@@ -1142,7 +1144,7 @@ impl Cond3DSpec {
                             && iy.cmp_br(&by1) != Ordering::Greater
                         {
                             let zr = iz.to_rat()?;
-                            crit_z.insert((RatCmpKey(zr), zr));
+                            crit_z.insert(zr);
                         }
                     }
                 }
@@ -1151,9 +1153,7 @@ impl Cond3DSpec {
 
         let mut out = Vec::with_capacity(crit_z.len() + 2);
         out.push(self.min_z);
-        for (_, z) in crit_z {
-            out.push(z);
-        }
+        out.extend(crit_z);
         out.push(self.max_z);
         Ok(out)
     }
@@ -1264,7 +1264,7 @@ impl Cond3DSpec {
         let regimes =
             partition_rect_by_rules(u_min, u_max, v_min, v_max, &hs_rules, &self.default_verdict)?;
         let adjacencies = extract_verdict_adjacencies(&regimes)?;
-        Atlas2D::from_polygons(
+        Atlas2D::from_polygons_untiled(
             format!("{}|{}={}", self.graph_id, f_name, rat_to_string(fixed_val)),
             u_name.clone(),
             v_name.clone(),
@@ -1284,21 +1284,6 @@ impl Cond3DSpec {
 
     pub fn slice_at_y(&self, y: Rat) -> Result<Atlas2D, LookupError> {
         self.slice_at_axis(1, y)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RatCmpKey(Rat);
-
-impl Ord for RatCmpKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
-    }
-}
-
-impl PartialOrd for RatCmpKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -1591,14 +1576,6 @@ impl FastSpec3D {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GridPoint3D {
-    xf: f64,
-    yf: f64,
-    zf: f64,
-    rec_idx: u32,
-}
-
 #[derive(Debug, Clone)]
 enum IdStore3D {
     Explicit(Vec<String>),
@@ -1631,13 +1608,18 @@ struct CompactRecord3D {
 
 #[derive(Debug, Clone)]
 struct VerdictBucket3D {
-    grid_n: usize,
+    nx: usize,
+    ny: usize,
+    nz: usize,
     x_min_f: f64,
-    x_span_f: f64,
+    x_max_f: f64,
     y_min_f: f64,
-    y_span_f: f64,
+    y_max_f: f64,
     z_min_f: f64,
-    z_span_f: f64,
+    z_max_f: f64,
+    step_x: f64,
+    step_y: f64,
+    step_z: f64,
     inv_step_x: f64,
     inv_step_y: f64,
     inv_step_z: f64,
@@ -1645,17 +1627,10 @@ struct VerdictBucket3D {
     pad_y: f64,
     pad_z: f64,
     cell_offsets: Vec<u32>,
-    cell_points: Vec<GridPoint3D>,
-}
-
-#[inline]
-fn clamp_bin(val: f64, min_f: f64, inv_step: f64, grid_n: usize) -> usize {
-    if inv_step == 0.0 || grid_n <= 1 {
-        0
-    } else {
-        let raw = ((val - min_f) * inv_step).floor() as isize;
-        raw.clamp(0, (grid_n as isize) - 1) as usize
-    }
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    rec_indices: Vec<u32>,
 }
 
 #[inline]
@@ -1696,13 +1671,18 @@ impl VerdictBucket3D {
         let len = rec_indices.len();
         if len == 0 {
             return Self {
-                grid_n: 1,
+                nx: 1,
+                ny: 1,
+                nz: 1,
                 x_min_f: 0.0,
-                x_span_f: 0.0,
+                x_max_f: 0.0,
                 y_min_f: 0.0,
-                y_span_f: 0.0,
+                y_max_f: 0.0,
                 z_min_f: 0.0,
-                z_span_f: 0.0,
+                z_max_f: 0.0,
+                step_x: 0.0,
+                step_y: 0.0,
+                step_z: 0.0,
                 inv_step_x: 0.0,
                 inv_step_y: 0.0,
                 inv_step_z: 0.0,
@@ -1710,7 +1690,10 @@ impl VerdictBucket3D {
                 pad_y: 0.0,
                 pad_z: 0.0,
                 cell_offsets: vec![0, 0],
-                cell_points: Vec::new(),
+                xs: Vec::new(),
+                ys: Vec::new(),
+                zs: Vec::new(),
+                rec_indices: Vec::new(),
             };
         }
 
@@ -1730,14 +1713,22 @@ impl VerdictBucket3D {
             z1 = z1.max(r.zf);
         }
 
-        let grid_n = (((len as f64) / 6.0).cbrt().ceil() as usize).clamp(4, 64);
         let x_span_f = (x1 - x0).max(0.0);
         let y_span_f = (y1 - y0).max(0.0);
         let z_span_f = (z1 - z0).max(0.0);
-        let gn_f = grid_n as f64;
-        let step_x = x_span_f / gn_f;
-        let step_y = y_span_f / gn_f;
-        let step_z = z_span_f / gn_f;
+        let dims = allocate_anisotropic_grid(
+            (len as f64) / 4.0,
+            &[x_span_f, y_span_f, z_span_f],
+            262_144,
+            512,
+        );
+        let nx = dims[0];
+        let ny = dims[1];
+        let nz = dims[2];
+
+        let step_x = x_span_f / (nx as f64);
+        let step_y = y_span_f / (ny as f64);
+        let step_z = z_span_f / (nz as f64);
         let inv_step_x = if step_x > 0.0 { 1.0 / step_x } else { 0.0 };
         let inv_step_y = if step_y > 0.0 { 1.0 / step_y } else { 0.0 };
         let inv_step_z = if step_z > 0.0 { 1.0 / step_z } else { 0.0 };
@@ -1749,14 +1740,14 @@ impl VerdictBucket3D {
         let mut pad_y = 16.0 * f64::EPSILON * y_abs_max;
         let mut pad_z = 16.0 * f64::EPSILON * z_abs_max;
 
-        let n_cells = grid_n * grid_n * grid_n;
+        let n_cells = nx * ny * nz;
         let mut counts = vec![0u32; n_cells];
         for &ri in &rec_indices {
             let r = &records[ri as usize];
-            let cx = clamp_bin(r.xf, x0, inv_step_x, grid_n);
-            let cy = clamp_bin(r.yf, y0, inv_step_y, grid_n);
-            let cz = clamp_bin(r.zf, z0, inv_step_z, grid_n);
-            counts[(cz * grid_n + cy) * grid_n + cx] += 1;
+            let cx = clamp_bin_f64(r.xf, x0, inv_step_x, nx);
+            let cy = clamp_bin_f64(r.yf, y0, inv_step_y, ny);
+            let cz = clamp_bin_f64(r.zf, z0, inv_step_z, nz);
+            counts[(cz * ny + cy) * nx + cx] += 1;
         }
 
         let mut cell_offsets = Vec::with_capacity(n_cells + 1);
@@ -1769,62 +1760,56 @@ impl VerdictBucket3D {
             cell_offsets.push(total);
         }
 
-        let mut cell_points = vec![
-            GridPoint3D {
-                xf: 0.0,
-                yf: 0.0,
-                zf: 0.0,
-                rec_idx: 0,
-            };
-            len
-        ];
+        let mut xs = vec![0.0f64; len];
+        let mut ys = vec![0.0f64; len];
+        let mut zs = vec![0.0f64; len];
+        let mut cell_rec_indices = vec![0u32; len];
         for &ri in &rec_indices {
             let r = &records[ri as usize];
-            let cx = clamp_bin(r.xf, x0, inv_step_x, grid_n);
-            let cy = clamp_bin(r.yf, y0, inv_step_y, grid_n);
-            let cz = clamp_bin(r.zf, z0, inv_step_z, grid_n);
+            let cx = clamp_bin_f64(r.xf, x0, inv_step_x, nx);
+            let cy = clamp_bin_f64(r.yf, y0, inv_step_y, ny);
+            let cz = clamp_bin_f64(r.zf, z0, inv_step_z, nz);
 
             let check_slip = |coord: f64,
                               c_idx: usize,
+                              c_n: usize,
                               min_f: f64,
                               max_f: f64,
                               step: f64,
                               abs_m: f64,
                               pad: &mut f64| {
-                let c_lo = min_f + (c_idx as f64) * step;
-                let c_hi = if c_idx + 1 >= grid_n {
-                    max_f
-                } else {
-                    min_f + ((c_idx + 1) as f64) * step
-                };
+                let (c_lo, c_hi) = cell_bounds_f64(c_idx, c_n, min_f, max_f, step);
                 let slip = (c_lo - coord).max(coord - c_hi);
                 if slip > 0.0 && slip * 1.125 >= *pad {
                     *pad = slip * 1.125 + 8.0 * f64::EPSILON * abs_m;
                 }
             };
-            check_slip(r.xf, cx, x0, x1, step_x, x_abs_max, &mut pad_x);
-            check_slip(r.yf, cy, y0, y1, step_y, y_abs_max, &mut pad_y);
-            check_slip(r.zf, cz, z0, z1, step_z, z_abs_max, &mut pad_z);
+            check_slip(r.xf, cx, nx, x0, x1, step_x, x_abs_max, &mut pad_x);
+            check_slip(r.yf, cy, ny, y0, y1, step_y, y_abs_max, &mut pad_y);
+            check_slip(r.zf, cz, nz, z0, z1, step_z, z_abs_max, &mut pad_z);
 
-            let flat = (cz * grid_n + cy) * grid_n + cx;
+            let flat = (cz * ny + cy) * nx + cx;
             let dst = cursors[flat] as usize;
             cursors[flat] += 1;
-            cell_points[dst] = GridPoint3D {
-                xf: r.xf,
-                yf: r.yf,
-                zf: r.zf,
-                rec_idx: ri,
-            };
+            xs[dst] = r.xf;
+            ys[dst] = r.yf;
+            zs[dst] = r.zf;
+            cell_rec_indices[dst] = ri;
         }
 
         Self {
-            grid_n,
+            nx,
+            ny,
+            nz,
             x_min_f: x0,
-            x_span_f,
+            x_max_f: x1,
             y_min_f: y0,
-            y_span_f,
+            y_max_f: y1,
             z_min_f: z0,
-            z_span_f,
+            z_max_f: z1,
+            step_x,
+            step_y,
+            step_z,
             inv_step_x,
             inv_step_y,
             inv_step_z,
@@ -1832,48 +1817,52 @@ impl VerdictBucket3D {
             pad_y,
             pad_z,
             cell_offsets,
-            cell_points,
+            xs,
+            ys,
+            zs,
+            rec_indices: cell_rec_indices,
         }
-    }
-
-    #[inline]
-    fn axis_gap_sq(q: f64, idx: usize, gn: usize, min_f: f64, span_f: f64, pad: f64) -> f64 {
-        let gn_f = gn as f64;
-        let step = span_f / gn_f;
-        let c0 = min_f + (idx as f64) * step - pad;
-        let c1 = if idx + 1 >= gn {
-            min_f + span_f
-        } else {
-            min_f + ((idx + 1) as f64) * step
-        } + pad;
-        let d = if q < c0 {
-            c0 - q
-        } else if q > c1 {
-            q - c1
-        } else {
-            0.0
-        };
-        d * d
     }
 
     #[inline]
     fn cell_min_dist_sq(&self, qx: f64, qy: f64, qz: f64, cx: usize, cy: usize, cz: usize) -> f64 {
-        Self::axis_gap_sq(qx, cx, self.grid_n, self.x_min_f, self.x_span_f, self.pad_x)
-            + Self::axis_gap_sq(qy, cy, self.grid_n, self.y_min_f, self.y_span_f, self.pad_y)
-            + Self::axis_gap_sq(qz, cz, self.grid_n, self.z_min_f, self.z_span_f, self.pad_z)
+        axis_gap_sq_f64(
+            qx,
+            cx,
+            self.nx,
+            self.x_min_f,
+            self.x_max_f,
+            self.step_x,
+            self.pad_x,
+        ) + axis_gap_sq_f64(
+            qy,
+            cy,
+            self.ny,
+            self.y_min_f,
+            self.y_max_f,
+            self.step_y,
+            self.pad_y,
+        ) + axis_gap_sq_f64(
+            qz,
+            cz,
+            self.nz,
+            self.z_min_f,
+            self.z_max_f,
+            self.step_z,
+            self.pad_z,
+        )
     }
 
     fn knn_raw(&self, qx: f64, qy: f64, qz: f64, k: usize, out: &mut [(f64, u32)]) -> usize {
         let target_k = k.min(out.len());
-        if target_k == 0 || self.cell_points.is_empty() {
+        if target_k == 0 || self.rec_indices.is_empty() {
             return 0;
         }
 
-        let gn = self.grid_n;
-        let gn_i = gn as isize;
-        let qcx = clamp_bin(qx, self.x_min_f, self.inv_step_x, gn);
-        let qcy = clamp_bin(qy, self.y_min_f, self.inv_step_y, gn);
-        let qcz = clamp_bin(qz, self.z_min_f, self.inv_step_z, gn);
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let qcx = clamp_bin_f64(qx, self.x_min_f, self.inv_step_x, nx);
+        let qcy = clamp_bin_f64(qy, self.y_min_f, self.inv_step_y, ny);
+        let qcz = clamp_bin_f64(qz, self.z_min_f, self.inv_step_z, nz);
 
         let mut count = 0usize;
         let mut kth_sq = f64::INFINITY;
@@ -1883,128 +1872,181 @@ impl VerdictBucket3D {
                          cz: usize,
                          out: &mut [(f64, u32)],
                          count: &mut usize,
-                         kth_sq: &mut f64,
-                         shell_min_lb: &mut f64| {
-            let cell_lb = self.cell_min_dist_sq(qx, qy, qz, cx, cy, cz);
-            if cell_lb < *shell_min_lb {
-                *shell_min_lb = cell_lb;
-            }
-            if *count >= target_k && cell_lb > *kth_sq {
+                         kth_sq: &mut f64| {
+            if *count >= target_k && self.cell_min_dist_sq(qx, qy, qz, cx, cy, cz) > *kth_sq {
                 return;
             }
-            let flat = (cz * gn + cy) * gn + cx;
+            let flat = (cz * ny + cy) * nx + cx;
             let start = self.cell_offsets[flat] as usize;
             let end = self.cell_offsets[flat + 1] as usize;
-            for gp in &self.cell_points[start..end] {
-                let dx = gp.xf - qx;
-                let dy = gp.yf - qy;
-                let dz = gp.zf - qz;
+            let xs = &self.xs[start..end];
+            let ys = &self.ys[start..end];
+            let zs = &self.zs[start..end];
+            let recs = &self.rec_indices[start..end];
+            for i in 0..xs.len() {
+                let dx = xs[i] - qx;
+                let dy = ys[i] - qy;
+                let dz = zs[i] - qz;
                 let dsq = dx * dx + dy * dy + dz * dz;
-                insert_sorted_slice(out, count, target_k, kth_sq, dsq, gp.rec_idx);
+                insert_sorted_slice(out, count, target_k, kth_sq, dsq, recs[i]);
             }
         };
 
-        let mut shell0_lb = f64::INFINITY;
-        scan_cell(qcx, qcy, qcz, out, &mut count, &mut kth_sq, &mut shell0_lb);
+        scan_cell(qcx, qcy, qcz, out, &mut count, &mut kth_sq);
 
-        for shell in 1..gn_i {
-            let mut shell_min_lb = f64::INFINITY;
-            let mut any_cell = false;
+        let mut bx0 = qcx;
+        let mut bx1 = qcx;
+        let mut by0 = qcy;
+        let mut by1 = qcy;
+        let mut bz0 = qcz;
+        let mut bz1 = qcz;
 
-            let x0 = (qcx as isize - shell).max(0) as usize;
-            let x1 = (qcx as isize + shell).min(gn_i - 1) as usize;
-            let y0 = (qcy as isize - shell).max(0) as usize;
-            let y1 = (qcy as isize + shell).min(gn_i - 1) as usize;
-
-            let top_z = qcz as isize + shell;
-            if top_z >= 0 && top_z < gn_i {
-                any_cell = true;
-                let cz = top_z as usize;
-                for cy in y0..=y1 {
-                    for cx in x0..=x1 {
-                        scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
-                    }
+        loop {
+            let mut best_face: u8 = 0;
+            let mut best_lb = f64::INFINITY;
+            if bx0 > 0 {
+                let d = axis_gap_sq_f64(
+                    qx,
+                    bx0 - 1,
+                    nx,
+                    self.x_min_f,
+                    self.x_max_f,
+                    self.step_x,
+                    self.pad_x,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 1;
                 }
             }
-            let bot_z = qcz as isize - shell;
-            if bot_z >= 0 && bot_z < gn_i {
-                any_cell = true;
-                let cz = bot_z as usize;
-                for cy in y0..=y1 {
-                    for cx in x0..=x1 {
-                        scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
-                    }
+            if bx1 + 1 < nx {
+                let d = axis_gap_sq_f64(
+                    qx,
+                    bx1 + 1,
+                    nx,
+                    self.x_min_f,
+                    self.x_max_f,
+                    self.step_x,
+                    self.pad_x,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 2;
+                }
+            }
+            if by0 > 0 {
+                let d = axis_gap_sq_f64(
+                    qy,
+                    by0 - 1,
+                    ny,
+                    self.y_min_f,
+                    self.y_max_f,
+                    self.step_y,
+                    self.pad_y,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 3;
+                }
+            }
+            if by1 + 1 < ny {
+                let d = axis_gap_sq_f64(
+                    qy,
+                    by1 + 1,
+                    ny,
+                    self.y_min_f,
+                    self.y_max_f,
+                    self.step_y,
+                    self.pad_y,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 4;
+                }
+            }
+            if bz0 > 0 {
+                let d = axis_gap_sq_f64(
+                    qz,
+                    bz0 - 1,
+                    nz,
+                    self.z_min_f,
+                    self.z_max_f,
+                    self.step_z,
+                    self.pad_z,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 5;
+                }
+            }
+            if bz1 + 1 < nz {
+                let d = axis_gap_sq_f64(
+                    qz,
+                    bz1 + 1,
+                    nz,
+                    self.z_min_f,
+                    self.z_max_f,
+                    self.step_z,
+                    self.pad_z,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 6;
                 }
             }
 
-            let iz0 = (qcz as isize - shell + 1).max(0);
-            let iz1 = (qcz as isize + shell - 1).min(gn_i - 1);
-            if iz0 <= iz1 {
-                let front_y = qcy as isize + shell;
-                if front_y >= 0 && front_y < gn_i {
-                    any_cell = true;
-                    let cy = front_y as usize;
-                    for cz in (iz0 as usize)..=(iz1 as usize) {
-                        for cx in x0..=x1 {
-                            scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
-                        }
-                    }
-                }
-                let back_y = qcy as isize - shell;
-                if back_y >= 0 && back_y < gn_i {
-                    any_cell = true;
-                    let cy = back_y as usize;
-                    for cz in (iz0 as usize)..=(iz1 as usize) {
-                        for cx in x0..=x1 {
-                            scan_cell(cx, cy, cz, out, &mut count, &mut kth_sq, &mut shell_min_lb);
-                        }
-                    }
-                }
-
-                let iy0 = (qcy as isize - shell + 1).max(0);
-                let iy1 = (qcy as isize + shell - 1).min(gn_i - 1);
-                if iy0 <= iy1 {
-                    let right_x = qcx as isize + shell;
-                    if right_x >= 0 && right_x < gn_i {
-                        any_cell = true;
-                        let cx = right_x as usize;
-                        for cz in (iz0 as usize)..=(iz1 as usize) {
-                            for cy in (iy0 as usize)..=(iy1 as usize) {
-                                scan_cell(
-                                    cx,
-                                    cy,
-                                    cz,
-                                    out,
-                                    &mut count,
-                                    &mut kth_sq,
-                                    &mut shell_min_lb,
-                                );
-                            }
-                        }
-                    }
-                    let left_x = qcx as isize - shell;
-                    if left_x >= 0 && left_x < gn_i {
-                        any_cell = true;
-                        let cx = left_x as usize;
-                        for cz in (iz0 as usize)..=(iz1 as usize) {
-                            for cy in (iy0 as usize)..=(iy1 as usize) {
-                                scan_cell(
-                                    cx,
-                                    cy,
-                                    cz,
-                                    out,
-                                    &mut count,
-                                    &mut kth_sq,
-                                    &mut shell_min_lb,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !any_cell || (count >= target_k && shell_min_lb > kth_sq) {
+            if best_face == 0 || (count >= target_k && best_lb > kth_sq) {
                 break;
+            }
+            match best_face {
+                1 => {
+                    bx0 -= 1;
+                    for cz in bz0..=bz1 {
+                        for cy in by0..=by1 {
+                            scan_cell(bx0, cy, cz, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
+                2 => {
+                    bx1 += 1;
+                    for cz in bz0..=bz1 {
+                        for cy in by0..=by1 {
+                            scan_cell(bx1, cy, cz, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
+                3 => {
+                    by0 -= 1;
+                    for cz in bz0..=bz1 {
+                        for cx in bx0..=bx1 {
+                            scan_cell(cx, by0, cz, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
+                4 => {
+                    by1 += 1;
+                    for cz in bz0..=bz1 {
+                        for cx in bx0..=bx1 {
+                            scan_cell(cx, by1, cz, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
+                5 => {
+                    bz0 -= 1;
+                    for cy in by0..=by1 {
+                        for cx in bx0..=bx1 {
+                            scan_cell(cx, cy, bz0, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
+                _ => {
+                    bz1 += 1;
+                    for cy in by0..=by1 {
+                        for cx in bx0..=bx1 {
+                            scan_cell(cx, cy, bz1, out, &mut count, &mut kth_sq);
+                        }
+                    }
+                }
             }
         }
 
@@ -2284,7 +2326,7 @@ impl Cond3DIndex {
         };
 
         let mut neighbors = Vec::new();
-        if k > 0 && !self.buckets[v_idx].cell_points.is_empty() {
+        if k > 0 && !self.buckets[v_idx].rec_indices.is_empty() {
             let k_fetch = k.saturating_add(16).min(self.records.len());
             let mut raw = vec![(0.0f64, 0u32); k_fetch];
             let written =
@@ -2788,7 +2830,7 @@ impl Cond3DIndex {
             let dy = tp[1].checked_sub(y)?;
             let dz = tp[2].checked_sub(z)?;
             let l1 = dx.to_f64().abs() + dy.to_f64().abs() + dz.to_f64().abs();
-            if k > 0 && !self.buckets[target_v_idx].cell_points.is_empty() {
+            if k > 0 && !self.buckets[target_v_idx].rec_indices.is_empty() {
                 let mut raw = vec![(0.0f64, 0u32); k];
                 let written = self.buckets[target_v_idx].knn_raw(
                     tp[0].to_f64(),
@@ -2854,9 +2896,9 @@ impl Cond3DIndex {
             _ => return Err(LookupError("invalid missing axis index".to_string())),
         };
 
-        let mut bps: BTreeSet<(RatCmpKey, Rat)> = BTreeSet::new();
-        bps.insert((RatCmpKey(u_min), u_min));
-        bps.insert((RatCmpKey(u_max), u_max));
+        let mut bps: BTreeSet<Rat> = BTreeSet::new();
+        bps.insert(u_min);
+        bps.insert(u_max);
 
         let k0 = known_x.unwrap_or(Rat::ZERO);
         let k1 = known_y.unwrap_or(Rat::ZERO);
@@ -2880,12 +2922,12 @@ impl Cond3DIndex {
                 }
                 let u_star = cl.rhs.checked_sub(known_sum)?.checked_div(cu)?;
                 if u_star > u_min && u_star < u_max {
-                    bps.insert((RatCmpKey(u_star), u_star));
+                    bps.insert(u_star);
                 }
             }
         }
 
-        let sorted_bps: Vec<Rat> = bps.into_iter().map(|(_, r)| r).collect();
+        let sorted_bps: Vec<Rat> = bps.into_iter().collect();
         let eval_at = |u: Rat| -> String {
             let x = if missing_idx == 0 { u } else { k0 };
             let y = if missing_idx == 1 { u } else { k1 };
@@ -3811,5 +3853,106 @@ mod tests {
         )
         .unwrap();
         assert_eq!(large_diff.newly_near_cliff_count, 1);
+    }
+
+    #[test]
+    fn anisotropic_grid_fuzz_matches_bruteforce_on_skew_zero_width_and_ties() {
+        let mut records = Vec::with_capacity(600);
+        // 1000:1 aspect ratio + zero-width axis (z = 0) + exact coordinate ties
+        for i in 0..200 {
+            let x = (i % 50) * 200; // [0..9800]
+            let y = i / 50; // [0..3]
+            records.push(CompactRecord3D {
+                x: Rat::from_int(x),
+                y: Rat::from_int(y),
+                z: Rat::ZERO,
+                xf: x as f64,
+                yf: y as f64,
+                zf: 0.0,
+                verdict_idx: Some(0),
+            });
+            // Exact duplicate coordinate to exercise deterministic rec_idx tie-breaking
+            records.push(CompactRecord3D {
+                x: Rat::from_int(x),
+                y: Rat::from_int(y),
+                z: Rat::ZERO,
+                xf: x as f64,
+                yf: y as f64,
+                zf: 0.0,
+                verdict_idx: Some(0),
+            });
+        }
+        // Negative / fractional slab records
+        for i in 0..200 {
+            let x = -5000 + i * 51;
+            let y = (i % 7) - 3;
+            let z = (i % 11) * 100;
+            records.push(CompactRecord3D {
+                x: Rat::from_int(x),
+                y: Rat::from_int(y),
+                z: Rat::from_int(z),
+                xf: x as f64,
+                yf: y as f64,
+                zf: z as f64,
+                verdict_idx: Some(0),
+            });
+        }
+        let all_ids: Vec<u32> = (0..records.len() as u32).collect();
+        let flat_ids: Vec<u32> = (0..400u32).collect();
+        let bucket_all = VerdictBucket3D::build(all_ids.clone(), &records);
+        let bucket_flat = VerdictBucket3D::build(flat_ids.clone(), &records);
+
+        assert_eq!(bucket_flat.nz, 1);
+
+        let queries = [
+            (-10000.0, -50.0, -20.0),
+            (4900.0, 1.5, 0.0),
+            (9800.0, 3.0, 0.0),
+            (12345.0, 99.0, 5000.0),
+            (0.0, 0.0, 0.0),
+            (-2500.5, 0.5, 500.0),
+        ];
+        for (qx, qy, qz) in queries {
+            for k in [1usize, 5, 12] {
+                let mut got = vec![(0.0f64, 0u32); k];
+                let n_got = bucket_all.knn_raw(qx, qy, qz, k, &mut got);
+                got.truncate(n_got);
+
+                let mut bf: Vec<(f64, u32)> = all_ids
+                    .iter()
+                    .map(|&ri| {
+                        let r = &records[ri as usize];
+                        let dx = r.xf - qx;
+                        let dy = r.yf - qy;
+                        let dz = r.zf - qz;
+                        (dx * dx + dy * dy + dz * dz, ri)
+                    })
+                    .collect();
+                bf.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                bf.truncate(k);
+                assert_eq!(got, bf, "mismatch for q=({}, {}, {}), k={}", qx, qy, qz, k);
+
+                let mut got_flat = vec![(0.0f64, 0u32); k];
+                let n_flat = bucket_flat.knn_raw(qx, qy, qz, k, &mut got_flat);
+                got_flat.truncate(n_flat);
+                let mut bf_flat: Vec<(f64, u32)> = flat_ids
+                    .iter()
+                    .map(|&ri| {
+                        let r = &records[ri as usize];
+                        let dx = r.xf - qx;
+                        let dy = r.yf - qy;
+                        let dz = r.zf - qz;
+                        (dx * dx + dy * dy + dz * dz, ri)
+                    })
+                    .collect();
+                bf_flat.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                bf_flat.truncate(k);
+                assert_eq!(
+                    got_flat, bf_flat,
+                    "flat mismatch for q=({}, {}, {}), k={}",
+                    qx, qy, qz, k
+                );
+            }
+        }
     }
 }

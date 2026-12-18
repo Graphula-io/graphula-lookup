@@ -537,7 +537,7 @@ pub unsafe extern "C" fn gl_index_cliff_band_json(
         let es = utf8_from_raw(eps_ptr, eps_len, "eps")?;
         let eps = Rat::parse(es).map_err(|e| e.to_string())?;
         let rep = idx.cliff_band(eps, limit).map_err(|e| e.to_string())?;
-        string_to_c_char(rep.to_json().to_json_string())
+        string_to_c_char(rep.to_json_string_direct())
     })
 }
 

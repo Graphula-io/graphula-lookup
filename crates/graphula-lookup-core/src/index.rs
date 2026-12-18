@@ -1,18 +1,164 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use crate::atlas::{Atlas2D, PartialAxis};
 use crate::error::LookupError;
-use crate::json::{parse_json, JsonValue};
+use crate::json::{parse_json, write_escaped_str, JsonValue};
 use crate::rational::{rat_to_string, Rat};
 
 pub const LOOKUP_SCHEMA_V1: &str = "graphula-lookup/v1";
 
-#[derive(Debug, Clone, Copy)]
-struct GridPoint {
-    xf: f64,
-    yf: f64,
-    rec_idx: u32,
+/// Allocate per-axis grid cell counts using continuous logarithmic water-filling so cell
+/// aspect ratios match coordinate spans while freezing zero/thin axes at 1 and capping total cells.
+pub(crate) fn allocate_anisotropic_grid(
+    target_cells: f64,
+    spans: &[f64],
+    max_cells: usize,
+    max_axis: usize,
+) -> Vec<usize> {
+    let d = spans.len();
+    let mut dims = vec![1usize; d];
+    if d == 0 || max_cells <= 1 || max_axis <= 1 {
+        return dims;
+    }
+    let budget = target_cells.clamp(1.0, max_cells as f64);
+    let max_span = spans
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .fold(0.0f64, f64::max);
+    if max_span <= 0.0 {
+        return dims;
+    }
+    let mut active = vec![false; d];
+    for i in 0..d {
+        let s = spans[i];
+        if s.is_finite() && s > 1e-12 * max_span {
+            active[i] = true;
+        }
+    }
+    let mut rem_budget = budget;
+    loop {
+        let mut k = 0usize;
+        let mut log_sum = 0.0f64;
+        for i in 0..d {
+            if active[i] {
+                k += 1;
+                log_sum += spans[i].ln();
+            }
+        }
+        if k == 0 {
+            break;
+        }
+        let scale = (rem_budget.ln() - log_sum) / (k as f64);
+        let mut froze = false;
+        let mut min_u = f64::INFINITY;
+        let mut min_idx = None;
+        let mut max_u = 0.0f64;
+        let mut max_idx = None;
+        for i in 0..d {
+            if !active[i] {
+                continue;
+            }
+            let u = (spans[i].ln() + scale).exp();
+            if u <= 1.0 && u < min_u {
+                min_u = u;
+                min_idx = Some(i);
+            }
+            if u >= (max_axis as f64) && u > max_u {
+                max_u = u;
+                max_idx = Some(i);
+            }
+        }
+        if let Some(idx) = min_idx {
+            dims[idx] = 1;
+            active[idx] = false;
+            froze = true;
+        } else if let Some(idx) = max_idx {
+            dims[idx] = max_axis;
+            active[idx] = false;
+            rem_budget = (rem_budget / (max_axis as f64)).max(1.0);
+            froze = true;
+        }
+        if !froze {
+            for i in 0..d {
+                if active[i] {
+                    let u = (spans[i].ln() + scale).exp();
+                    dims[i] = (u.round() as usize).clamp(1, max_axis);
+                }
+            }
+            break;
+        }
+    }
+    loop {
+        let prod: usize = dims
+            .iter()
+            .copied()
+            .fold(1usize, |a, b| a.saturating_mul(b));
+        if prod <= max_cells {
+            break;
+        }
+        if let Some((idx, _)) = dims.iter().enumerate().max_by_key(|&(_, &v)| v) {
+            if dims[idx] <= 1 {
+                break;
+            }
+            dims[idx] = (dims[idx] / 2).max(1);
+        } else {
+            break;
+        }
+    }
+    dims
+}
+
+#[inline]
+pub(crate) fn clamp_bin_f64(val: f64, min_f: f64, inv_step: f64, grid_n: usize) -> usize {
+    if inv_step == 0.0 || grid_n <= 1 {
+        0
+    } else {
+        let raw = ((val - min_f) * inv_step).floor() as isize;
+        raw.clamp(0, (grid_n as isize) - 1) as usize
+    }
+}
+
+#[inline]
+pub(crate) fn cell_bounds_f64(
+    idx: usize,
+    n: usize,
+    min_f: f64,
+    max_f: f64,
+    step: f64,
+) -> (f64, f64) {
+    let c_lo = min_f + (idx as f64) * step;
+    let c_hi = if idx + 1 >= n {
+        max_f.max(min_f + (n as f64) * step)
+    } else {
+        min_f + ((idx + 1) as f64) * step
+    };
+    (c_lo, c_hi)
+}
+
+#[inline]
+pub(crate) fn axis_gap_sq_f64(
+    q: f64,
+    idx: usize,
+    n: usize,
+    min_f: f64,
+    max_f: f64,
+    step: f64,
+    pad: f64,
+) -> f64 {
+    let (c0_raw, c1_raw) = cell_bounds_f64(idx, n, min_f, max_f, step);
+    let c0 = c0_raw - pad;
+    let c1 = c1_raw + pad;
+    let d = if q < c0 {
+        c0 - q
+    } else if q > c1 {
+        q - c1
+    } else {
+        0.0
+    };
+    d * d
 }
 
 #[derive(Debug, Clone)]
@@ -55,10 +201,13 @@ struct RegimeBucket {
     record_indices: Vec<u32>,
     /// Sorted ascending by `(cliff_dist, record_idx)`.
     cliff_sorted: Vec<(f64, u32)>,
-    /// Adaptive `grid_n x grid_n` Compressed Sparse Row spatial index with inline coordinates.
-    grid_n: usize,
+    /// Adaptive anisotropic `nx * ny` Compressed Sparse Row spatial index with SoA coordinates.
+    nx: usize,
+    ny: usize,
     cell_offsets: Vec<u32>,
-    cell_points: Vec<GridPoint>,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    cell_rec_indices: Vec<u32>,
     x_min_f: f64,
     x_max_f: f64,
     y_min_f: f64,
@@ -71,66 +220,34 @@ struct RegimeBucket {
     pad_y: f64,
 }
 
-#[inline]
-fn bin_coords(
-    xf: f64,
-    yf: f64,
-    x_min_f: f64,
-    y_min_f: f64,
-    inv_step_x: f64,
-    inv_step_y: f64,
-    grid_n: usize,
-) -> (usize, usize) {
-    let cx = (((xf - x_min_f) * inv_step_x).max(0.0) as usize).min(grid_n - 1);
-    let cy = (((yf - y_min_f) * inv_step_y).max(0.0) as usize).min(grid_n - 1);
-    (cx, cy)
-}
-
 impl RegimeBucket {
     #[inline]
     fn cell_coords(&self, xf: f64, yf: f64) -> (usize, usize) {
-        bin_coords(
-            xf,
-            yf,
-            self.x_min_f,
-            self.y_min_f,
-            self.inv_step_x,
-            self.inv_step_y,
-            self.grid_n,
+        (
+            clamp_bin_f64(xf, self.x_min_f, self.inv_step_x, self.nx),
+            clamp_bin_f64(yf, self.y_min_f, self.inv_step_y, self.ny),
         )
     }
 
     #[inline]
     fn cell_min_dist_sq(&self, qx: f64, qy: f64, cx: usize, cy: usize) -> f64 {
-        let x0 = self.x_min_f + (cx as f64) * self.step_x - self.pad_x;
-        let x1_base = if cx + 1 >= self.grid_n {
-            self.x_max_f
-        } else {
-            self.x_min_f + ((cx + 1) as f64) * self.step_x
-        };
-        let x1 = x1_base + self.pad_x;
-        let y0 = self.y_min_f + (cy as f64) * self.step_y - self.pad_y;
-        let y1_base = if cy + 1 >= self.grid_n {
-            self.y_max_f
-        } else {
-            self.y_min_f + ((cy + 1) as f64) * self.step_y
-        };
-        let y1 = y1_base + self.pad_y;
-        let dx = if qx < x0 {
-            x0 - qx
-        } else if qx > x1 {
-            qx - x1
-        } else {
-            0.0
-        };
-        let dy = if qy < y0 {
-            y0 - qy
-        } else if qy > y1 {
-            qy - y1
-        } else {
-            0.0
-        };
-        dx * dx + dy * dy
+        axis_gap_sq_f64(
+            qx,
+            cx,
+            self.nx,
+            self.x_min_f,
+            self.x_max_f,
+            self.step_x,
+            self.pad_x,
+        ) + axis_gap_sq_f64(
+            qy,
+            cy,
+            self.ny,
+            self.y_min_f,
+            self.y_max_f,
+            self.step_y,
+            self.pad_y,
+        )
     }
 }
 
@@ -479,19 +596,38 @@ impl RegimeIndex {
         for (r_idx, r) in atlas.regimes.iter().enumerate() {
             let rec_indices = std::mem::take(&mut bucket_lists[r_idx]);
             let len = rec_indices.len();
-            let grid_n = if len == 0 {
-                1
+            let (x_min_f, x_max_f, y_min_f, y_max_f) = if len == 0 {
+                (
+                    r.x_min.to_f64(),
+                    r.x_max.to_f64(),
+                    r.y_min.to_f64(),
+                    r.y_max.to_f64(),
+                )
             } else {
-                (((len as f64) / 4.5).sqrt().ceil() as usize).clamp(8, 384)
+                let mut x0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                for &rec_idx in &rec_indices {
+                    let rec = &records[rec_idx as usize];
+                    x0 = x0.min(rec.xf);
+                    x1 = x1.max(rec.xf);
+                    y0 = y0.min(rec.yf);
+                    y1 = y1.max(rec.yf);
+                }
+                (x0, x1, y0, y1)
             };
-            let x_min_f = r.x_min.to_f64();
-            let x_max_f = r.x_max.to_f64();
             let x_span_f = (x_max_f - x_min_f).max(0.0);
-            let y_min_f = r.y_min.to_f64();
-            let y_max_f = r.y_max.to_f64();
             let y_span_f = (y_max_f - y_min_f).max(0.0);
-            let step_x = x_span_f / (grid_n as f64);
-            let step_y = y_span_f / (grid_n as f64);
+            let dims = if len == 0 {
+                vec![1, 1]
+            } else {
+                allocate_anisotropic_grid((len as f64) / 4.5, &[x_span_f, y_span_f], 262_144, 512)
+            };
+            let nx = dims[0];
+            let ny = dims[1];
+            let step_x = x_span_f / (nx as f64);
+            let step_y = y_span_f / (ny as f64);
             let inv_step_x = if step_x > 0.0 { 1.0 / step_x } else { 0.0 };
             let inv_step_y = if step_y > 0.0 { 1.0 / step_y } else { 0.0 };
             let x_abs_max = x_min_f.abs().max(x_max_f.abs()).max(x_span_f);
@@ -499,7 +635,7 @@ impl RegimeIndex {
             let mut pad_x = 16.0 * f64::EPSILON * x_abs_max;
             let mut pad_y = 16.0 * f64::EPSILON * y_abs_max;
 
-            let n_cells = grid_n * grid_n;
+            let n_cells = nx * ny;
             let mut counts = vec![0u32; n_cells];
             let mut cliff_sorted = Vec::with_capacity(len);
             for &rec_idx in &rec_indices {
@@ -507,10 +643,9 @@ impl RegimeIndex {
                 if rec.cliff_edge_idx != usize::MAX {
                     cliff_sorted.push((rec.cliff_dist, rec_idx));
                 }
-                let (cx, cy) = bin_coords(
-                    rec.xf, rec.yf, x_min_f, y_min_f, inv_step_x, inv_step_y, grid_n,
-                );
-                counts[cy * grid_n + cx] += 1;
+                let cx = clamp_bin_f64(rec.xf, x_min_f, inv_step_x, nx);
+                let cy = clamp_bin_f64(rec.yf, y_min_f, inv_step_y, ny);
+                counts[cy * nx + cx] += 1;
             }
             radix_sort_cliff_sorted(&mut cliff_sorted);
 
@@ -523,55 +658,40 @@ impl RegimeIndex {
                 total += c;
                 cell_offsets.push(total);
             }
-            let mut cell_points = vec![
-                GridPoint {
-                    xf: 0.0,
-                    yf: 0.0,
-                    rec_idx: 0,
-                };
-                len
-            ];
+            let mut xs = vec![0.0f64; len];
+            let mut ys = vec![0.0f64; len];
+            let mut cell_rec_indices = vec![0u32; len];
             for &rec_idx in &rec_indices {
                 let rec = &records[rec_idx as usize];
-                let (cx, cy) = bin_coords(
-                    rec.xf, rec.yf, x_min_f, y_min_f, inv_step_x, inv_step_y, grid_n,
-                );
-                let x0_raw = x_min_f + (cx as f64) * step_x;
-                let x1_raw = if cx + 1 >= grid_n {
-                    x_max_f
-                } else {
-                    x_min_f + ((cx + 1) as f64) * step_x
-                };
+                let cx = clamp_bin_f64(rec.xf, x_min_f, inv_step_x, nx);
+                let cy = clamp_bin_f64(rec.yf, y_min_f, inv_step_y, ny);
+                let (x0_raw, x1_raw) = cell_bounds_f64(cx, nx, x_min_f, x_max_f, step_x);
                 let slip_x = (x0_raw - rec.xf).max(rec.xf - x1_raw);
                 if slip_x > 0.0 && slip_x * 1.125 >= pad_x {
                     pad_x = slip_x * 1.125 + 8.0 * f64::EPSILON * x_abs_max;
                 }
-                let y0_raw = y_min_f + (cy as f64) * step_y;
-                let y1_raw = if cy + 1 >= grid_n {
-                    y_max_f
-                } else {
-                    y_min_f + ((cy + 1) as f64) * step_y
-                };
+                let (y0_raw, y1_raw) = cell_bounds_f64(cy, ny, y_min_f, y_max_f, step_y);
                 let slip_y = (y0_raw - rec.yf).max(rec.yf - y1_raw);
                 if slip_y > 0.0 && slip_y * 1.125 >= pad_y {
                     pad_y = slip_y * 1.125 + 8.0 * f64::EPSILON * y_abs_max;
                 }
-                let flat = cy * grid_n + cx;
+                let flat = cy * nx + cx;
                 let dst = cursors[flat] as usize;
-                cell_points[dst] = GridPoint {
-                    xf: rec.xf,
-                    yf: rec.yf,
-                    rec_idx,
-                };
+                xs[dst] = rec.xf;
+                ys[dst] = rec.yf;
+                cell_rec_indices[dst] = rec_idx;
                 cursors[flat] += 1;
             }
 
             buckets.push(RegimeBucket {
                 record_indices: rec_indices,
                 cliff_sorted,
-                grid_n,
+                nx,
+                ny,
                 cell_offsets,
-                cell_points,
+                xs,
+                ys,
+                cell_rec_indices,
                 x_min_f,
                 x_max_f,
                 y_min_f,
@@ -665,7 +785,7 @@ impl RegimeIndex {
                 regime_id: r_idx,
                 verdict: r.verdict.clone(),
                 crowd_k: self.buckets[r_idx].record_indices.len(),
-                grid_dim: self.buckets[r_idx].grid_n,
+                grid_dim: self.buckets[r_idx].nx.max(self.buckets[r_idx].ny),
                 cliff_edge_count: r.verdict_cliff_indices.len(),
                 x_min: rat_to_string(r.x_min),
                 x_max: rat_to_string(r.x_max),
@@ -709,82 +829,126 @@ impl RegimeIndex {
         }
 
         let (qcx, qcy) = bucket.cell_coords(qx, qy);
-        let gn = bucket.grid_n;
-        let gn_i = gn as isize;
+        let nx = bucket.nx;
+        let ny = bucket.ny;
         let mut kth_sq = f64::INFINITY;
 
-        let scan_cell = |cx: usize,
-                         cy: usize,
-                         out: &mut Vec<(f64, u32)>,
-                         kth_sq: &mut f64,
-                         ring_min_lb: &mut f64| {
-            let cell_lb = bucket.cell_min_dist_sq(qx, qy, cx, cy);
-            if cell_lb < *ring_min_lb {
-                *ring_min_lb = cell_lb;
-            }
-            if out.len() >= k && cell_lb > *kth_sq {
+        let scan_cell = |cx: usize, cy: usize, out: &mut Vec<(f64, u32)>, kth_sq: &mut f64| {
+            if out.len() >= k && bucket.cell_min_dist_sq(qx, qy, cx, cy) > *kth_sq {
                 return;
             }
-            let flat = cy * gn + cx;
+            let flat = cy * nx + cx;
             let start = bucket.cell_offsets[flat] as usize;
             let end = bucket.cell_offsets[flat + 1] as usize;
-            for gp in &bucket.cell_points[start..end] {
-                let dx = gp.xf - qx;
-                let dy = gp.yf - qy;
+            let xs = &bucket.xs[start..end];
+            let ys = &bucket.ys[start..end];
+            let recs = &bucket.cell_rec_indices[start..end];
+            for i in 0..xs.len() {
+                let dx = xs[i] - qx;
+                let dy = ys[i] - qy;
                 let dsq = dx * dx + dy * dy;
-                insert_sorted_knn(out, kth_sq, k, dsq, gp.rec_idx);
+                insert_sorted_knn(out, kth_sq, k, dsq, recs[i]);
             }
         };
 
-        // Ring 0: query cell
-        let mut ring0_lb = f64::INFINITY;
-        scan_cell(qcx, qcy, out, &mut kth_sq, &mut ring0_lb);
+        scan_cell(qcx, qcy, out, &mut kth_sq);
 
-        for ring in 1..gn_i {
-            let mut ring_min_lb = f64::INFINITY;
-            let mut any_cell = false;
-            let gx_min = (qcx as isize - ring).max(0) as usize;
-            let gx_max = (qcx as isize + ring).min(gn_i - 1) as usize;
+        let mut bx0 = qcx;
+        let mut bx1 = qcx;
+        let mut by0 = qcy;
+        let mut by1 = qcy;
 
-            let top_y = qcy as isize + ring;
-            if top_y >= 0 && top_y < gn_i {
-                any_cell = true;
-                let cy = top_y as usize;
-                for cx in gx_min..=gx_max {
-                    scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+        loop {
+            let mut best_face: u8 = 0;
+            let mut best_lb = f64::INFINITY;
+            if bx0 > 0 {
+                let d = axis_gap_sq_f64(
+                    qx,
+                    bx0 - 1,
+                    nx,
+                    bucket.x_min_f,
+                    bucket.x_max_f,
+                    bucket.step_x,
+                    bucket.pad_x,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 1;
                 }
             }
-            let bot_y = qcy as isize - ring;
-            if bot_y >= 0 && bot_y < gn_i {
-                any_cell = true;
-                let cy = bot_y as usize;
-                for cx in gx_min..=gx_max {
-                    scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
+            if bx1 + 1 < nx {
+                let d = axis_gap_sq_f64(
+                    qx,
+                    bx1 + 1,
+                    nx,
+                    bucket.x_min_f,
+                    bucket.x_max_f,
+                    bucket.step_x,
+                    bucket.pad_x,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 2;
                 }
             }
-            let inner_y0 = (qcy as isize - ring + 1).max(0);
-            let inner_y1 = (qcy as isize + ring - 1).min(gn_i - 1);
-            if inner_y0 <= inner_y1 {
-                let left_x = qcx as isize - ring;
-                if left_x >= 0 && left_x < gn_i {
-                    any_cell = true;
-                    let cx = left_x as usize;
-                    for cy in (inner_y0 as usize)..=(inner_y1 as usize) {
-                        scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
-                    }
-                }
-                let right_x = qcx as isize + ring;
-                if right_x >= 0 && right_x < gn_i {
-                    any_cell = true;
-                    let cx = right_x as usize;
-                    for cy in (inner_y0 as usize)..=(inner_y1 as usize) {
-                        scan_cell(cx, cy, out, &mut kth_sq, &mut ring_min_lb);
-                    }
+            if by0 > 0 {
+                let d = axis_gap_sq_f64(
+                    qy,
+                    by0 - 1,
+                    ny,
+                    bucket.y_min_f,
+                    bucket.y_max_f,
+                    bucket.step_y,
+                    bucket.pad_y,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 3;
                 }
             }
-
-            if !any_cell || (out.len() >= k && ring_min_lb > kth_sq) {
+            if by1 + 1 < ny {
+                let d = axis_gap_sq_f64(
+                    qy,
+                    by1 + 1,
+                    ny,
+                    bucket.y_min_f,
+                    bucket.y_max_f,
+                    bucket.step_y,
+                    bucket.pad_y,
+                );
+                if d < best_lb {
+                    best_lb = d;
+                    best_face = 4;
+                }
+            }
+            if best_face == 0 || (out.len() >= k && best_lb > kth_sq) {
                 break;
+            }
+            match best_face {
+                1 => {
+                    bx0 -= 1;
+                    for cy in by0..=by1 {
+                        scan_cell(bx0, cy, out, &mut kth_sq);
+                    }
+                }
+                2 => {
+                    bx1 += 1;
+                    for cy in by0..=by1 {
+                        scan_cell(bx1, cy, out, &mut kth_sq);
+                    }
+                }
+                3 => {
+                    by0 -= 1;
+                    for cx in bx0..=bx1 {
+                        scan_cell(cx, by0, out, &mut kth_sq);
+                    }
+                }
+                _ => {
+                    by1 += 1;
+                    for cx in bx0..=bx1 {
+                        scan_cell(cx, by1, out, &mut kth_sq);
+                    }
+                }
             }
         }
 
@@ -996,6 +1160,7 @@ impl RegimeIndex {
         let eps_f = eps.to_f64();
         let tol = cliff_band_tol(&self.atlas, eps_f);
         let search_hi = eps_f + tol;
+        let search_hi_sq = search_hi * search_hi;
         let exact_gate_lo = (eps_f - tol).max(0.0);
 
         let mut total_hits = 0usize;
@@ -1031,7 +1196,11 @@ impl RegimeIndex {
                         if ce_idx == rec.cliff_edge_idx {
                             continue;
                         }
-                        if self.atlas.cliffs[ce_idx].dist_sq_le_exact(rec.x, rec.y, eps) {
+                        let ce = &self.atlas.cliffs[ce_idx];
+                        if ce.dist_sq_f64(rec.xf, rec.yf) > search_hi_sq {
+                            continue;
+                        }
+                        if ce.dist_sq_le_exact(rec.x, rec.y, eps) {
                             matched_ce = Some(ce_idx);
                             break;
                         }
@@ -1718,6 +1887,42 @@ impl CliffBandReport {
         );
         JsonValue::Object(m)
     }
+
+    pub fn to_json_string_direct(&self) -> String {
+        let mut out = String::with_capacity(160 + self.hits.len() * 144);
+        out.push_str("{\"eps\":");
+        write_escaped_str(&self.eps, &mut out);
+        out.push_str(",\"hits\":[");
+        for (i, h) in self.hits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"cliff_dist\":");
+            if h.cliff_dist.is_finite() {
+                let _ = write!(out, "{:.4}", h.cliff_dist);
+            } else {
+                out.push_str("null");
+            }
+            out.push_str(",\"id\":");
+            write_escaped_str(&h.id, &mut out);
+            let _ = write!(out, ",\"regime_id\":{}", h.regime_id);
+            out.push_str(",\"target_verdict\":");
+            write_escaped_str(&h.target_verdict, &mut out);
+            out.push_str(",\"verdict\":");
+            write_escaped_str(&h.verdict, &mut out);
+            out.push_str(",\"x\":");
+            write_escaped_str(&h.x, &mut out);
+            out.push_str(",\"y\":");
+            write_escaped_str(&h.y, &mut out);
+            out.push('}');
+        }
+        out.push_str("],\"kind\":\"cliff_band\",\"schema\":");
+        write_escaped_str(LOOKUP_SCHEMA_V1, &mut out);
+        out.push_str(",\"status\":");
+        write_escaped_str(&self.status, &mut out);
+        let _ = write!(out, ",\"total_hits\":{}}}", self.total_hits);
+        out
+    }
 }
 
 impl CounterfactualReport {
@@ -1958,11 +2163,6 @@ pub(crate) struct ExplorerRecordInfo {
 }
 
 impl RegimeIndex {
-    #[allow(dead_code)]
-    pub(crate) fn record_len(&self) -> usize {
-        self.records.len()
-    }
-
     pub(crate) fn record_info(&self, rec_idx: usize) -> ExplorerRecordInfo {
         let rec = &self.records[rec_idx];
         let verdict = match rec.regime_idx {
@@ -2552,7 +2752,7 @@ mod tests {
 
         let mut raw = Vec::new();
         let r_idx = idx.locate_knn_raw(qx, qy, 1, &mut raw).unwrap();
-        assert_eq!(idx.buckets[r_idx].grid_n, 24);
+        assert!(idx.buckets[r_idx].nx * idx.buckets[r_idx].ny >= 256);
         assert_eq!(idx.ids.get(raw[0].1 as usize), "rec_0_closer");
     }
 
@@ -2634,5 +2834,9 @@ mod tests {
         let band_both_out = idx_both.cliff_band(eps_out, 10).unwrap();
         assert_eq!(band_both_out.total_hits, 1);
         assert_eq!(band_both_out.hits[0].id, "just_inside");
+        assert_eq!(
+            band_both_in.to_json_string_direct(),
+            band_both_in.to_json().to_json_string()
+        );
     }
 }

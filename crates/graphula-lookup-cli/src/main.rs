@@ -389,7 +389,7 @@ fn cmd_cliff_band(args: &[String]) -> Result<(), String> {
     let rep = idx.cliff_band(eps, limit).map_err(|e| e.to_string())?;
 
     if as_json {
-        println!("{}", rep.to_json().to_json_string());
+        println!("{}", rep.to_json_string_direct());
     } else {
         println!(
             "cliff-band eps={} -> {} total hits",

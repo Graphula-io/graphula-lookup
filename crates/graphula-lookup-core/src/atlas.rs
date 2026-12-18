@@ -89,6 +89,49 @@ impl RegimePolygon {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CliffEdgeFastI128 {
+    pub p0x: i128,
+    pub p0y: i128,
+    pub p1x: i128,
+    pub p1y: i128,
+    pub dx: i128,
+    pub dy: i128,
+    pub len_sq: i128,
+}
+
+impl CliffEdgeFastI128 {
+    #[inline]
+    fn dist_sq_le_exact_i128(&self, qx: i128, qy: i128, eps: i128) -> Option<bool> {
+        let eps_sq = eps.checked_mul(eps)?;
+        let wx = qx.checked_sub(self.p0x)?;
+        let wy = qy.checked_sub(self.p0y)?;
+        if self.len_sq == 0 {
+            let d2 = wx.checked_mul(wx)?.checked_add(wy.checked_mul(wy)?)?;
+            return Some(d2 <= eps_sq);
+        }
+        let dot = wx
+            .checked_mul(self.dx)?
+            .checked_add(wy.checked_mul(self.dy)?)?;
+        if dot <= 0 {
+            let d2 = wx.checked_mul(wx)?.checked_add(wy.checked_mul(wy)?)?;
+            return Some(d2 <= eps_sq);
+        }
+        if dot >= self.len_sq {
+            let ex = qx.checked_sub(self.p1x)?;
+            let ey = qy.checked_sub(self.p1y)?;
+            let d2 = ex.checked_mul(ex)?.checked_add(ey.checked_mul(ey)?)?;
+            return Some(d2 <= eps_sq);
+        }
+        let cross = wx
+            .checked_mul(self.dy)?
+            .checked_sub(wy.checked_mul(self.dx)?)?;
+        let cross_sq = cross.checked_mul(cross)?;
+        let rhs = eps_sq.checked_mul(self.len_sq)?;
+        Some(cross_sq <= rhs)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CliffEdge {
     pub index: usize,
@@ -103,6 +146,10 @@ pub struct CliffEdge {
     pub dxf: f64,
     pub dyf: f64,
     pub inv_len_sq_f: f64,
+    dx_r: Option<Rat>,
+    dy_r: Option<Rat>,
+    len_sq_r: Option<Rat>,
+    int_fast: Option<CliffEdgeFastI128>,
 }
 
 impl CliffEdge {
@@ -121,6 +168,37 @@ impl CliffEdge {
         let dyf = p1f[1] - p0f[1];
         let len_sq = dxf * dxf + dyf * dyf;
         let inv_len_sq_f = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
+        let dx_r = p1[0].checked_sub(p0[0]).ok();
+        let dy_r = p1[1].checked_sub(p0[1]).ok();
+        let len_sq_r = dx_r.and_then(|dx| {
+            let dy = dy_r?;
+            dx.checked_mul(dx)
+                .ok()?
+                .checked_add(dy.checked_mul(dy).ok()?)
+                .ok()
+        });
+        let int_fast = if p0[0].den == 1 && p0[1].den == 1 && p1[0].den == 1 && p1[1].den == 1 {
+            (|| -> Option<CliffEdgeFastI128> {
+                let p0x = p0[0].num;
+                let p0y = p0[1].num;
+                let p1x = p1[0].num;
+                let p1y = p1[1].num;
+                let dx = p1x.checked_sub(p0x)?;
+                let dy = p1y.checked_sub(p0y)?;
+                let len_sq_i = dx.checked_mul(dx)?.checked_add(dy.checked_mul(dy)?)?;
+                Some(CliffEdgeFastI128 {
+                    p0x,
+                    p0y,
+                    p1x,
+                    p1y,
+                    dx,
+                    dy,
+                    len_sq: len_sq_i,
+                })
+            })()
+        } else {
+            None
+        };
         Self {
             index,
             left_regime,
@@ -134,6 +212,10 @@ impl CliffEdge {
             dxf,
             dyf,
             inv_len_sq_f,
+            dx_r,
+            dy_r,
+            len_sq_r,
+            int_fast,
         }
     }
 
@@ -152,14 +234,17 @@ impl CliffEdge {
 
     #[inline]
     fn dist_sq_le_exact_fast(&self, qx: Rat, qy: Rat, eps: Rat) -> Option<bool> {
+        if let Some(fast) = self.int_fast {
+            if qx.den == 1 && qy.den == 1 && eps.den == 1 {
+                if let Some(ans) = fast.dist_sq_le_exact_i128(qx.num, qy.num, eps.num) {
+                    return Some(ans);
+                }
+            }
+        }
+        let dx = self.dx_r?;
+        let dy = self.dy_r?;
+        let len_sq = self.len_sq_r?;
         let eps_sq = eps.checked_mul(eps).ok()?;
-        let dx = self.p1[0].checked_sub(self.p0[0]).ok()?;
-        let dy = self.p1[1].checked_sub(self.p0[1]).ok()?;
-        let len_sq = dx
-            .checked_mul(dx)
-            .ok()?
-            .checked_add(dy.checked_mul(dy).ok()?)
-            .ok()?;
         let wx = qx.checked_sub(self.p0[0]).ok()?;
         let wy = qy.checked_sub(self.p0[1]).ok()?;
 
@@ -458,7 +543,41 @@ impl Atlas2D {
             .enumerate()
             .map(|(i, (v, pts))| (i, v, pts))
             .collect();
-        Self::build_from_parts(graph_id, axis_x, axis_y, output, indexed, raw_adjacencies)
+        Self::build_from_parts(
+            graph_id,
+            axis_x,
+            axis_y,
+            output,
+            indexed,
+            raw_adjacencies,
+            true,
+        )
+    }
+
+    /// Construct an untiled `Atlas2D` without precomputing the 64x64 tile accelerator,
+    /// avoiding overhead on ephemeral cross-section slices.
+    pub fn from_polygons_untiled(
+        graph_id: String,
+        axis_x: String,
+        axis_y: String,
+        output: String,
+        raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
+        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+    ) -> Result<Self, LookupError> {
+        let indexed: Vec<(usize, String, Vec<[Rat; 2]>)> = raw_regimes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, pts))| (i, v, pts))
+            .collect();
+        Self::build_from_parts(
+            graph_id,
+            axis_x,
+            axis_y,
+            output,
+            indexed,
+            raw_adjacencies,
+            false,
+        )
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, LookupError> {
@@ -592,6 +711,7 @@ impl Atlas2D {
             output,
             indexed_regimes,
             raw_adjacencies,
+            true,
         )
     }
 
@@ -602,6 +722,7 @@ impl Atlas2D {
         output: String,
         raw_regimes: Vec<(usize, String, Vec<[Rat; 2]>)>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+        build_tiles: bool,
     ) -> Result<Self, LookupError> {
         if raw_regimes.is_empty() {
             return Err(LookupError("atlas has zero regimes".to_string()));
@@ -733,61 +854,66 @@ impl Atlas2D {
             }
         }
 
-        // Build exact 64x64 rational tile accelerator
-        let span_x = x_max.checked_sub(x_min)?;
-        let span_y = y_max.checked_sub(y_min)?;
-        let grid_r = Rat::from_int(TILE_GRID as i128);
-        let mut tiles = Vec::with_capacity(TILE_GRID * TILE_GRID);
+        let tiles = if build_tiles {
+            // Build exact 64x64 rational tile accelerator
+            let span_x = x_max.checked_sub(x_min)?;
+            let span_y = y_max.checked_sub(y_min)?;
+            let grid_r = Rat::from_int(TILE_GRID as i128);
+            let mut tiles = Vec::with_capacity(TILE_GRID * TILE_GRID);
 
-        for ty in 0..TILE_GRID {
-            let ty0 = y_min.checked_add(
-                span_y
-                    .checked_mul(Rat::from_int(ty as i128))?
-                    .checked_div(grid_r)?,
-            )?;
-            let ty1 = y_min.checked_add(
-                span_y
-                    .checked_mul(Rat::from_int((ty + 1) as i128))?
-                    .checked_div(grid_r)?,
-            )?;
-            for tx in 0..TILE_GRID {
-                let tx0 = x_min.checked_add(
-                    span_x
-                        .checked_mul(Rat::from_int(tx as i128))?
+            for ty in 0..TILE_GRID {
+                let ty0 = y_min.checked_add(
+                    span_y
+                        .checked_mul(Rat::from_int(ty as i128))?
                         .checked_div(grid_r)?,
                 )?;
-                let tx1 = x_min.checked_add(
-                    span_x
-                        .checked_mul(Rat::from_int((tx + 1) as i128))?
+                let ty1 = y_min.checked_add(
+                    span_y
+                        .checked_mul(Rat::from_int((ty + 1) as i128))?
                         .checked_div(grid_r)?,
                 )?;
+                for tx in 0..TILE_GRID {
+                    let tx0 = x_min.checked_add(
+                        span_x
+                            .checked_mul(Rat::from_int(tx as i128))?
+                            .checked_div(grid_r)?,
+                    )?;
+                    let tx1 = x_min.checked_add(
+                        span_x
+                            .checked_mul(Rat::from_int((tx + 1) as i128))?
+                            .checked_div(grid_r)?,
+                    )?;
 
-                let mut pure_regime: Option<usize> = None;
-                let mut candidates = Vec::new();
-                for r in &regimes {
-                    if r.strictly_contains_exact(tx0, ty0)
-                        && r.strictly_contains_exact(tx1, ty0)
-                        && r.strictly_contains_exact(tx0, ty1)
-                        && r.strictly_contains_exact(tx1, ty1)
-                    {
-                        pure_regime = Some(r.index);
-                        break;
+                    let mut pure_regime: Option<usize> = None;
+                    let mut candidates = Vec::new();
+                    for r in &regimes {
+                        if r.strictly_contains_exact(tx0, ty0)
+                            && r.strictly_contains_exact(tx1, ty0)
+                            && r.strictly_contains_exact(tx0, ty1)
+                            && r.strictly_contains_exact(tx1, ty1)
+                        {
+                            pure_regime = Some(r.index);
+                            break;
+                        }
+                        if polygon_intersects_box(r, tx0, tx1, ty0, ty1) {
+                            candidates.push(r.index);
+                        }
                     }
-                    if polygon_intersects_box(r, tx0, tx1, ty0, ty1) {
-                        candidates.push(r.index);
+                    if let Some(pidx) = pure_regime {
+                        tiles.push(TileCell::Pure(pidx));
+                    } else {
+                        if candidates.is_empty() {
+                            // Fallback if domain is non-rectangular: keep all indices
+                            candidates = (0..regimes.len()).collect();
+                        }
+                        tiles.push(TileCell::Boundary(candidates));
                     }
-                }
-                if let Some(pidx) = pure_regime {
-                    tiles.push(TileCell::Pure(pidx));
-                } else {
-                    if candidates.is_empty() {
-                        // Fallback if domain is non-rectangular: keep all indices
-                        candidates = (0..regimes.len()).collect();
-                    }
-                    tiles.push(TileCell::Boundary(candidates));
                 }
             }
-        }
+            tiles
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             graph_id,
@@ -906,6 +1032,9 @@ impl Atlas2D {
     pub fn classify_exact(&self, x: Rat, y: Rat) -> Option<usize> {
         if !self.in_domain(x, y) {
             return None;
+        }
+        if self.tiles.is_empty() {
+            return self.classify_exact_bruteforce(x, y);
         }
         let xf = x.to_f64();
         let yf = y.to_f64();

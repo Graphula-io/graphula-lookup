@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::atlas::Atlas2D;
 use crate::error::LookupError;
@@ -185,8 +186,8 @@ pub fn diff_atlases(
     let mut left_cliff_band_count = 0usize;
     let mut still_near_cliff_count = 0usize;
     let mut transition_matrix: BTreeMap<String, usize> = BTreeMap::new();
-    let mut flipped_all: Vec<FlippedRecord> = Vec::new();
-    let mut fragile_all: Vec<FragileRecord> = Vec::new();
+    let mut flipped_heap: BinaryHeap<MaxFlipped> = BinaryHeap::with_capacity(limit.min(1024));
+    let mut fragile_heap: BinaryHeap<MaxFragile> = BinaryHeap::with_capacity(limit.min(1024));
 
     for rec in records {
         let xf = rec.x.to_f64();
@@ -207,30 +208,58 @@ pub fn diff_atlases(
                     flipped_count += 1;
                     let key = format!("{}->{}", old_eval.verdict, new_eval.verdict);
                     *transition_matrix.entry(key).or_insert(0) += 1;
-                    flipped_all.push(FlippedRecord {
-                        id: rec.id.clone(),
-                        x: rat_to_string(rec.x),
-                        y: rat_to_string(rec.y),
-                        old_regime_id: old_ri,
-                        new_regime_id: new_ri,
-                        old_verdict: old_eval.verdict,
-                        new_verdict: new_eval.verdict,
-                        old_cliff_dist: old_eval.cliff_dist,
-                        new_cliff_dist: new_eval.cliff_dist,
-                    });
+                    if limit > 0 {
+                        let takes = flipped_heap.len() < limit
+                            || flipped_heap.peek().is_some_and(|w| {
+                                new_eval
+                                    .cliff_dist
+                                    .total_cmp(&w.0.new_cliff_dist)
+                                    .then_with(|| rec.id.cmp(&w.0.id))
+                                    == Ordering::Less
+                            });
+                        if takes {
+                            if flipped_heap.len() == limit {
+                                flipped_heap.pop();
+                            }
+                            flipped_heap.push(MaxFlipped(FlippedRecord {
+                                id: rec.id.clone(),
+                                x: rat_to_string(rec.x),
+                                y: rat_to_string(rec.y),
+                                old_regime_id: old_ri,
+                                new_regime_id: new_ri,
+                                old_verdict: old_eval.verdict,
+                                new_verdict: new_eval.verdict,
+                                old_cliff_dist: old_eval.cliff_dist,
+                                new_cliff_dist: new_eval.cliff_dist,
+                            }));
+                        }
+                    }
                 } else {
                     unchanged_count += 1;
-                    if !old_eval.in_band && new_eval.in_band {
-                        fragile_all.push(FragileRecord {
-                            id: rec.id.clone(),
-                            x: rat_to_string(rec.x),
-                            y: rat_to_string(rec.y),
-                            regime_id: new_ri,
-                            verdict: new_eval.verdict,
-                            target_verdict: new_eval.target_verdict.unwrap_or_default(),
-                            old_cliff_dist: old_eval.cliff_dist,
-                            new_cliff_dist: new_eval.cliff_dist,
-                        });
+                    if !old_eval.in_band && new_eval.in_band && limit > 0 {
+                        let takes = fragile_heap.len() < limit
+                            || fragile_heap.peek().is_some_and(|w| {
+                                new_eval
+                                    .cliff_dist
+                                    .total_cmp(&w.0.new_cliff_dist)
+                                    .then_with(|| rec.id.cmp(&w.0.id))
+                                    == Ordering::Less
+                            });
+                        if takes {
+                            if fragile_heap.len() == limit {
+                                fragile_heap.pop();
+                            }
+                            fragile_heap.push(MaxFragile(FragileRecord {
+                                id: rec.id.clone(),
+                                x: rat_to_string(rec.x),
+                                y: rat_to_string(rec.y),
+                                regime_id: new_ri,
+                                verdict: new_eval.verdict,
+                                target_verdict: new_eval.target_verdict.unwrap_or_default(),
+                                old_cliff_dist: old_eval.cliff_dist,
+                                new_cliff_dist: new_eval.cliff_dist,
+                            }));
+                        }
                     }
                 }
             }
@@ -250,19 +279,19 @@ pub fn diff_atlases(
         }
     }
 
+    let mut flipped_all: Vec<FlippedRecord> = flipped_heap.into_iter().map(|m| m.0).collect();
     flipped_all.sort_by(|a, b| {
         a.new_cliff_dist
             .total_cmp(&b.new_cliff_dist)
             .then_with(|| a.id.cmp(&b.id))
     });
-    flipped_all.truncate(limit);
 
+    let mut fragile_all: Vec<FragileRecord> = fragile_heap.into_iter().map(|m| m.0).collect();
     fragile_all.sort_by(|a, b| {
         a.new_cliff_dist
             .total_cmp(&b.new_cliff_dist)
             .then_with(|| a.id.cmp(&b.id))
     });
-    fragile_all.truncate(limit);
 
     let n_records = records.len();
     let flip_rate = if n_records == 0 {
@@ -289,6 +318,50 @@ pub fn diff_atlases(
         flipped_sample: flipped_all,
         newly_fragile_sample: fragile_all,
     })
+}
+
+struct MaxFlipped(FlippedRecord);
+
+impl PartialEq for MaxFlipped {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for MaxFlipped {}
+impl PartialOrd for MaxFlipped {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxFlipped {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .new_cliff_dist
+            .total_cmp(&other.0.new_cliff_dist)
+            .then_with(|| self.0.id.cmp(&other.0.id))
+    }
+}
+
+struct MaxFragile(FragileRecord);
+
+impl PartialEq for MaxFragile {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for MaxFragile {}
+impl PartialOrd for MaxFragile {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MaxFragile {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .new_cliff_dist
+            .total_cmp(&other.0.new_cliff_dist)
+            .then_with(|| self.0.id.cmp(&other.0.id))
+    }
 }
 
 fn json_dist_or_null(d: f64) -> JsonValue {

@@ -12,3 +12,7 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["VeronAImars"]
 repository = "https://github.com/Graphula-io/graphula-lookup"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
