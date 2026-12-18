@@ -250,12 +250,12 @@ def _make_breast_cancer_bundle(max_records: Optional[int]) -> DatasetBundle:
     )
 
 
-def build_near_cliff_queries(bundle: DatasetBundle, labels_pts: np.ndarray, n_near: int) -> Tuple[np.ndarray, np.ndarray]:
+def build_near_cliff_queries(pts_src: np.ndarray, bundle: DatasetBundle, n_near: int) -> Tuple[np.ndarray, np.ndarray]:
     """Perturb real records around policy boundary thresholds or cross-verdict pairs."""
     (xlo, xhi), (ylo, yhi), (zlo, zhi) = bundle.domain
     rng = np.random.default_rng(20261217)
-    idx = np.linspace(0, len(bundle.pts) - 1, num=min(len(bundle.pts), n_near * 4), dtype=np.int64)
-    cand = bundle.pts[idx].copy()
+    idx = np.linspace(0, len(pts_src) - 1, num=min(len(pts_src), n_near * 4), dtype=np.int64)
+    cand = pts_src[idx].copy()
     # Select points closest to the middle elevation/fire bands or jitter along axes
     jit = rng.integers(-60, 61, size=(len(cand), 3), dtype=np.int64)
     # Emphasize small slope & z nudges near boundaries
@@ -271,7 +271,6 @@ def build_near_cliff_queries(bundle: DatasetBundle, labels_pts: np.ndarray, n_ne
             cand[i, 2] = 398 + (i % 5)
     qs = np.ascontiguousarray(cand[:n_near])
     q_labels = bundle.eval_v1_np(qs[:, 0], qs[:, 1], qs[:, 2])
-    assert len(labels_pts) == len(bundle.pts)
     return qs, q_labels
 
 
@@ -396,6 +395,12 @@ def bench_graphula_3d(
         native.close()
     assert v_uni + v_near == 0, f"graphula-lookup 3D reported {v_uni + v_near} cliff violations"
 
+    t_diff_arr = time.perf_counter()
+    diff_arr = NativeCond3DIndex.cond3d_diff_rational_arrays(
+        spec_v1_bytes, spec_v2_bytes, px, den, py, den, pz, den, eps="15", limit=10
+    )
+    diff_arr_ms = (time.perf_counter() - t_diff_arr) * 1000.0
+
     t_diff_ffi = time.perf_counter()
     diff_ffi = NativeCond3DIndex.cond3d_diff_bytes(
         spec_v1_bytes, spec_v2_bytes, recs_jsonl_bytes, eps="15", limit=10
@@ -426,13 +431,15 @@ def bench_graphula_3d(
     diff_cli_ms = (time.perf_counter() - t_diff_cli) * 1000.0
     diff_cli = json.loads(proc.stdout)
     assert diff_ffi["flipped_count"] == diff_cli["flipped_count"]
+    assert diff_arr["flipped_count"] == diff_cli["flipped_count"]
 
     return {
         "build_ms": round(build_ms, 2),
         "knn5_uni_avg_us": uni_us,
         "knn5_near_avg_us": near_us,
         "cliff_violations": v_uni + v_near,
-        "diff_ffi_ms": round(diff_ffi_ms, 2),
+        "diff_ffi_arrays_ms": round(diff_arr_ms, 2),
+        "diff_ffi_jsonl_ms": round(diff_ffi_ms, 2),
         "diff_cli_jsonl_ms": round(diff_cli_ms, 2),
         "diff_flipped_count": int(diff_cli["flipped_count"]),
         "diff_flip_rate": float(diff_cli["flip_rate"]),
@@ -537,8 +544,102 @@ def bench_ckdtree(
     }
 
 
+def bench_ckdtree_per_verdict(
+    bundle: DatasetBundle,
+    pts: np.ndarray,
+    labels_v1: np.ndarray,
+    q_uni: np.ndarray,
+    q_uni_lbl: np.ndarray,
+    q_near: np.ndarray,
+    q_near_lbl: np.ndarray,
+) -> Dict[str, Any]:
+    pts_f = np.ascontiguousarray(pts, dtype=np.float64)
+    q_uni_f = np.ascontiguousarray(q_uni, dtype=np.float64)
+    q_near_f = np.ascontiguousarray(q_near, dtype=np.float64)
+
+    t0 = time.perf_counter()
+    trees: Dict[int, Tuple[cKDTree, np.ndarray]] = {}
+    for vid in range(len(VERDICT_NAMES)):
+        mask = labels_v1 == vid
+        if np.any(mask):
+            g_idx = np.flatnonzero(mask)
+            trees[vid] = (cKDTree(np.ascontiguousarray(pts_f[mask])), g_idx)
+    build_ms = (time.perf_counter() - t0) * 1000.0
+
+    def run_q(qi: np.ndarray, qf: np.ndarray, ql: np.ndarray) -> Tuple[float, int]:
+        t1 = time.perf_counter()
+        routed = bundle.eval_v1_np(qi[:, 0], qi[:, 1], qi[:, 2])
+        violations = 0
+        for vid, (tree, g_idx) in trees.items():
+            mask = routed == vid
+            if not np.any(mask):
+                continue
+            k_eff = min(5, len(g_idx))
+            _, loc_idx = tree.query(qf[mask], k=k_eff)
+            if k_eff == 1:
+                loc_idx = loc_idx[:, None]
+            orig = g_idx[loc_idx]
+            nl = labels_v1[orig]
+            violations += int(np.sum(nl != ql[mask, None]))
+        avg_us = ((time.perf_counter() - t1) * 1_000_000.0) / max(1, len(qf))
+        return round(avg_us, 2), violations
+
+    uni_us, v_uni = run_q(q_uni, q_uni_f, q_uni_lbl)
+    near_us, v_near = run_q(q_near, q_near_f, q_near_lbl)
+    assert v_uni + v_near == 0, f"4x per-verdict cKDTree reported {v_uni + v_near} cliff violations"
+    return {
+        "build_ms": round(build_ms, 2),
+        "knn5_uni_avg_us": uni_us,
+        "knn5_near_avg_us": near_us,
+        "cliff_violations": v_uni + v_near,
+    }
+
+
+def bench_ckdtree_standardized(
+    pts: np.ndarray,
+    labels_v1: np.ndarray,
+    q_uni: np.ndarray,
+    q_uni_lbl: np.ndarray,
+    q_near: np.ndarray,
+    q_near_lbl: np.ndarray,
+) -> Dict[str, Any]:
+    pts_f = np.ascontiguousarray(pts, dtype=np.float64)
+    q_uni_f = np.ascontiguousarray(q_uni, dtype=np.float64)
+    q_near_f = np.ascontiguousarray(q_near, dtype=np.float64)
+
+    t0 = time.perf_counter()
+    mean = pts_f.mean(axis=0)
+    std = np.maximum(pts_f.std(axis=0), 1e-12)
+    pts_z = (pts_f - mean) / std
+    tree = cKDTree(pts_z)
+    build_ms = (time.perf_counter() - t0) * 1000.0
+
+    def run_q(qf: np.ndarray, ql: np.ndarray) -> Tuple[float, float, float]:
+        t1 = time.perf_counter()
+        qz = (qf - mean) / std
+        _, idx = tree.query(qz, k=5)
+        avg_us = ((time.perf_counter() - t1) * 1_000_000.0) / max(1, len(qf))
+        nl = labels_v1[idx]
+        any_v = float((nl != ql[:, None]).any(axis=1).mean())
+        edge_v = float((nl != ql[:, None]).mean())
+        return round(avg_us, 2), round(any_v, 4), round(edge_v, 4)
+
+    uni_us, uni_q_v, uni_e_v = run_q(q_uni_f, q_uni_lbl)
+    near_us, near_q_v, near_e_v = run_q(q_near_f, q_near_lbl)
+    return {
+        "build_ms": round(build_ms, 2),
+        "knn5_uni_avg_us": uni_us,
+        "knn5_near_avg_us": near_us,
+        "uni_query_violation_rate": uni_q_v,
+        "uni_neighbor_violation_rate": uni_e_v,
+        "near_query_violation_rate": near_q_v,
+        "near_neighbor_violation_rate": near_e_v,
+    }
+
+
 def bench_sqlite_3d_and_2d(
     bundle: DatasetBundle,
+    pts: np.ndarray,
     labels_v1: np.ndarray,
     q_uni: np.ndarray,
     q_uni_lbl: np.ndarray,
@@ -546,7 +647,6 @@ def bench_sqlite_3d_and_2d(
     expected_cb_hits: int,
     expected_flips: int,
 ) -> Dict[str, Any]:
-    pts = bundle.pts
     rows = [(i, int(pts[i, 0]), int(pts[i, 1]), int(pts[i, 2]), int(labels_v1[i])) for i in range(len(pts))]
 
     con = sqlite3.connect(":memory:")
@@ -560,7 +660,19 @@ def bench_sqlite_3d_and_2d(
     con.commit()
     build_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Verdict-filtered k=5 box+fallback query (sample)
+    # Verdict-filtered k=5 exact ORDER BY d2 LIMIT 5 scan (small sample)
+    exact_n = min(20, len(q_uni))
+    t_ex = time.perf_counter()
+    for i in range(exact_n):
+        qx, qy, qz = int(q_uni[i, 0]), int(q_uni[i, 1]), int(q_uni[i, 2])
+        qv = int(q_uni_lbl[i])
+        _ = con.execute(
+            "SELECT id, ((x-?)*(x-?) + (y-?)*(y-?) + (z-?)*(z-?)) AS d2 FROM recs WHERE v1 = ? ORDER BY d2 LIMIT 5",
+            (qx, qx, qy, qy, qz, qz, qv),
+        ).fetchall()
+    exact_knn_us = ((time.perf_counter() - t_ex) * 1_000_000.0) / max(1, exact_n)
+
+    # Verdict-filtered k=5 heuristic box+fallback query (sample)
     knn_n = min(100, len(q_uni))
     bx, by, bz = bundle.box_half_3d
     t_knn = time.perf_counter()
@@ -607,6 +719,7 @@ def bench_sqlite_3d_and_2d(
 
     return {
         "build_ms": round(build_ms, 2),
+        "verdict_exact_knn5_avg_us": round(exact_knn_us, 2),
         "verdict_box_knn5_avg_us": round(knn_us, 2),
         "diff_sql_ms": round(diff_ms, 2),
         "diff_flipped_count": flips,
@@ -617,6 +730,7 @@ def bench_sqlite_3d_and_2d(
 
 def bench_duckdb_3d_and_2d(
     bundle: DatasetBundle,
+    pts: np.ndarray,
     labels_v1: np.ndarray,
     q_uni: np.ndarray,
     q_uni_lbl: np.ndarray,
@@ -628,7 +742,6 @@ def bench_duckdb_3d_and_2d(
         return None
     import pandas as pd
 
-    pts = bundle.pts
     df = pd.DataFrame(
         {
             "id": np.arange(len(pts), dtype=np.int64),
@@ -734,9 +847,8 @@ def bench_graphula_2d_cliff_band(
         native.close()
 
 
-def _write_records_3d_jsonl(path: Path, bundle: DatasetBundle) -> bytes:
-    x_name, y_name, z_name = bundle.axis_names
-    pts = bundle.pts
+def _write_records_3d_jsonl(path: Path, axis_names: Tuple[str, str, str], pts: np.ndarray) -> bytes:
+    x_name, y_name, z_name = axis_names
     lines = [
         f'{{"id":"r{i}","{x_name}":{int(pts[i, 0])},"{y_name}":{int(pts[i, 1])},"{z_name}":{int(pts[i, 2])}}}\n'
         for i in range(len(pts))
@@ -763,17 +875,24 @@ def main() -> int:
         else _make_breast_cancer_bundle(args.max_records)
     )
     lib_path = discover_ffi_library()
-    pts = bundle.pts
-    n = len(pts)
-    labels_v1 = bundle.eval_v1_np(pts[:, 0], pts[:, 1], pts[:, 2])
-    labels_v2 = bundle.eval_v2_np(pts[:, 0], pts[:, 1], pts[:, 2])
+    pts_all = bundle.pts
+    n_total = len(pts_all)
+    labels_all_v1 = bundle.eval_v1_np(pts_all[:, 0], pts_all[:, 1], pts_all[:, 2])
+    labels_all_v2 = bundle.eval_v2_np(pts_all[:, 0], pts_all[:, 1], pts_all[:, 2])
+
+    q_count = min(args.n_queries, max(1, n_total // 5))
+    q_idx = np.linspace(0, n_total - 1, num=q_count, dtype=np.int64)
+    train_mask = np.ones(n_total, dtype=bool)
+    train_mask[q_idx] = False
+    pts_idx = np.ascontiguousarray(pts_all[train_mask])
+    labels_v1 = labels_all_v1[train_mask]
+    labels_v2 = labels_all_v2[train_mask]
+    n_indexed = len(pts_idx)
     expected_flips = int(np.sum(labels_v1 != labels_v2))
 
-    q_count = min(args.n_queries, n)
-    q_idx = np.linspace(0, n - 1, num=q_count, dtype=np.int64)
-    q_uni = np.ascontiguousarray(pts[q_idx])
-    q_uni_lbl = labels_v1[q_idx]
-    q_near, q_near_lbl = build_near_cliff_queries(bundle, labels_v1, min(500, n))
+    q_uni = np.ascontiguousarray(pts_all[q_idx])
+    q_uni_lbl = labels_all_v1[q_idx]
+    q_near, q_near_lbl = build_near_cliff_queries(pts_idx, bundle, min(500, n_indexed))
 
     with tempfile.TemporaryDirectory(prefix="glookup_rw_") as td_str:
         td = Path(td_str)
@@ -787,7 +906,7 @@ def main() -> int:
         v1_path.write_bytes(v1_bytes)
         v2_path.write_bytes(v2_bytes)
         rules2d_path.write_text(bundle.rules_2d_csv, encoding="utf-8")
-        recs_bytes = _write_records_3d_jsonl(recs_path, bundle)
+        recs_bytes = _write_records_3d_jsonl(recs_path, bundle.axis_names, pts_idx)
 
         atlas_2d_path = td / "atlas2d.json"
         subprocess.run(
@@ -803,10 +922,10 @@ def main() -> int:
             pdir = Path(args.export_preview_dir)
             pdir.mkdir(parents=True, exist_ok=True)
             (pdir / "covtype-3d-policy.json").write_bytes(v1_bytes)
-            sample_idx = np.linspace(0, n - 1, num=min(1000, n), dtype=np.int64)
+            sample_idx = np.linspace(0, n_indexed - 1, num=min(1000, n_indexed), dtype=np.int64)
             x_n, y_n, z_n = bundle.axis_names
             sample_lines = [
-                f'{{"id":"cov_{int(i)}","{x_n}":{int(pts[i, 0])},"{y_n}":{int(pts[i, 1])},"{z_n}":{int(pts[i, 2])}}}\n'
+                f'{{"id":"cov_{int(i)}","{x_n}":{int(pts_idx[i, 0])},"{y_n}":{int(pts_idx[i, 1])},"{z_n}":{int(pts_idx[i, 2])}}}\n'
                 for i in sample_idx
             ]
             (pdir / "covtype-3d-sample.jsonl").write_text("".join(sample_lines), encoding="utf-8")
@@ -820,7 +939,7 @@ def main() -> int:
             v2_path,
             recs_path,
             recs_bytes,
-            pts,
+            pts_idx,
             labels_v1,
             q_uni,
             q_uni_lbl,
@@ -831,10 +950,13 @@ def main() -> int:
             f"CLI/FFI flip count {gl_3d['diff_flipped_count']} != NumPy {expected_flips}"
         )
         gl_partial = bench_partial_3d(args.binary, v1_path, bundle, q_uni)
-        gl_2d = bench_graphula_2d_cliff_band(lib_path, atlas_2d_bytes, pts, bundle.eps_2d)
-        ckd = bench_ckdtree(pts, labels_v1, q_uni, q_uni_lbl, q_near, q_near_lbl)
+        gl_2d = bench_graphula_2d_cliff_band(lib_path, atlas_2d_bytes, pts_idx, bundle.eps_2d)
+        ckd = bench_ckdtree(pts_idx, labels_v1, q_uni, q_uni_lbl, q_near, q_near_lbl)
+        ckd_pv = bench_ckdtree_per_verdict(bundle, pts_idx, labels_v1, q_uni, q_uni_lbl, q_near, q_near_lbl)
+        ckd_std = bench_ckdtree_standardized(pts_idx, labels_v1, q_uni, q_uni_lbl, q_near, q_near_lbl)
         sq = bench_sqlite_3d_and_2d(
             bundle,
+            pts_idx,
             labels_v1,
             q_uni,
             q_uni_lbl,
@@ -844,6 +966,7 @@ def main() -> int:
         )
         dk = bench_duckdb_3d_and_2d(
             bundle,
+            pts_idx,
             labels_v1,
             q_uni,
             q_uni_lbl,
@@ -856,9 +979,12 @@ def main() -> int:
     report = {
         "dataset": bundle.name,
         "source": bundle.source_desc,
-        "n_records": n,
+        "n_total_records": n_total,
+        "n_indexed_records": n_indexed,
+        "n_records": n_total,
         "n_uni_queries": len(q_uni),
         "n_near_queries": len(q_near),
+        "held_out_disjoint": True,
         "axes": list(bundle.axis_names),
         "verdict_distribution_v1": verdict_dist,
         "expected_diff_flips": expected_flips,
@@ -866,6 +992,8 @@ def main() -> int:
         "graphula_lookup_3d_partial": gl_partial,
         "graphula_lookup_2d": gl_2d,
         "scipy_ckdtree": ckd,
+        "scipy_ckdtree_per_verdict": ckd_pv,
+        "scipy_ckdtree_standardized": ckd_std,
         "sqlite3": sq,
         "duckdb": dk,
     }

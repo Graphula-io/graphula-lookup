@@ -79,8 +79,8 @@
       </div>
 
       <section id="scorecard-panel" class="scorecard-panel hidden">
-        <h2>Real-World UCI Forest Covertype (581,012 USFS Rows)</h2>
-        <p class="muted">Exact integers: Elevation [1859, 3858], Slope [0, 66], Fire Distance [0, 7173]. All engines matched bit-for-bit on 161,654 v1-&gt;v2 rollout flips and 452,340 2D cliff-band hits. Honest breakdown: DuckDB wins batch table ingest &amp; SQL rollout scans; cKDTree wins raw Euclidean speed but violates cliffs on 63% of near-cliff queries; graphula-lookup wins cliff-safe k-NN and oblique cliff-band ranking.</p>
+        <h2>Real-World UCI Forest Covertype (581,012 Total / 579,012 Indexed, 2,000 Held-Out)</h2>
+        <p class="muted">Exact integers: Elevation [1859, 3858], Slope [0, 66], Fire Distance [0, 7173]. All engines matched bit-for-bit on 161,137 v1-&gt;v2 rollout flips and 450,816 2D cliff-band hits. Honest breakdown: DuckDB wins cold ingest (6.11 ms) and SQL flip-count scans (2.39 ms); global &amp; standardized cKDTree leak cliffs (20.35–63.80% / 3.80–52.40%); graphula-lookup beats 4x Per-Verdict cKDTree on build (47.23 vs 99.68 ms) and cliff-safe k=5 NN (0.836 vs 1.54 us/q uni; 1.024 vs 1.40 us/q near-cliff) plus oblique cliff-band ranking (72.73 us/q).</p>
         <div class="table-scroll">
           <table>
             <thead>
@@ -97,48 +97,66 @@
             <tbody>
               <tr class="highlight-row">
                 <td><strong>graphula-lookup (1t Rust/FFI)</strong></td>
-                <td>50.4</td>
-                <td>6.642</td>
-                <td>15.8</td>
+                <td>47.23</td>
+                <td><strong>0.836</strong></td>
+                <td><strong>1.024</strong></td>
                 <td><strong>0.00% / 0.00%</strong></td>
-                <td>496.28 (FFI JSONL)</td>
-                <td><strong>147.87</strong></td>
+                <td>206.04 (FFI array) / 276.26 (FFI JSONL)</td>
+                <td><strong>72.73</strong></td>
               </tr>
               <tr>
-                <td>scipy.cKDTree (1t)</td>
-                <td>103.1</td>
-                <td><strong>1.37</strong></td>
-                <td><strong>1.23</strong></td>
-                <td>17.75% / 63.00%</td>
+                <td>4x Per-Verdict cKDTree (1t)</td>
+                <td>99.68</td>
+                <td>1.54</td>
+                <td>1.40</td>
+                <td><strong>0.00% / 0.00%</strong></td>
+                <td>—</td>
+                <td>—</td>
+              </tr>
+              <tr>
+                <td>Standardized cKDTree (1t)</td>
+                <td>130.01</td>
+                <td>1.76</td>
+                <td>1.69</td>
+                <td>3.80% / 52.40%</td>
+                <td>—</td>
+                <td>—</td>
+              </tr>
+              <tr>
+                <td>scipy.cKDTree (global 1t)</td>
+                <td>113.21</td>
+                <td>1.85</td>
+                <td>1.53</td>
+                <td>20.35% / 63.80%</td>
                 <td>—</td>
                 <td>—</td>
               </tr>
               <tr>
                 <td>DuckDB 2.0.1 (16 threads)</td>
-                <td><strong>8.52</strong></td>
-                <td>1,149.35</td>
+                <td><strong>6.11</strong></td>
+                <td>1,211.82</td>
                 <td>—</td>
                 <td>0.00% (SQL WHERE)</td>
-                <td><strong>2.62</strong> (SQL table)</td>
-                <td>11,655.12</td>
+                <td><strong>2.39</strong> (SQL table)</td>
+                <td>12,022.56</td>
               </tr>
               <tr>
                 <td>DuckDB 2.0.1 (1 thread)</td>
-                <td>8.52</td>
-                <td>1,924.28</td>
+                <td>6.11</td>
+                <td>2,112.59</td>
                 <td>—</td>
                 <td>0.00% (SQL WHERE)</td>
-                <td>7.3 (SQL table)</td>
-                <td>30,008.93</td>
+                <td>7.48 (SQL table)</td>
+                <td>30,726.14</td>
               </tr>
               <tr>
                 <td>sqlite3 (indexed v1,x,y,z)</td>
-                <td>545.73</td>
-                <td>5,347.53</td>
+                <td>564.44</td>
+                <td>5,463.73 (box) / 12,877.68 (exact)</td>
                 <td>—</td>
                 <td>0.00% (SQL WHERE)</td>
-                <td>93.39 (SQL table)</td>
-                <td>433,059.35</td>
+                <td>95.03 (SQL table)</td>
+                <td>459,260.86</td>
               </tr>
             </tbody>
           </table>

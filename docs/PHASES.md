@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M5-done
-updated: 2026-12-17
-updated_by: M5 zero-backend interactive WASM showcase workbench with clean-room news/archive 3D triage pack, live CSV rule compiler, and real-world 581k Forest Covertype scorecard verified locally
+current_phase: M6-done
+updated: 2026-12-18
+updated_by: M6 soundness hardening, water-filling anisotropic SoA 3D/2D CSR grids, streaming JSONL & columnar array cond3d-diff, showcase Tab 2/WASM fixes, and disjoint held-out Covertype vs 4x Per-Verdict cKDTree benchmark gate
 
 phases:
   - id: M0
@@ -54,6 +54,14 @@ phases:
       - id: M5.1
         title: Clean-room news/archive 3D fixtures, static + single-file zero-import WASM playground (news 3D, live CSV 2D compiler, covtype 3D + 581k scorecard), and acceptance gate
         status: done
+  - id: M6
+    title: Soundness hardening, anisotropic SoA 3D/2D CSR grids, streaming diff, and held-out benchmark gate
+    status: done
+    completed: 2026-12-18
+    subphases:
+      - id: M6.1
+        title: P0 rational/3D FFI hardening, water-filling anisotropic 3D/2D SoA CSR with exact min-LB box expansion, zero-DOM streaming JSONL & columnar array cond3d-diff, Tab 2/parser/WASM showcase fixes, and M6 held-out benchmark gate
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -66,3 +74,4 @@ phases:
 | `M3` | Conditional 3D slabs, zero-friction rule-table compiler, and offline z-slider explorer | `done` | `hack/acceptance/m3.sh` |
 | `M4` | Production Conditional 3D engine and real-world 581k UCI Forest Covertype benchmark | `done` | `hack/acceptance/m4.sh` |
 | `M5` | Zero-backend interactive WASM showcase and news/archive triage pack | `done` | `hack/acceptance/m5.sh` |
+| `M6` | Soundness hardening, anisotropic SoA 3D/2D CSR grids, streaming diff, and held-out benchmark gate | `done` | `hack/acceptance/m6.sh` |

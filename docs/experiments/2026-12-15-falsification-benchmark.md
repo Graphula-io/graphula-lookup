@@ -82,3 +82,11 @@ Measured in the same `M1` Python run (`lookup-bench-m1.json`) via `NativeRegimeI
 2. **Where baselines win:**
    - `sqlite3` handles primary-key lookups (`1.0–1.1 us`) and relational SQL joins (`graphula-lookup` is not a general RDBMS).
    - Full string-materialized `LocateReport` (`1.82–1.84 us` at `N=1M`) allocates neighbor coordinate strings and IDs, making it `~1.3x–1.7x` slower than raw numeric-only `cKDTree` (`1.09–1.37 us`) when string IDs/rationals are requested per neighbor (use `locate_knn_raw` or `NativeRegimeIndex.batch_locate_knn_raw_rat` when raw distance + record index suffice).
+
+---
+
+## 6. M6 Re-Verification (`N = 1,000,000`, `Q = 5,000`)
+
+Re-running `bench_falsification.py` after the `M6` anisotropic SoA CSR and LTO pass (`falsification-m6.json`) preserves **`0` cliff violations** and bit-for-bit cliff-band hit parity (`216,660` / `327,999`):
+- **`python_ctypes_ffi` `k=5` NN (`N=1M`):** **`0.828 us`** uniform / `0.755 us` `dist<=5` (`oblique_risk`) and **`0.644 us`** uniform / `0.641 us` `dist<=5` (`tiered_slo`) vs. `scipy.spatial.cKDTree` at `1.43 us` and `1.45 us`.
+- **Sorted Cliff-Band 50 (`N=1M`):** **`9.75 us`** (`oblique_risk`) and **`15.53 us`** (`tiered_slo`) vs. `sqlite3` at `400.88 ms` and `916.10 ms`.

@@ -4,8 +4,8 @@ Exact rational regime, cliff-band, partial-query early-exit, and counterfactual 
 
 ## Why Not Just Use SQLite or a KD-Tree?
 
-- **Boundary-blind ANN / KD-trees** cross hard decision cliffs on `51.8%–54.1%` (`N=100k`, `dist <= 0.5`) of near-cliff queries. `graphula-lookup` indexes records inside exact `i128`/`I512` convex regime polygons, builds `1M` records in `105.8–120.3 ms` in Rust (`1.75x–2.0x` faster than `scipy.spatial.cKDTree`), and delivers **`0%` cliff violations** at `0.40–0.43 us` in Rust or **`0.68–0.79 us` straight from Python `ctypes`** (`1.4x–1.6x` faster than `cKDTree` `1.09–1.13 us`).
-- **Oblique cliff-band ranking** (`ORDER BY cliff_dist LIMIT 50`) forces full segment scans in SQLite (`363.8–839.7 ms` at `N=1M`), while `graphula-lookup` answers sorted cliff-band queries with exact rational/`BigRat` boundary verification in **`9.5–15.8 us`** (`38,169x–53,055x` faster, identical hit counts).
+- **Boundary-blind ANN / KD-trees** cross hard decision cliffs on `51.8%–54.1%` (`N=100k`, `dist <= 0.5`) of near-cliff queries. `graphula-lookup` indexes records inside exact `i128`/`I512` convex regime polygons, builds `1M` records in `131.1–144.2 ms` in Rust (`1.71x–1.90x` faster than `scipy.spatial.cKDTree`), and delivers **`0%` cliff violations** at `0.52–0.53 us` in Rust or **`0.644–0.828 us` straight from Python `ctypes`** (`1.73x–2.25x` faster than `cKDTree` `1.43–1.45 us`).
+- **Oblique cliff-band ranking** (`ORDER BY cliff_dist LIMIT 50`) forces full segment scans in SQLite (`400.9–916.1 ms` at `N=1M`), while `graphula-lookup` answers sorted cliff-band queries with exact rational/`BigRat` boundary verification in **`9.75–15.53 us`** (`41,123x–58,986x` faster, identical hit counts).
 - **Partial-query early exit (`determined` / `unresolved` / `outsideScope`)** proves in `1.6–1.9 us` whether a single known coordinate already locks the verdict (`17.3%` early-exit on `tiered-slo` with `0` false certainty) or exposes the exact non-overlapping crossing intervals and monotonic cliff thresholds on the missing axis.
 - **Certified counterfactuals** project in exact `Rat` onto `target_verdict` regimes (`2.3–2.7 us` at `N=1M`) and fail closed unless exact target-regime membership certifies.
 - **Batch RPC, C ABI / `wasm32`, & Offline Explorer (`M1`):** Persistent sessions support `batch_locate`, `batch_partial`, and atomic `reload`; `crates/graphula-lookup-ffi` exports a zero-dependency C99 ABI + standalone `wasm32-unknown-unknown` module (`graphula_lookup_ffi.wasm`); and `graphula-lookup export-html` renders a standalone interactive HTML+SVG regime and cliff explorer.
@@ -13,18 +13,21 @@ Exact rational regime, cliff-band, partial-query early-exit, and counterfactual 
 - **Conditional 3D `(x, y) | z` Slabs & Rule Compiler (`M3`):** `compile-rules` turns CSV/JSON linear decision tables directly into canonical `graphula/v1` `atlas2d` polygons; `cond3d-slice`, `cond3d-locate`, and `cond3d-partial` evaluate conditional 3D rules with exact `3x3` Cramer critical `z`-breakpoints, `0`-violation 3D `k`-NN, `1D`/`2D` partial early-exit, and an interactive offline `z`-slider HTML explorer (`export-cond3d-html`).
 - **Production 3D Index, Rollout Audits, & Real-World Benchmark (`M4`):** Checked-`i128` `FastSpec3D` + adaptive `4..64` per-verdict 3D CSR `k`-NN delivers `0.0355 us` locate and `1.2246 us` raw `k=5` NN (`N=100k`, `0` cliff violations); `cond3d-diff`, certified `cond3d-counterfactual`, persistent `serve --cond3d`, stateful FFI/WASM `GlCond3DIndex`, and `Go`/`Python` wrappers ship alongside a `581,012`-row UCI Forest Covertype benchmark (`6.642 us/q` uniform `k=5` NN with `0%` cliff violations vs. `17.75%` uniform / `63.00%` near-cliff violations in `cKDTree` and `1,149.35 us/q` in 16-thread `DuckDB`, while `DuckDB` wins cold table rollout SQL at `2.62 ms` vs. `496.28 ms` FFI JSONL parsing).
 - **Zero-Backend WASM Showcase & News/Archive Triage Pack (`M5`):** `scripts/build_showcase.py` packages `graphula_lookup_ffi.wasm` (`0` host imports) and `showcase/` into a static site or single offline HTML file demonstrating news/archive 3D triage (`fixtures/news-triage-3d-*`), live browser CSV compilation, naive-vs-safe `k=5` neighbor comparisons, early-exit skipping, borderline cliff queues, and counterfactual trajectories.
+- **Anisotropic SoA Grids, Streaming Diff, & Showcase Hardening (`M6`):** Anisotropic water-filling 3D/2D CSR grids with 6-face/4-face min-LB box expansion, untiled conditional slice atlases, precomputed `i128` cliff projections, zero-DOM streaming JSONL + columnar array `cond3d-diff`, stateful WASM `GlCond3DIndex` wiring, and disjoint held-out Covertype evaluation cut 3D `k=5` uniform NN latency from `6.642 us/q` to **`0.836 us/q`** (`7.94x` speedup) and near-cliff from `15.8 us/q` to **`1.024 us/q`** (`15.4x` speedup), beating 4× Per-Verdict `cKDTree` (`1.54 us/q` uniform, `1.40 us/q` near-cliff, `0%` violations) while preserving bit-exact `0%` cliff violations.
 
-See [docs/experiments/2026-12-15-falsification-benchmark.md](docs/experiments/2026-12-15-falsification-benchmark.md), [docs/experiments/2026-12-17-realworld-cond3d-benchmark.md](docs/experiments/2026-12-17-realworld-cond3d-benchmark.md), and [docs/user/limitations.md](docs/user/limitations.md) for full results (including where `DuckDB`, `sqlite3`, and raw `cKDTree` still win).
+See [docs/experiments/2026-12-15-falsification-benchmark.md](docs/experiments/2026-12-15-falsification-benchmark.md), [docs/experiments/2026-12-17-realworld-cond3d-benchmark.md](docs/experiments/2026-12-17-realworld-cond3d-benchmark.md), and [docs/user/limitations.md](docs/user/limitations.md) for full results (including where `DuckDB`, `sqlite3`, and `cKDTree` win).
 
-## Real-World UCI Forest Covertype (`581,012` Rows)
+## Real-World UCI Forest Covertype (`581,012` Total / `579,012` Indexed, `2,000` Disjoint Held-Out)
 
-| Engine | 3D Build (`ms`) | 3D `k=5` NN Uniform (`us/q`) | Query Cliff Violation % (Uni / Near) | 3D `v1 -> v2` Diff (`ms`, `161,654` flips) | 2D Cliff-Band 50 (`us/q`, `452,340` hits) |
+| Engine | 3D Build (`ms`) | 3D `k=5` NN (Uni / Near, `us/q`) | Query Cliff Violation % (Uni / Near) | 3D `v1 -> v2` Diff (`ms`, `161,137` flips) | 2D Cliff-Band 50 (`us/q`, `450,816` hits) |
 |---|---|---|---|---|---|
-| `graphula-lookup` (1t Rust/FFI) | `50.4` | `6.642` | **`0.00%`** / **`0.00%`** | `496.28` *(FFI JSONL)* | **`147.87`** |
-| `scipy.cKDTree` (1t) | `103.1` | `1.37` | `17.75%` / `63.00%` | `—` | `—` |
-| `DuckDB 2.0.1` (`16` threads) | **`8.52`** | `1,149.35` | `0.00%` *(SQL `WHERE`)* | **`2.62`** *(SQL table)* | `11,655.12` |
-| `DuckDB 2.0.1` (`1` thread) | `8.52` | `1,924.28` | `0.00%` *(SQL `WHERE`)* | `7.3` *(SQL table)* | `30,008.93` |
-| `sqlite3` (indexed `v1,x,y,z`) | `545.73` | `5,347.53` | `0.00%` *(SQL `WHERE`)* | `93.39` *(SQL table)* | `433,059.35` |
+| `graphula-lookup` (1t Rust/FFI) | `47.23` | **`0.836`** / **`1.024`** | **`0.00%`** / **`0.00%`** | `206.04` *(FFI array)* / `276.26` *(FFI JSONL)* | **`72.73`** |
+| `4x Per-Verdict cKDTree` (1t) | `99.68` | `1.54` / `1.40` | **`0.00%`** / **`0.00%`** | `—` | `—` |
+| `Standardized cKDTree` (1t) | `130.01` | `1.76` / `1.69` | `3.80%` / `52.40%` | `—` | `—` |
+| `scipy.cKDTree` (global 1t) | `113.21` | `1.85` / `1.53` | `20.35%` / `63.80%` | `—` | `—` |
+| `DuckDB 2.0.1` (`16` threads) | **`6.11`** | `1,211.82` / `—` | `0.00%` *(SQL `WHERE`)* | **`2.39`** *(SQL table)* | `12,022.56` |
+| `DuckDB 2.0.1` (`1` thread) | `6.11` | `2,112.59` / `—` | `0.00%` *(SQL `WHERE`)* | `7.48` *(SQL table)* | `30,726.14` |
+| `sqlite3` (indexed `v1,x,y,z`) | `564.44` | `5,463.73` *(box)* / `12,877.68` *(exact)* | `0.00%` *(SQL `WHERE`)* | `95.03` *(SQL table)* | `459,260.86` |
 
 ## Quickstart
 
