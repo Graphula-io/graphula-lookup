@@ -454,6 +454,8 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
 def _bytes_view(data: bytes) -> Tuple[Any, int]:
     if not data:
         return None, 0
+    if isinstance(data, bytes):
+        return ctypes.cast(ctypes.c_char_p(data), ctypes.POINTER(ctypes.c_uint8)), len(data)
     buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
     return buf, len(data)
 
@@ -478,6 +480,8 @@ def _as_i64_array(seq: Any, name: str) -> Tuple[Any, int, Any]:
     for idx, item in enumerate(vals):
         if isinstance(item, bool) or not isinstance(item, int):
             raise TypeError(f"{name}[{idx}] exact int64 required, got {type(item).__name__}")
+        if item < -(1 << 63) or item >= (1 << 63):
+            raise OverflowError(f"{name}[{idx}]={item} overflows signed int64")
     arr = (ctypes.c_int64 * len(vals))(*vals)
     return arr, len(vals), arr
 

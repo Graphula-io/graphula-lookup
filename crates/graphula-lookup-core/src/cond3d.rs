@@ -330,35 +330,83 @@ impl Cond3DCounterfactualReport {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn quant_domain_rat(v: f64, lo: Rat, hi: Rat) -> Rat {
+    let lo_f = lo.to_f64();
+    let hi_f = hi.to_f64();
+    let span_f = hi_f - lo_f;
+    if !v.is_finite() || span_f <= 0.0 {
+        return lo;
+    }
+    let u = ((v - lo_f) / span_f).clamp(0.0, 1.0);
+    let steps: i128 = 100_000;
+    let k = (u * (steps as f64)).round() as i128;
+    let Some(span_r) = hi.checked_sub(lo).ok() else {
+        return lo;
+    };
+    let Some(num_off) = span_r.checked_mul(Rat::from_int(k)).ok() else {
+        return lo;
+    };
+    let Some(off) = num_off.checked_div(Rat::from_int(steps)).ok() else {
+        return lo;
+    };
+    lo.checked_add(off).unwrap_or(lo).max(lo).min(hi)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn is_near_3d_verdict_cliff(
     spec: &Cond3DSpec,
     fast: &FastSpec3D,
+    rule_idx: usize,
+    cur_v: usize,
     x: Rat,
     y: Rat,
     z: Rat,
     eps: Rat,
     eps_f: f64,
     tol: f64,
+    span_max: f64,
 ) -> bool {
-    let Some((rule_idx, cur_v)) = fast.eval_exact(spec, x, y, z) else {
-        return false;
-    };
     let xf = x.to_f64();
     let yf = y.to_f64();
     let zf = z.to_f64();
     let max_rule = rule_idx.min(fast.rules.len().saturating_sub(1));
-    let tiny = Rat::new(1, 100_000).unwrap();
+    let span_x = (spec.max_x.to_f64() - spec.min_x.to_f64()).abs();
+    let span_y = (spec.max_y.to_f64() - spec.min_y.to_f64()).abs();
+    let span_z = (spec.max_z.to_f64() - spec.min_z.to_f64()).abs();
+    let step_mag = (span_max * 1e-4).clamp(1e-12, 0.01);
+
+    let to_domain_pt = |pxf: f64, pyf: f64, pzf: f64| -> (Rat, Rat, Rat) {
+        let q_axis = |vf: f64, lo: Rat, hi: Rat, span_a: f64| -> Rat {
+            if span_a > 0.0 && span_a < 10.0 {
+                quant_domain_rat(vf, lo, hi)
+            } else {
+                let s = 100_000i128;
+                Rat::new((vf * (s as f64)).round() as i128, s)
+                    .unwrap_or(lo)
+                    .max(lo)
+                    .min(hi)
+            }
+        };
+        (
+            q_axis(pxf, spec.min_x, spec.max_x, span_x),
+            q_axis(pyf, spec.min_y, spec.max_y, span_y),
+            q_axis(pzf, spec.min_z, spec.max_z, span_z),
+        )
+    };
 
     for (ri, (rv_idx, clauses)) in fast.rules.iter().take(max_rule + 1).enumerate() {
         if ri < rule_idx && *rv_idx == cur_v {
             continue;
         }
+        let mut all_near = !clauses.is_empty();
         for cl in clauses {
             if cl.inv_norm_f == 0.0 {
+                all_near = false;
                 continue;
             }
             let d = cl.dist_f64(xf, yf, zf);
             if d > eps_f + tol {
+                all_near = false;
                 continue;
             }
             let exact_in_band = if d <= (eps_f - tol).max(0.0) {
@@ -367,6 +415,7 @@ fn is_near_3d_verdict_cliff(
                 cl.dist_sq_le_exact(x, y, z, eps)
             };
             if !exact_in_band {
+                all_near = false;
                 continue;
             }
             let norm_sq_f = cl.a_f * cl.a_f + cl.b_f * cl.b_f + cl.d_f * cl.d_f;
@@ -375,25 +424,61 @@ fn is_near_3d_verdict_cliff(
             }
             let signed = cl.a_f * xf + cl.b_f * yf + cl.d_f * zf - cl.c_f;
             let sign_dir = if ri < rule_idx { -1.0 } else { 1.0 };
-            let px_f = xf - (signed / norm_sq_f) * cl.a_f;
-            let py_f = yf - (signed / norm_sq_f) * cl.b_f;
-            let pz_f = zf - (signed / norm_sq_f) * cl.d_f;
-            let step_q = Rat::new((sign_dir * 10.0) as i128, 1000).unwrap();
-            let quant = |v: f64| -> Rat {
-                Rat::new((v * 1000.0).round() as i128, 1000).unwrap_or(Rat::ZERO)
-            };
-            let px = quant(px_f)
-                .checked_add(cl.fallback.coeffs[0].checked_mul(step_q).unwrap_or(tiny))
-                .unwrap_or(x);
-            let py = quant(py_f)
-                .checked_add(cl.fallback.coeffs[1].checked_mul(step_q).unwrap_or(tiny))
-                .unwrap_or(y);
-            let pz = quant(pz_f)
-                .checked_add(cl.fallback.coeffs[2].checked_mul(step_q).unwrap_or(tiny))
-                .unwrap_or(z);
+            let nx_u = cl.a_f * cl.inv_norm_f;
+            let ny_u = cl.b_f * cl.inv_norm_f;
+            let nz_u = cl.d_f * cl.inv_norm_f;
+            let pxf = xf - (signed / norm_sq_f) * cl.a_f + sign_dir * step_mag * nx_u;
+            let pyf = yf - (signed / norm_sq_f) * cl.b_f + sign_dir * step_mag * ny_u;
+            let pzf = zf - (signed / norm_sq_f) * cl.d_f + sign_dir * step_mag * nz_u;
+            let (px, py, pz) = to_domain_pt(pxf, pyf, pzf);
             if let Some((_, probe_v)) = fast.eval_exact(spec, px, py, pz) {
                 if probe_v != cur_v {
                     return true;
+                }
+            }
+        }
+        // Conjunction corner probe when every clause of a higher-priority rule lies within eps.
+        if all_near && clauses.len() > 1 && ri < rule_idx {
+            let mut pxf = xf;
+            let mut pyf = yf;
+            let mut pzf = zf;
+            for _ in 0..6 {
+                for cl in clauses {
+                    let nsq = cl.a_f * cl.a_f + cl.b_f * cl.b_f + cl.d_f * cl.d_f;
+                    if nsq <= 0.0 {
+                        continue;
+                    }
+                    let val = cl.a_f * pxf + cl.b_f * pyf + cl.d_f * pzf - cl.c_f;
+                    if val > 0.0 || (cl.strict && val >= 0.0) {
+                        let push = (val + if cl.strict { step_mag } else { 0.0 }) / nsq;
+                        pxf -= push * cl.a_f;
+                        pyf -= push * cl.b_f;
+                        pzf -= push * cl.d_f;
+                    }
+                }
+            }
+            let d2_corner =
+                (pxf - xf) * (pxf - xf) + (pyf - yf) * (pyf - yf) + (pzf - zf) * (pzf - zf);
+            if d2_corner.sqrt() <= eps_f + tol {
+                let mut mx = 0.0;
+                let mut my = 0.0;
+                let mut mz = 0.0;
+                for cl in clauses {
+                    mx -= cl.a_f * cl.inv_norm_f;
+                    my -= cl.b_f * cl.inv_norm_f;
+                    mz -= cl.d_f * cl.inv_norm_f;
+                }
+                let mn = (mx * mx + my * my + mz * mz).sqrt();
+                if mn > 0.0 {
+                    pxf += (step_mag / mn) * mx;
+                    pyf += (step_mag / mn) * my;
+                    pzf += (step_mag / mn) * mz;
+                }
+                let (px, py, pz) = to_domain_pt(pxf, pyf, pzf);
+                if let Some((_, probe_v)) = fast.eval_exact(spec, px, py, pz) {
+                    if probe_v != cur_v {
+                        return true;
+                    }
                 }
             }
         }
@@ -427,15 +512,15 @@ pub fn diff_cond3d(
         .collect();
 
     let eps_f = eps.to_f64();
-    let span_max = old_spec
-        .max_x
-        .to_f64()
+    let span_max = (old_spec.max_x.to_f64() - old_spec.min_x.to_f64())
         .abs()
-        .max(new_spec.max_x.to_f64().abs())
-        .max(old_spec.max_y.to_f64().abs())
-        .max(new_spec.max_z.to_f64().abs())
-        .max(1.0);
-    let tol = (1.0 + eps_f + span_max) * 1e-8;
+        .max((new_spec.max_x.to_f64() - new_spec.min_x.to_f64()).abs())
+        .max((old_spec.max_y.to_f64() - old_spec.min_y.to_f64()).abs())
+        .max((new_spec.max_y.to_f64() - new_spec.min_y.to_f64()).abs())
+        .max((old_spec.max_z.to_f64() - old_spec.min_z.to_f64()).abs())
+        .max((new_spec.max_z.to_f64() - new_spec.min_z.to_f64()).abs())
+        .max(1e-12);
+    let tol = (eps_f + span_max) * 1e-8;
 
     let mut flipped_count = 0usize;
     let mut unchanged_count = 0usize;
@@ -452,35 +537,41 @@ pub fn diff_cond3d(
         let old_res = old_fast.eval_exact(old_spec, rec.x, rec.y, rec.z);
         let new_res = new_fast.eval_exact(new_spec, rec.x, rec.y, rec.z);
 
-        let old_v = old_res.map(|(_, vi)| old_fast.verdicts[vi].as_str());
-        let new_v = new_res.map(|(_, vi)| new_fast.verdicts[vi].as_str());
-
-        if let Some((s_idx, _, _)) = new_spec.z_slab_for(&new_bps, rec.z) {
-            slab_flips[s_idx].record_count += 1;
+        let s_idx = if new_res.is_some() {
+            new_spec.z_slab_for(&new_bps, rec.z).map(|(i, _, _)| i)
+        } else {
+            None
+        };
+        if let Some(si) = s_idx {
+            slab_flips[si].record_count += 1;
         }
 
-        match (old_v, new_v) {
+        match (old_res, new_res) {
             (None, None) => outside_both_count += 1,
-            (None, Some(nv)) => {
+            (None, Some((_, nvi))) => {
+                let nv = new_fast.verdicts[nvi].as_str();
                 entered_domain_count += 1;
                 *transition_matrix
                     .entry(format!("outsideScope->{}", nv))
                     .or_insert(0) += 1;
             }
-            (Some(ov), None) => {
+            (Some((_, ovi)), None) => {
+                let ov = old_fast.verdicts[ovi].as_str();
                 exited_domain_count += 1;
                 *transition_matrix
                     .entry(format!("{}->outsideScope", ov))
                     .or_insert(0) += 1;
             }
-            (Some(ov), Some(nv)) => {
+            (Some((old_ri, ovi)), Some((new_ri, nvi))) => {
+                let ov = old_fast.verdicts[ovi].as_str();
+                let nv = new_fast.verdicts[nvi].as_str();
                 if ov != nv {
                     flipped_count += 1;
                     *transition_matrix
                         .entry(format!("{}->{}", ov, nv))
                         .or_insert(0) += 1;
-                    if let Some((s_idx, _, _)) = new_spec.z_slab_for(&new_bps, rec.z) {
-                        slab_flips[s_idx].flipped_count += 1;
+                    if let Some(si) = s_idx {
+                        slab_flips[si].flipped_count += 1;
                     }
                     if flipped_sample.len() < limit {
                         flipped_sample.push(Cond3DFlippedRecord {
@@ -495,10 +586,12 @@ pub fn diff_cond3d(
                 } else {
                     unchanged_count += 1;
                     let old_near = is_near_3d_verdict_cliff(
-                        old_spec, &old_fast, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                        old_spec, &old_fast, old_ri, ovi, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                        span_max,
                     );
                     let new_near = is_near_3d_verdict_cliff(
-                        new_spec, &new_fast, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                        new_spec, &new_fast, new_ri, nvi, rec.x, rec.y, rec.z, eps, eps_f, tol,
+                        span_max,
                     );
                     match (old_near, new_near) {
                         (false, true) => newly_near_cliff_count += 1,
@@ -1265,6 +1358,7 @@ pub fn parse_records_3d_jsonl(
 #[derive(Debug, Clone)]
 pub struct FastClause3D {
     pub fast: Option<(i128, i128, i128, i128)>,
+    pub norm_sq_i128: Option<i128>,
     pub strict: bool,
     pub a_f: f64,
     pub b_f: f64,
@@ -1301,9 +1395,30 @@ impl FastClause3D {
             let ci = scale(cc)?;
             let g0 = gcd_u128(ai.unsigned_abs(), bi.unsigned_abs());
             let g1 = gcd_u128(g0, di.unsigned_abs());
-            let g = gcd_u128(g1, ci.unsigned_abs()).max(1) as i128;
-            Some((ai / g, bi / g, di / g, ci / g))
+            let g = gcd_u128(g1, ci.unsigned_abs()).max(1);
+            let div_signed = |v: i128| -> Option<i128> {
+                let q = i128::try_from(v.unsigned_abs() / g).ok()?;
+                if q == 0 {
+                    Some(0)
+                } else if v < 0 {
+                    q.checked_neg().filter(|&n| n != i128::MIN)
+                } else {
+                    Some(q)
+                }
+            };
+            Some((
+                div_signed(ai)?,
+                div_signed(bi)?,
+                div_signed(di)?,
+                div_signed(ci)?,
+            ))
         })();
+
+        let norm_sq_i128 = fast.and_then(|(a, b, d, _)| {
+            a.checked_mul(a)?
+                .checked_add(b.checked_mul(b)?)?
+                .checked_add(d.checked_mul(d)?)
+        });
 
         let a_f = ca.to_f64();
         let b_f = cb.to_f64();
@@ -1314,6 +1429,7 @@ impl FastClause3D {
 
         Self {
             fast,
+            norm_sq_i128,
             strict: cl.strict,
             a_f,
             b_f,
@@ -1376,6 +1492,33 @@ impl FastClause3D {
     }
 
     pub fn dist_sq_le_exact(&self, x: Rat, y: Rat, z: Rat, eps: Rat) -> bool {
+        if let (Some((a, b, d, c)), Some(nsq)) = (self.fast, self.norm_sq_i128) {
+            if x.den == 1 && y.den == 1 && z.den == 1 {
+                if let (Some(ax), Some(by), Some(dz)) = (
+                    a.checked_mul(x.num),
+                    b.checked_mul(y.num),
+                    d.checked_mul(z.num),
+                ) {
+                    if let Some(diff) = ax
+                        .checked_add(by)
+                        .and_then(|v| v.checked_add(dz))
+                        .and_then(|v| v.checked_sub(c))
+                    {
+                        if let (Some(diff_sq), Some(eps_n_sq), Some(eps_d_sq)) = (
+                            diff.checked_mul(diff),
+                            eps.num.checked_mul(eps.num),
+                            eps.den.checked_mul(eps.den),
+                        ) {
+                            if let (Some(lhs), Some(rhs)) =
+                                (diff_sq.checked_mul(eps_d_sq), eps_n_sq.checked_mul(nsq))
+                            {
+                                return lhs <= rhs;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let ca = BigRat::from_rat(self.fallback.coeffs[0]);
         let cb = BigRat::from_rat(self.fallback.coeffs[1]);
         let cd = BigRat::from_rat(self.fallback.coeffs[2]);
@@ -1483,12 +1626,11 @@ struct CompactRecord3D {
     xf: f64,
     yf: f64,
     zf: f64,
-    verdict_idx: usize,
+    verdict_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 struct VerdictBucket3D {
-    record_indices: Vec<u32>,
     grid_n: usize,
     x_min_f: f64,
     x_span_f: f64,
@@ -1554,7 +1696,6 @@ impl VerdictBucket3D {
         let len = rec_indices.len();
         if len == 0 {
             return Self {
-                record_indices: rec_indices,
                 grid_n: 1,
                 x_min_f: 0.0,
                 x_span_f: 0.0,
@@ -1677,7 +1818,6 @@ impl VerdictBucket3D {
         }
 
         Self {
-            record_indices: rec_indices,
             grid_n,
             x_min_f: x0,
             x_span_f,
@@ -1725,7 +1865,7 @@ impl VerdictBucket3D {
 
     fn knn_raw(&self, qx: f64, qy: f64, qz: f64, k: usize, out: &mut [(f64, u32)]) -> usize {
         let target_k = k.min(out.len());
-        if target_k == 0 || self.record_indices.is_empty() {
+        if target_k == 0 || self.cell_points.is_empty() {
             return 0;
         }
 
@@ -1960,19 +2100,23 @@ impl Cond3DIndex {
         let critical_z = spec.critical_z_breakpoints()?;
         let fast_spec = FastSpec3D::compile(&spec);
         let n_verdicts = fast_spec.verdicts.len();
-        let mut records = Vec::new();
-        let mut explicit_ids = Vec::new();
-        let mut tags = Vec::new();
+        let mut records = Vec::with_capacity(inputs.len());
+        let mut explicit_ids = Vec::with_capacity(inputs.len());
+        let mut tags = Vec::with_capacity(inputs.len());
         let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut in_domain = 0usize;
         let mut outside = 0usize;
 
-        for rec in inputs {
-            let Some((_, v_idx)) = fast_spec.eval_exact(&spec, rec.x, rec.y, rec.z) else {
+        for (idx, rec) in inputs.iter().enumerate() {
+            let v_opt = fast_spec
+                .eval_exact(&spec, rec.x, rec.y, rec.z)
+                .map(|(_, vi)| vi);
+            if let Some(v_idx) = v_opt {
+                bucket_lists[v_idx].push(idx as u32);
+                in_domain += 1;
+            } else {
                 outside += 1;
-                continue;
-            };
-            let idx = records.len();
-            bucket_lists[v_idx].push(idx as u32);
+            }
             explicit_ids.push(rec.id.clone());
             tags.push(rec.tags.clone());
             records.push(CompactRecord3D {
@@ -1982,7 +2126,7 @@ impl Cond3DIndex {
                 xf: rec.x.to_f64(),
                 yf: rec.y.to_f64(),
                 zf: rec.z.to_f64(),
-                verdict_idx: v_idx,
+                verdict_idx: v_opt,
             });
         }
 
@@ -1990,7 +2134,6 @@ impl Cond3DIndex {
             .into_iter()
             .map(|list| VerdictBucket3D::build(list, &records))
             .collect();
-        let in_domain = records.len();
 
         Ok(Self {
             verdicts: fast_spec.verdicts.clone(),
@@ -2014,17 +2157,19 @@ impl Cond3DIndex {
         let critical_z = spec.critical_z_breakpoints()?;
         let fast_spec = FastSpec3D::compile(&spec);
         let n_verdicts = fast_spec.verdicts.len();
-        let mut records = Vec::new();
+        let mut records = Vec::with_capacity(coords.len());
         let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut in_domain = 0usize;
         let mut outside = 0usize;
 
-        for &(x, y, z) in coords {
-            let Some((_, v_idx)) = fast_spec.eval_exact(&spec, x, y, z) else {
+        for (idx, &(x, y, z)) in coords.iter().enumerate() {
+            let v_opt = fast_spec.eval_exact(&spec, x, y, z).map(|(_, vi)| vi);
+            if let Some(v_idx) = v_opt {
+                bucket_lists[v_idx].push(idx as u32);
+                in_domain += 1;
+            } else {
                 outside += 1;
-                continue;
-            };
-            let idx = records.len();
-            bucket_lists[v_idx].push(idx as u32);
+            }
             records.push(CompactRecord3D {
                 x,
                 y,
@@ -2032,7 +2177,7 @@ impl Cond3DIndex {
                 xf: x.to_f64(),
                 yf: y.to_f64(),
                 zf: z.to_f64(),
-                verdict_idx: v_idx,
+                verdict_idx: v_opt,
             });
         }
 
@@ -2040,7 +2185,6 @@ impl Cond3DIndex {
             .into_iter()
             .map(|list| VerdictBucket3D::build(list, &records))
             .collect();
-        let in_domain = records.len();
 
         Ok(Self {
             verdicts: fast_spec.verdicts.clone(),
@@ -2049,7 +2193,7 @@ impl Cond3DIndex {
             fast_spec,
             ids: IdStore3D::Synthetic {
                 prefix: "rec_",
-                len: in_domain,
+                len: coords.len(),
             },
             tags: Vec::new(),
             records,
@@ -2128,23 +2272,54 @@ impl Cond3DIndex {
         let win = CliffBandWindow::new(&slice, Rat::ZERO);
         let ev = evaluate_point_cliff(&slice, x, y, x.to_f64(), y.to_f64(), &win);
         let slice_regime_id = ev.regime_idx;
-        let (slice_cliff_dist, slice_nearest_verdict) = if ev.cliff_dist.is_finite() {
+        let strict_seam_verdict = slice_regime_id
+            .map(|ri| slice.regimes[ri].verdict.as_str())
+            .filter(|&sv| sv != verdict.as_str());
+        let (slice_cliff_dist, slice_nearest_verdict) = if let Some(sv) = strict_seam_verdict {
+            (Some(0.0), Some(sv.to_string()))
+        } else if ev.cliff_dist.is_finite() {
             (Some(ev.cliff_dist), ev.target_verdict)
         } else {
             (None, None)
         };
 
         let mut neighbors = Vec::new();
-        if k > 0 && !self.buckets[v_idx].record_indices.is_empty() {
-            let mut raw = vec![(0.0f64, 0u32); k];
+        if k > 0 && !self.buckets[v_idx].cell_points.is_empty() {
+            let k_fetch = k.saturating_add(16).min(self.records.len());
+            let mut raw = vec![(0.0f64, 0u32); k_fetch];
             let written =
-                self.buckets[v_idx].knn_raw(x.to_f64(), y.to_f64(), z.to_f64(), k, &mut raw);
+                self.buckets[v_idx].knn_raw(x.to_f64(), y.to_f64(), z.to_f64(), k_fetch, &mut raw);
             raw.truncate(written);
+            let kth_f64 = if written >= k {
+                raw[k - 1].0
+            } else {
+                f64::INFINITY
+            };
+            let boundary_tie = written == k_fetch
+                && (raw[k_fetch - 1].0 - kth_f64).abs() <= 1e-12 * kth_f64.max(1.0);
+            if boundary_tie {
+                let qxf = x.to_f64();
+                let qyf = y.to_f64();
+                let qzf = z.to_f64();
+                raw = self
+                    .records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.verdict_idx == Some(v_idx))
+                    .map(|(ri, r)| {
+                        let dx = r.xf - qxf;
+                        let dy = r.yf - qyf;
+                        let dz = r.zf - qzf;
+                        (dx * dx + dy * dy + dz * dz, ri as u32)
+                    })
+                    .collect();
+            }
             // Verify any exact floating-point distance ties in arbitrary-precision BigRat
-            if written > 1
-                && raw
-                    .windows(2)
-                    .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0))
+            if raw.len() > 1
+                && (boundary_tie
+                    || raw
+                        .windows(2)
+                        .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0)))
             {
                 raw.sort_by(|a, b| {
                     let ra = &self.records[a.1 as usize];
@@ -2168,6 +2343,7 @@ impl Cond3DIndex {
                     da_br.cmp_br(&db_br).then_with(|| a.1.cmp(&b.1))
                 });
             }
+            raw.truncate(k);
             for (d2_f, rec_idx) in raw {
                 let r_i = rec_idx as usize;
                 let rec = &self.records[r_i];
@@ -2182,7 +2358,7 @@ impl Cond3DIndex {
                     y: rec.y,
                     z: rec.z,
                     dist: d2_f.max(0.0).sqrt(),
-                    verdict: self.verdicts[rec.verdict_idx].clone(),
+                    verdict: self.verdicts[rec.verdict_idx.unwrap_or(v_idx)].clone(),
                     tags: r_tags,
                 });
             }
@@ -2293,15 +2469,21 @@ impl Cond3DIndex {
             let y_max_f = self.spec.max_y.to_f64();
             let z_min_f = self.spec.min_z.to_f64();
             let z_max_f = self.spec.max_z.to_f64();
-
-            let quant1000 = |v: f64, lo: Rat, hi: Rat| -> Rat {
-                Rat::new((v * 1000.0).round() as i128, 1000)
-                    .unwrap_or(lo)
-                    .max(lo)
-                    .min(hi)
+            let span_max = (x_max_f - x_min_f)
+                .abs()
+                .max((y_max_f - y_min_f).abs())
+                .max((z_max_f - z_min_f).abs())
+                .max(1e-12);
+            let axis_step = |lo: Rat, hi: Rat, denom: i128| -> Rat {
+                hi.checked_sub(lo)
+                    .ok()
+                    .and_then(|s| s.checked_div(Rat::from_int(denom)).ok())
+                    .filter(|s| !s.is_zero())
+                    .unwrap_or(Rat::ZERO)
             };
+            let tiny_nudge = (span_max * 1e-4).clamp(1e-12, 1e-2);
 
-            // 1. Exact single-clause orthogonal projection + alternating half-space projections.
+            // 1. Exact single-clause orthogonal projection + normalized alternating half-space projections.
             for (rv_idx, clauses) in &self.fast_spec.rules {
                 if *rv_idx != target_v_idx {
                     continue;
@@ -2325,31 +2507,40 @@ impl Cond3DIndex {
                                 .and_then(|v| v.checked_sub(cc))
                             {
                                 if let Ok(t_r) = diff.checked_div(nsq) {
-                                    let px = x.checked_sub(ca.checked_mul(t_r)?).unwrap_or(x);
-                                    let py = y.checked_sub(cb.checked_mul(t_r)?).unwrap_or(y);
-                                    let pz = z.checked_sub(cd.checked_mul(t_r)?).unwrap_or(z);
-                                    self.consider_cf3d_candidate(
-                                        q,
-                                        target_v_idx,
-                                        [px, py, pz],
-                                        &mut best,
-                                    );
-                                    if let Ok(step) = Rat::new(1, 1000) {
-                                        let nx = px
-                                            .checked_sub(ca.checked_mul(step).unwrap_or(Rat::ZERO))
-                                            .unwrap_or(px);
-                                        let ny = py
-                                            .checked_sub(cb.checked_mul(step).unwrap_or(Rat::ZERO))
-                                            .unwrap_or(py);
-                                        let nz = pz
-                                            .checked_sub(cd.checked_mul(step).unwrap_or(Rat::ZERO))
-                                            .unwrap_or(pz);
+                                    if let (Ok(px), Ok(py), Ok(pz)) = (
+                                        x.checked_sub(ca.checked_mul(t_r).unwrap_or(Rat::ZERO)),
+                                        y.checked_sub(cb.checked_mul(t_r).unwrap_or(Rat::ZERO)),
+                                        z.checked_sub(cd.checked_mul(t_r).unwrap_or(Rat::ZERO)),
+                                    ) {
                                         self.consider_cf3d_candidate(
                                             q,
                                             target_v_idx,
-                                            [nx, ny, nz],
+                                            [px, py, pz],
                                             &mut best,
                                         );
+                                        if cl.inv_norm_f > 0.0 {
+                                            let nx = quant_domain_rat(
+                                                px.to_f64() - cl.a_f * cl.inv_norm_f * tiny_nudge,
+                                                self.spec.min_x,
+                                                self.spec.max_x,
+                                            );
+                                            let ny = quant_domain_rat(
+                                                py.to_f64() - cl.b_f * cl.inv_norm_f * tiny_nudge,
+                                                self.spec.min_y,
+                                                self.spec.max_y,
+                                            );
+                                            let nz = quant_domain_rat(
+                                                pz.to_f64() - cl.d_f * cl.inv_norm_f * tiny_nudge,
+                                                self.spec.min_z,
+                                                self.spec.max_z,
+                                            );
+                                            self.consider_cf3d_candidate(
+                                                q,
+                                                target_v_idx,
+                                                [nx, ny, nz],
+                                                &mut best,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2368,7 +2559,7 @@ impl Cond3DIndex {
                         }
                         let val = cl.a_f * px + cl.b_f * py + cl.d_f * pz - cl.c_f;
                         if val > 0.0 || (cl.strict && val >= 0.0) {
-                            let push = (val + if cl.strict { 1e-4 } else { 0.0 }) / norm_sq;
+                            let push = (val + if cl.strict { tiny_nudge } else { 0.0 }) / norm_sq;
                             px -= push * cl.a_f;
                             py -= push * cl.b_f;
                             pz -= push * cl.d_f;
@@ -2382,15 +2573,15 @@ impl Cond3DIndex {
                     q,
                     target_v_idx,
                     [
-                        quant1000(px, self.spec.min_x, self.spec.max_x),
-                        quant1000(py, self.spec.min_y, self.spec.max_y),
-                        quant1000(pz, self.spec.min_z, self.spec.max_z),
+                        quant_domain_rat(px, self.spec.min_x, self.spec.max_x),
+                        quant_domain_rat(py, self.spec.min_y, self.spec.max_y),
+                        quant_domain_rat(pz, self.spec.min_z, self.spec.max_z),
                     ],
                     &mut best,
                 );
             }
 
-            // 2. Fixed-z 2D slice polygon edge projections.
+            // 2. Fixed-z 2D slice polygon edge projections (with interior step for open seams).
             if let Ok(slice) = self.spec.slice_at_z(z) {
                 for r in &slice.regimes {
                     if r.verdict != target_verdict {
@@ -2399,26 +2590,50 @@ impl Cond3DIndex {
                     let (_, proj_f, p0, p1) = r.min_point_dist_sq_f64(qxf, qyf);
                     self.consider_cf3d_candidate(q, target_v_idx, [p0[0], p0[1], z], &mut best);
                     self.consider_cf3d_candidate(q, target_v_idx, [p1[0], p1[1], z], &mut best);
-                    self.consider_cf3d_candidate(
-                        q,
-                        target_v_idx,
-                        [
-                            quant1000(proj_f[0], self.spec.min_x, self.spec.max_x),
-                            quant1000(proj_f[1], self.spec.min_y, self.spec.max_y),
-                            z,
-                        ],
-                        &mut best,
-                    );
+                    let px_r = quant_domain_rat(proj_f[0], self.spec.min_x, self.spec.max_x);
+                    let py_r = quant_domain_rat(proj_f[1], self.spec.min_y, self.spec.max_y);
+                    self.consider_cf3d_candidate(q, target_v_idx, [px_r, py_r, z], &mut best);
+                    // Nudge slightly from boundary toward regime centroid
+                    if let Some(cent) = polygon_centroid(&r.vertices) {
+                        let cx_f = cent[0].to_f64() - proj_f[0];
+                        let cy_f = cent[1].to_f64() - proj_f[1];
+                        let clen = (cx_f * cx_f + cy_f * cy_f).sqrt();
+                        if clen > 0.0 {
+                            let in_x = quant_domain_rat(
+                                proj_f[0] + (cx_f / clen) * tiny_nudge,
+                                self.spec.min_x,
+                                self.spec.max_x,
+                            );
+                            let in_y = quant_domain_rat(
+                                proj_f[1] + (cy_f / clen) * tiny_nudge,
+                                self.spec.min_y,
+                                self.spec.max_y,
+                            );
+                            self.consider_cf3d_candidate(
+                                q,
+                                target_v_idx,
+                                [in_x, in_y, z],
+                                &mut best,
+                            );
+                        }
+                        self.consider_cf3d_candidate(
+                            q,
+                            target_v_idx,
+                            [cent[0], cent[1], z],
+                            &mut best,
+                        );
+                    }
                 }
             }
 
-            // 3. Exact 1D axis sweeps along x, y, and z.
-            for (mx, my, mz) in [
-                (None, Some(y), Some(z)),
-                (Some(x), None, Some(z)),
-                (Some(x), Some(y), None),
+            // 3. Exact 1D axis sweeps along x, y, and z (with open-endpoint boundary nudges).
+            for (mx, my, mz, lo_b, hi_b) in [
+                (None, Some(y), Some(z), self.spec.min_x, self.spec.max_x),
+                (Some(x), None, Some(z), self.spec.min_y, self.spec.max_y),
+                (Some(x), Some(y), None, self.spec.min_z, self.spec.max_z),
             ] {
                 if let Ok(rep) = self.partial3d(mx, my, mz) {
+                    let dom_eps = axis_step(lo_b, hi_b, 100_000);
                     for iv in rep.intervals_1d {
                         if iv.verdict != target_verdict {
                             continue;
@@ -2428,12 +2643,50 @@ impl Cond3DIndex {
                         };
                         self.consider_cf3d_candidate(q, target_v_idx, pick_u(iv.lo), &mut best);
                         self.consider_cf3d_candidate(q, target_v_idx, pick_u(iv.hi), &mut best);
-                        if let Ok(mid) = iv
-                            .lo
-                            .checked_add(iv.hi)
-                            .and_then(|s| s.checked_div(Rat::from_int(2)))
-                        {
-                            self.consider_cf3d_candidate(q, target_v_idx, pick_u(mid), &mut best);
+                        let iv_span = iv.hi.checked_sub(iv.lo).unwrap_or(Rat::ZERO);
+                        for frac in [Rat::from_int(2), Rat::from_int(16), Rat::from_int(1024)] {
+                            if let Ok(step) = iv_span.checked_div(frac) {
+                                if !step.is_zero() {
+                                    if let Ok(lo_in) = iv.lo.checked_add(step) {
+                                        self.consider_cf3d_candidate(
+                                            q,
+                                            target_v_idx,
+                                            pick_u(lo_in),
+                                            &mut best,
+                                        );
+                                    }
+                                    if let Ok(hi_in) = iv.hi.checked_sub(step) {
+                                        self.consider_cf3d_candidate(
+                                            q,
+                                            target_v_idx,
+                                            pick_u(hi_in),
+                                            &mut best,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if !dom_eps.is_zero() {
+                            if !iv.lo_closed {
+                                if let Ok(lo_in) = iv.lo.checked_add(dom_eps) {
+                                    self.consider_cf3d_candidate(
+                                        q,
+                                        target_v_idx,
+                                        pick_u(lo_in.min(iv.hi)),
+                                        &mut best,
+                                    );
+                                }
+                            }
+                            if !iv.hi_closed {
+                                if let Ok(hi_in) = iv.hi.checked_sub(dom_eps) {
+                                    self.consider_cf3d_candidate(
+                                        q,
+                                        target_v_idx,
+                                        pick_u(hi_in.max(iv.lo)),
+                                        &mut best,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2446,6 +2699,86 @@ impl Cond3DIndex {
                 let rec = &self.records[rec_idx as usize];
                 self.consider_cf3d_candidate(q, target_v_idx, [rec.x, rec.y, rec.z], &mut best);
             }
+
+            // 5. Fallback / default-verdict / multi-slab 2D slice projection across critical_z & slab midpoints.
+            if target_v_idx == self.fast_spec.default_verdict_idx || best.0.is_none() {
+                let mut cand_z = Vec::with_capacity(self.critical_z.len() * 2);
+                let z_eps = axis_step(self.spec.min_z, self.spec.max_z, 100_000);
+                for i in 0..self.critical_z.len() {
+                    let cz = self.critical_z[i];
+                    cand_z.push(cz);
+                    if !z_eps.is_zero() {
+                        if let Ok(zn) = cz.checked_sub(z_eps) {
+                            if zn >= self.spec.min_z {
+                                cand_z.push(zn);
+                            }
+                        }
+                        if let Ok(zp) = cz.checked_add(z_eps) {
+                            if zp <= self.spec.max_z {
+                                cand_z.push(zp);
+                            }
+                        }
+                    }
+                    if i + 1 < self.critical_z.len() {
+                        if let Ok(mid_z) = cz
+                            .checked_add(self.critical_z[i + 1])
+                            .and_then(|s| s.checked_div(Rat::from_int(2)))
+                        {
+                            cand_z.push(mid_z);
+                        }
+                    }
+                }
+                cand_z.sort_by(|a, b| {
+                    (a.to_f64() - qzf)
+                        .abs()
+                        .total_cmp(&(b.to_f64() - qzf).abs())
+                });
+                cand_z.dedup();
+                for cz in cand_z {
+                    let dz_f = cz.to_f64() - qzf;
+                    if best.0.is_some() && dz_f * dz_f >= best.1 {
+                        break;
+                    }
+                    if let Ok(slice) = self.spec.slice_at_z(cz) {
+                        for r in &slice.regimes {
+                            if r.verdict != target_verdict {
+                                continue;
+                            }
+                            let (_, proj_f, p0, p1) = r.min_point_dist_sq_f64(qxf, qyf);
+                            self.consider_cf3d_candidate(
+                                q,
+                                target_v_idx,
+                                [p0[0], p0[1], cz],
+                                &mut best,
+                            );
+                            self.consider_cf3d_candidate(
+                                q,
+                                target_v_idx,
+                                [p1[0], p1[1], cz],
+                                &mut best,
+                            );
+                            let px_r =
+                                quant_domain_rat(proj_f[0], self.spec.min_x, self.spec.max_x);
+                            let py_r =
+                                quant_domain_rat(proj_f[1], self.spec.min_y, self.spec.max_y);
+                            self.consider_cf3d_candidate(
+                                q,
+                                target_v_idx,
+                                [px_r, py_r, cz],
+                                &mut best,
+                            );
+                            if let Some(cent) = polygon_centroid(&r.vertices) {
+                                self.consider_cf3d_candidate(
+                                    q,
+                                    target_v_idx,
+                                    [cent[0], cent[1], cz],
+                                    &mut best,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let mut neighbors = Vec::new();
@@ -2455,7 +2788,7 @@ impl Cond3DIndex {
             let dy = tp[1].checked_sub(y)?;
             let dz = tp[2].checked_sub(z)?;
             let l1 = dx.to_f64().abs() + dy.to_f64().abs() + dz.to_f64().abs();
-            if k > 0 && !self.buckets[target_v_idx].record_indices.is_empty() {
+            if k > 0 && !self.buckets[target_v_idx].cell_points.is_empty() {
                 let mut raw = vec![(0.0f64, 0u32); k];
                 let written = self.buckets[target_v_idx].knn_raw(
                     tp[0].to_f64(),
@@ -2478,7 +2811,7 @@ impl Cond3DIndex {
                         y: rec.y,
                         z: rec.z,
                         dist: d2_f.max(0.0).sqrt(),
-                        verdict: self.verdicts[rec.verdict_idx].clone(),
+                        verdict: self.verdicts[rec.verdict_idx.unwrap_or(target_v_idx)].clone(),
                         tags: r_tags,
                     });
                 }
@@ -2490,7 +2823,11 @@ impl Cond3DIndex {
 
         Ok(Cond3DCounterfactualReport {
             graph_id: self.spec.graph_id.clone(),
-            status: "determined".to_string(),
+            status: if certified {
+                "determined".to_string()
+            } else {
+                "unreachable".to_string()
+            },
             certified_target_regime: certified,
             query: q,
             query_verdict,
@@ -2796,20 +3133,139 @@ impl Cond3DIndex {
         fixed_val: Rat,
         reachable_set: &mut BTreeSet<String>,
     ) -> Result<(), LookupError> {
+        let (u_idx, v_idx, u_min, u_max, v_min, v_max) = match fixed_idx {
+            0 => (
+                1usize,
+                2usize,
+                self.spec.min_y,
+                self.spec.max_y,
+                self.spec.min_z,
+                self.spec.max_z,
+            ),
+            1 => (
+                0usize,
+                2usize,
+                self.spec.min_x,
+                self.spec.max_x,
+                self.spec.min_z,
+                self.spec.max_z,
+            ),
+            _ => (
+                0usize,
+                1usize,
+                self.spec.min_x,
+                self.spec.max_x,
+                self.spec.min_y,
+                self.spec.max_y,
+            ),
+        };
+        let eval_uv = |u: Rat, v: Rat| -> Option<&str> {
+            let (px, py, pz) = match fixed_idx {
+                0 => (fixed_val, u, v),
+                1 => (u, fixed_val, v),
+                _ => (u, v, fixed_val),
+            };
+            self.spec.eval_point_exact(px, py, pz).map(|(_, vv)| vv)
+        };
+
+        // 1. Evaluate interior centroids of every 2D polygon in the closed slice.
         for r in &slice.regimes {
-            reachable_set.insert(r.verdict.clone());
-            for i in 0..r.vertices.len() {
-                let a = r.vertices[i];
-                let b = r.vertices[(i + 1) % r.vertices.len()];
-                let mid_u = a[0].checked_add(b[0])?.checked_div(Rat::from_int(2))?;
-                let mid_v = a[1].checked_add(b[1])?.checked_div(Rat::from_int(2))?;
-                for (u, v) in [(a[0], a[1]), (mid_u, mid_v)] {
-                    let (px, py, pz) = match fixed_idx {
-                        0 => (fixed_val, u, v),
-                        1 => (u, fixed_val, v),
-                        _ => (u, v, fixed_val),
-                    };
-                    if let Some((_, vv)) = self.spec.eval_point_exact(px, py, pz) {
+            if let Some(cent) = polygon_centroid(&r.vertices) {
+                if let Some(vv) = eval_uv(cent[0], cent[1]) {
+                    reachable_set.insert(vv.to_string());
+                }
+            }
+        }
+
+        // 2. Collect all 2D lines (a*u + b*v = c) from slice box bounds and projected rule clauses.
+        let mut lines: Vec<(BigRat, BigRat, BigRat)> = vec![
+            (
+                BigRat::from_rat(Rat::ONE),
+                BigRat::from_rat(Rat::ZERO),
+                BigRat::from_rat(u_min),
+            ),
+            (
+                BigRat::from_rat(Rat::ONE),
+                BigRat::from_rat(Rat::ZERO),
+                BigRat::from_rat(u_max),
+            ),
+            (
+                BigRat::from_rat(Rat::ZERO),
+                BigRat::from_rat(Rat::ONE),
+                BigRat::from_rat(v_min),
+            ),
+            (
+                BigRat::from_rat(Rat::ZERO),
+                BigRat::from_rat(Rat::ONE),
+                BigRat::from_rat(v_max),
+            ),
+        ];
+        for rule in &self.spec.rules {
+            for cl in &rule.clauses {
+                let cu = cl.coeffs[u_idx];
+                let cv = cl.coeffs[v_idx];
+                if cu.is_zero() && cv.is_zero() {
+                    continue;
+                }
+                let rhs_eff = cl
+                    .rhs
+                    .checked_sub(cl.coeffs[fixed_idx].checked_mul(fixed_val)?)?;
+                lines.push((
+                    BigRat::from_rat(cu),
+                    BigRat::from_rat(cv),
+                    BigRat::from_rat(rhs_eff),
+                ));
+            }
+        }
+
+        let u_min_br = BigRat::from_rat(u_min);
+        let u_max_br = BigRat::from_rat(u_max);
+        let v_min_br = BigRat::from_rat(v_min);
+        let v_max_br = BigRat::from_rat(v_max);
+        let mut line_pts: Vec<Vec<[Rat; 2]>> = vec![Vec::new(); lines.len()];
+
+        for i in 0..lines.len() {
+            let (ref a1, ref b1, ref c1) = lines[i];
+            for j in (i + 1)..lines.len() {
+                let (ref a2, ref b2, ref c2) = lines[j];
+                let det = a1.mul_br(b2).sub_br(&a2.mul_br(b1));
+                if det.is_zero() {
+                    continue;
+                }
+                let u_br = c1.mul_br(b2).sub_br(&c2.mul_br(b1)).div_br(&det)?;
+                let v_br = a1.mul_br(c2).sub_br(&a2.mul_br(c1)).div_br(&det)?;
+                if u_br.cmp_br(&u_min_br) == Ordering::Less
+                    || u_br.cmp_br(&u_max_br) == Ordering::Greater
+                    || v_br.cmp_br(&v_min_br) == Ordering::Less
+                    || v_br.cmp_br(&v_max_br) == Ordering::Greater
+                {
+                    continue;
+                }
+                if let (Ok(ur), Ok(vr)) = (u_br.to_rat(), v_br.to_rat()) {
+                    if let Some(vv) = eval_uv(ur, vr) {
+                        reachable_set.insert(vv.to_string());
+                    }
+                    line_pts[i].push([ur, vr]);
+                    line_pts[j].push([ur, vr]);
+                }
+            }
+        }
+
+        // 3. Probe midpoints along every 1D open segment between intersections on each line.
+        let two = Rat::from_int(2);
+        for pts in &mut line_pts {
+            pts.sort();
+            pts.dedup();
+            for w in pts.windows(2) {
+                if let (Ok(mu), Ok(mv)) = (
+                    w[0][0]
+                        .checked_add(w[1][0])
+                        .and_then(|s| s.checked_div(two)),
+                    w[0][1]
+                        .checked_add(w[1][1])
+                        .and_then(|s| s.checked_div(two)),
+                ) {
+                    if let Some(vv) = eval_uv(mu, mv) {
                         reachable_set.insert(vv.to_string());
                     }
                 }
@@ -2817,6 +3273,22 @@ impl Cond3DIndex {
         }
         Ok(())
     }
+}
+
+fn polygon_centroid(verts: &[[Rat; 2]]) -> Option<[Rat; 2]> {
+    if verts.is_empty() {
+        return None;
+    }
+    let mut sx = BigRat::from_rat(Rat::ZERO);
+    let mut sy = BigRat::from_rat(Rat::ZERO);
+    for v in verts {
+        sx = sx.add_br(&BigRat::from_rat(v[0]));
+        sy = sy.add_br(&BigRat::from_rat(v[1]));
+    }
+    let n = BigRat::from_rat(Rat::from_int(verts.len() as i128));
+    let cx = sx.div_br(&n).ok()?.to_rat().ok()?;
+    let cy = sy.div_br(&n).ok()?.to_rat().ok()?;
+    Some([cx, cy])
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -2895,7 +3367,7 @@ pub fn run_cond3d_benchmark(
         if let Some((v_idx, cnt)) = idx.locate3d_knn_raw(qx, qy, qz, 5, &mut raw_buf) {
             sink = sink.wrapping_add(cnt);
             for &(_, ri) in &raw_buf[..cnt] {
-                if idx.records[ri as usize].verdict_idx != v_idx {
+                if idx.records[ri as usize].verdict_idx != Some(v_idx) {
                     cliff_violations += 1;
                 }
             }
@@ -3095,7 +3567,7 @@ mod tests {
                 .records
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.verdict_idx == v_idx)
+                .filter(|(_, r)| r.verdict_idx == Some(v_idx))
                 .map(|(ri, r)| {
                     let dx = r.xf - qxf;
                     let dy = r.yf - qyf;
@@ -3165,5 +3637,179 @@ mod tests {
                 1
             )
             .is_err());
+    }
+
+    #[test]
+    fn p0_fixes_preserve_rec_idx_strict_partial_counterfactual_and_corner_cliffs() {
+        // 1. Outside-domain input rows must keep original caller rec_idx parity
+        let fleet = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let coords = vec![
+            (Rat::from_int(999), Rat::from_int(999), Rat::from_int(999)), // outside
+            (Rat::from_int(20), Rat::from_int(20), Rat::from_int(10)),    // healthy -> caller idx 1
+            (Rat::from_int(92), Rat::from_int(15), Rat::from_int(20)),    // shed    -> caller idx 2
+        ];
+        let idx = Cond3DIndex::build_from_coords(fleet.clone(), &coords).unwrap();
+        let mut buf = [(0.0f64, 0u32); 2];
+        let (_, c1) = idx
+            .locate3d_knn_raw(
+                Rat::from_int(20),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                2,
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(c1, 1);
+        assert_eq!(buf[0].1, 1);
+        let (_, c2) = idx
+            .locate3d_knn_raw(
+                Rat::from_int(92),
+                Rat::from_int(15),
+                Rat::from_int(20),
+                2,
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(c2, 1);
+        assert_eq!(buf[0].1, 2);
+
+        // 2. Pinpoint & strict partial3d must never report false early-exit certainty
+        let pinpoint_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "pinpoint-test",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "normal",
+          "rules": [{"id": "pin", "verdict": "pinpoint", "when": "x >= 30 && x <= 30 && y >= 40 && y <= 40"}]
+        }"#;
+        let pin_idx =
+            Cond3DIndex::build(Cond3DSpec::from_json_str(pinpoint_json).unwrap(), &[]).unwrap();
+        let pin_part = pin_idx
+            .partial3d(None, None, Some(Rat::from_int(50)))
+            .unwrap();
+        assert!(!pin_part.early_exit);
+        assert!(pin_part
+            .reachable_verdicts
+            .contains(&"pinpoint".to_string()));
+
+        let strict_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "strict-strip-test",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "secret",
+          "rules": [
+            {"id": "lx", "verdict": "a", "when": "x < 30"},
+            {"id": "gx", "verdict": "a", "when": "x > 30"},
+            {"id": "ly", "verdict": "a", "when": "y < 10"},
+            {"id": "gy", "verdict": "a", "when": "y > 20"}
+          ]
+        }"#;
+        let st_idx =
+            Cond3DIndex::build(Cond3DSpec::from_json_str(strict_json).unwrap(), &[]).unwrap();
+        let st_part = st_idx
+            .partial3d(None, None, Some(Rat::from_int(50)))
+            .unwrap();
+        assert!(!st_part.early_exit);
+        assert!(st_part.reachable_verdicts.contains(&"secret".to_string()));
+
+        // 3. counterfactual3d certifies default verdict ("healthy") cleanly even with 0 indexed records
+        let empty_fleet = Cond3DIndex::build(fleet, &[]).unwrap();
+        let cf_def = empty_fleet
+            .counterfactual3d(
+                Rat::from_int(95),
+                Rat::from_int(80),
+                Rat::from_int(90),
+                "healthy",
+                1,
+            )
+            .unwrap();
+        assert!(cf_def.certified_target_regime);
+        let tp = cf_def.target_point.unwrap();
+        assert_eq!(
+            empty_fleet.verdicts[empty_fleet.eval_fast_exact(tp[0], tp[1], tp[2]).unwrap().1],
+            "healthy"
+        );
+
+        // Micro-scale counterfactual domain [0, 1/10000]^3
+        let micro_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "micro-cf",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "1/10000"},
+          "axis_y": {"name": "y", "min": "0", "max": "1/10000"},
+          "axis_z": {"name": "z", "min": "0", "max": "1/10000"},
+          "default": "ok",
+          "rules": [{"id": "hi", "verdict": "alert", "when": "x > 1/20000 && y > 1/20000"}]
+        }"#;
+        let micro_idx =
+            Cond3DIndex::build(Cond3DSpec::from_json_str(micro_json).unwrap(), &[]).unwrap();
+        let tiny_pt = Rat::new(1, 100_000).unwrap();
+        let micro_cf = micro_idx
+            .counterfactual3d(tiny_pt, tiny_pt, tiny_pt, "alert", 0)
+            .unwrap();
+        assert!(micro_cf.certified_target_regime);
+
+        // 4. Corner & large-coeff cliffs detected by diff_cond3d
+        let v1_box = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "corner-v1",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "ok",
+          "rules": []
+        }"#;
+        let v2_corner = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "corner-v2",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "ok",
+          "rules": [{"id": "c", "verdict": "alert", "when": "x >= 50 && y >= 50"}]
+        }"#;
+        let corner_rec = vec![Record3DInput {
+            id: "c1".to_string(),
+            x: Rat::from_int(49),
+            y: Rat::from_int(49),
+            z: Rat::from_int(50),
+            tags: Vec::new(),
+        }];
+        let corner_diff = diff_cond3d(
+            &Cond3DSpec::from_json_str(v1_box).unwrap(),
+            &Cond3DSpec::from_json_str(v2_corner).unwrap(),
+            &corner_rec,
+            Rat::from_int(5),
+            5,
+        )
+        .unwrap();
+        assert_eq!(corner_diff.newly_near_cliff_count, 1);
+
+        let v2_large = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "large-coeff-v2",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "ok",
+          "rules": [{"id": "hi", "verdict": "alert", "when": "10000*x >= 500000"}]
+        }"#;
+        let large_diff = diff_cond3d(
+            &Cond3DSpec::from_json_str(v1_box).unwrap(),
+            &Cond3DSpec::from_json_str(v2_large).unwrap(),
+            &corner_rec,
+            Rat::from_int(5),
+            5,
+        )
+        .unwrap();
+        assert_eq!(large_diff.newly_near_cliff_count, 1);
     }
 }

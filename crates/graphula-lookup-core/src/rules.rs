@@ -906,14 +906,30 @@ impl RuleSpec2D {
         let mut hs_rules = Vec::with_capacity(self.rules.len());
         for r in &self.rules {
             let mut br_clauses = Vec::with_capacity(r.clauses.len());
+            let mut impossible = false;
             for c in &r.clauses {
+                if c.strict {
+                    return Err(LookupError(format!(
+                        "rule '{}' uses strict inequality (< or >); closed atlas2d polygons require <= or >=",
+                        r.id
+                    )));
+                }
+                if c.coeffs[0].is_zero() && c.coeffs[1].is_zero() {
+                    if Rat::ZERO > c.rhs {
+                        impossible = true;
+                        break;
+                    }
+                    continue;
+                }
                 br_clauses.push(HalfSpace2DBr {
                     a: BigRat::from_rat(c.coeffs[0]),
                     b: BigRat::from_rat(c.coeffs[1]),
                     c: BigRat::from_rat(c.rhs),
                 });
             }
-            hs_rules.push((r.verdict.clone(), br_clauses));
+            if !impossible {
+                hs_rules.push((r.verdict.clone(), br_clauses));
+            }
         }
 
         let regimes = partition_rect_by_rules(
@@ -1020,5 +1036,37 @@ mod tests {
           "rules": []
         }"#;
         assert!(RuleSpec2D::from_json_str(raw_float_json).is_err());
+    }
+
+    #[test]
+    fn compile_atlas2d_rejects_strict_and_ignores_unsatisfiable_constant_rule() {
+        let strict_csv = "\
+# graph_id=strict-bad
+# output=verdict
+# axis_x=x:0..100
+# axis_y=y:0..100
+# default=ok
+rule_id,verdict,expr
+r0,alert,x > 50
+";
+        let strict_spec = RuleSpec2D::from_csv_str(strict_csv).unwrap();
+        assert!(strict_spec.compile_atlas2d().is_err());
+
+        let unsat_csv = "\
+# graph_id=unsat-const
+# output=verdict
+# axis_x=x:0..100
+# axis_y=y:0..100
+# default=ok
+rule_id,verdict,expr
+r0,impossible,x - x <= -1
+r1,always,x - x <= 0
+";
+        let unsat_spec = RuleSpec2D::from_csv_str(unsat_csv).unwrap();
+        let atlas = unsat_spec.compile_atlas2d().unwrap();
+        let idx = atlas
+            .classify_exact(Rat::from_int(50), Rat::from_int(50))
+            .unwrap();
+        assert_eq!(atlas.regimes[idx].verdict, "always");
     }
 }

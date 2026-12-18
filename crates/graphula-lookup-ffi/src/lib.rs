@@ -864,7 +864,9 @@ pub unsafe extern "C" fn gl_cond3d_index_new_rational_arrays(
 #[no_mangle]
 pub unsafe extern "C" fn gl_cond3d_index_free(handle: *mut GlCond3DIndex) {
     if !handle.is_null() {
-        drop(Box::from_raw(handle));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(Box::from_raw(handle));
+        }));
     }
 }
 
@@ -890,6 +892,9 @@ pub unsafe extern "C" fn gl_cond3d_index_batch_locate_knn_raw_rat(
 ) -> i32 {
     guard_i32(|| {
         let idx = cond3d_ref(handle)?;
+        if n_queries == 0 {
+            return Ok(0);
+        }
         let xn = raw_slice(x_num, n_queries, "x_num")?;
         let xd = raw_slice(x_den, n_queries, "x_den")?;
         let yn = raw_slice(y_num, n_queries, "y_num")?;
@@ -903,19 +908,35 @@ pub unsafe extern "C" fn gl_cond3d_index_batch_locate_knn_raw_rat(
             .ok_or_else(|| "n_queries * k overflow".to_string())?;
         let out_n = raw_slice_mut(out_neighbors, total_nbrs, "out_neighbors")?;
 
+        // Fail closed upfront on any invalid denominator before mutating caller output buffers.
+        for qi in 0..n_queries {
+            if xd[qi] <= 0 {
+                return Err(format!("x denominator must be > 0, got {}", xd[qi]));
+            }
+            if yd[qi] <= 0 {
+                return Err(format!("y denominator must be > 0, got {}", yd[qi]));
+            }
+            if zd[qi] <= 0 {
+                return Err(format!("z denominator must be > 0, got {}", zd[qi]));
+            }
+        }
+
+        let eff_k = k.min(idx.in_domain_count());
         KNN_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            if scratch.len() < k {
-                scratch.resize(k, (0.0, 0));
+            if scratch.len() < eff_k {
+                scratch.resize(eff_k, (0.0, 0));
             }
             for qi in 0..n_queries {
                 let qx = rat_from_i64(xn[qi], xd[qi], "x")?;
                 let qy = rat_from_i64(yn[qi], yd[qi], "y")?;
                 let qz = rat_from_i64(zn[qi], zd[qi], "z")?;
-                match idx.locate3d_knn_raw(qx, qy, qz, k, &mut scratch[..k]) {
+                match idx.locate3d_knn_raw(qx, qy, qz, eff_k, &mut scratch[..eff_k]) {
                     Some((v_idx, written)) => {
-                        out_v[qi] = i32::try_from(v_idx).unwrap_or(-2);
-                        out_c[qi] = u32::try_from(written).unwrap_or(0);
+                        out_v[qi] = i32::try_from(v_idx)
+                            .map_err(|_| "verdict index overflows i32".to_string())?;
+                        out_c[qi] = u32::try_from(written)
+                            .map_err(|_| "written count overflows u32".to_string())?;
                         let base = qi * k;
                         for (slot, &(dist_sq, rec_idx)) in scratch[..written].iter().enumerate() {
                             out_n[base + slot] = GlRawNeighbor {
@@ -1420,6 +1441,98 @@ mod tests {
             )
             .is_null());
             assert!(gl_last_error_len() > 0);
+
+            // Caller rec_idx alignment + fail-closed mid-batch non-mutation + n_queries=0 safety
+            let ax = [999i64, 20, 92];
+            let ad = [1i64, 1, 1];
+            let ay = [999i64, 20, 15];
+            let az = [999i64, 10, 20];
+            let h2 = gl_cond3d_index_new_rational_arrays(
+                v1.as_ptr(),
+                v1.len(),
+                ax.as_ptr(),
+                ad.as_ptr(),
+                ay.as_ptr(),
+                ad.as_ptr(),
+                az.as_ptr(),
+                ad.as_ptr(),
+                3,
+            );
+            assert!(!h2.is_null());
+            let qx_ok = [20i64, 92];
+            let qd_ok = [1i64, 1];
+            let qy_ok = [20i64, 15];
+            let qz_ok = [10i64, 20];
+            let mut ov = [-9i32; 2];
+            let mut oc = [99u32; 2];
+            let mut onbr = [GlRawNeighbor {
+                dist_sq: -1.0,
+                rec_idx: 777,
+                _pad: 0,
+            }; 2];
+            let rc_ok = gl_cond3d_index_batch_locate_knn_raw_rat(
+                h2,
+                qx_ok.as_ptr(),
+                qd_ok.as_ptr(),
+                qy_ok.as_ptr(),
+                qd_ok.as_ptr(),
+                qz_ok.as_ptr(),
+                qd_ok.as_ptr(),
+                2,
+                1,
+                ov.as_mut_ptr(),
+                oc.as_mut_ptr(),
+                onbr.as_mut_ptr(),
+            );
+            assert_eq!(rc_ok, 0);
+            assert_eq!(onbr[0].rec_idx, 1);
+            assert_eq!(onbr[1].rec_idx, 2);
+
+            let qd_bad = [1i64, 0];
+            let mut ov_keep = [-77i32; 2];
+            let mut oc_keep = [99u32; 2];
+            let mut onbr_keep = [GlRawNeighbor {
+                dist_sq: 0.0,
+                rec_idx: 12345,
+                _pad: 0,
+            }; 2];
+            let rc_bad = gl_cond3d_index_batch_locate_knn_raw_rat(
+                h2,
+                qx_ok.as_ptr(),
+                qd_bad.as_ptr(),
+                qy_ok.as_ptr(),
+                qd_ok.as_ptr(),
+                qz_ok.as_ptr(),
+                qd_ok.as_ptr(),
+                2,
+                1,
+                ov_keep.as_mut_ptr(),
+                oc_keep.as_mut_ptr(),
+                onbr_keep.as_mut_ptr(),
+            );
+            assert_eq!(rc_bad, -2);
+            assert_eq!(ov_keep, [-77, -77]);
+            assert_eq!(oc_keep, [99, 99]);
+            assert_eq!(onbr_keep[0].rec_idx, 12345);
+
+            assert_eq!(
+                gl_cond3d_index_batch_locate_knn_raw_rat(
+                    h2,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    5_000_000,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                0
+            );
+            gl_cond3d_index_free(h2);
         }
     }
 }

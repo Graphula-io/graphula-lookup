@@ -761,12 +761,19 @@ impl Rat {
         Self { num: v, den: 1 }
     }
 
+    #[inline]
     pub fn new(num: i128, den: i128) -> Result<Self, LookupError> {
         if den == 0 {
             return Err(LookupError("division by zero in rational".to_string()));
         }
         if num == 0 {
             return Ok(Self::ZERO);
+        }
+        if den == 1 {
+            if num == i128::MIN {
+                return Err(LookupError("rational numerator overflows i128".to_string()));
+            }
+            return Ok(Self { num, den: 1 });
         }
         let sign = if (num < 0) ^ (den < 0) { -1i128 } else { 1i128 };
         let an = num.unsigned_abs();
@@ -828,7 +835,7 @@ impl Rat {
         let v = s
             .parse::<i128>()
             .map_err(|_| LookupError(format!("invalid integer rational '{}'", s)))?;
-        Ok(Self::from_int(v))
+        Self::new(v, 1)
     }
 
     pub fn is_zero(&self) -> bool {
@@ -846,12 +853,21 @@ impl Rat {
         })
     }
 
+    #[inline]
     pub fn checked_add(self, rhs: Self) -> Result<Self, LookupError> {
         if self.num == 0 {
             return Ok(rhs);
         }
         if rhs.num == 0 {
             return Ok(self);
+        }
+        if self.den == 1 && rhs.den == 1 {
+            let num = self
+                .num
+                .checked_add(rhs.num)
+                .filter(|&v| v != i128::MIN)
+                .ok_or_else(|| LookupError("rational add overflow".to_string()))?;
+            return Ok(Self { num, den: 1 });
         }
         let g = gcd_u128(self.den as u128, rhs.den as u128) as i128;
         let a_den = self.den / g;
@@ -878,9 +894,18 @@ impl Rat {
         self.checked_add(rhs.checked_neg()?)
     }
 
+    #[inline]
     pub fn checked_mul(self, rhs: Self) -> Result<Self, LookupError> {
         if self.num == 0 || rhs.num == 0 {
             return Ok(Self::ZERO);
+        }
+        if self.den == 1 && rhs.den == 1 {
+            let num = self
+                .num
+                .checked_mul(rhs.num)
+                .filter(|&v| v != i128::MIN)
+                .ok_or_else(|| LookupError("rational mul overflow".to_string()))?;
+            return Ok(Self { num, den: 1 });
         }
         let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den as u128) as i128;
         let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den as u128) as i128;

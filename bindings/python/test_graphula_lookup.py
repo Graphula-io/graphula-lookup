@@ -282,6 +282,8 @@ class TestGraphulaLookupPython(unittest.TestCase):
             self.assertEqual(int(nbr_buf[0].rec_idx), 0)
             self.assertGreaterEqual(int(verdict_buf[0]), 0)
             self.assertNotEqual(int(verdict_buf[0]), int(verdict_buf[1]))
+            with self.assertRaises(OverflowError):
+                idx3.batch_locate_knn_raw_rat([2**63], [1], [1], [1], [1], [1], k=1)
 
 
 
