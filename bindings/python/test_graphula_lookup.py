@@ -315,6 +315,60 @@ class TestGraphulaLookupPython(unittest.TestCase):
                 v1.read_bytes(), v2.read_bytes(), [2**63], [1], [1], [1], [1], [1], eps="5", limit=5
             )
 
+    def test_m7_box_queries_and_live_policy_updates(self) -> None:
+        fixtures = ROOT / "fixtures"
+        a1 = fixtures / "tiered-slo-atlas2d.json"
+        a2 = fixtures / "tiered-slo-v2-atlas2d.json"
+        r2 = fixtures / "sample-records.jsonl"
+        s1 = fixtures / "fleet-3d-policy.json"
+        s2 = fixtures / "fleet-3d-v2-policy.json"
+        r3 = fixtures / "fleet-3d-records.jsonl"
+
+        b2 = self.client.box_query(a1, 5, 15, 5, 15)
+        self.assertTrue(b2["invariant"])
+        self.assertFalse(b2["escalate"])
+        self.assertEqual(b2["verdict"], "healthy")
+
+        b3 = self.client.cond3d_box(s1, 80, 90, 10, 20, 10, 20)
+        self.assertFalse(b3["invariant"])
+        self.assertTrue(b3["escalate"])
+
+        with self.client.open_session(a1, records=r2) as sess:
+            sb = sess.box_query(85, 95, 5, 15)
+            self.assertFalse(sb["invariant"])
+            up2 = sess.update_atlas(a2)
+            self.assertEqual(up2["kind"], "policy_update")
+            self.assertEqual(up2["new_graph_id"], "tiered-slo-policy-v2")
+
+        with NativeRegimeIndex.from_files(a1, r2) as nidx2:
+            self.assertTrue(nidx2.box_query(5, 15, 5, 15)["invariant"])
+            with self.assertRaises(RuntimeError):
+                nidx2.update_atlas(b"{bad")
+            up2_n = nidx2.update_atlas(a2.read_bytes())
+            self.assertEqual(up2_n["kind"], "policy_update")
+            self.assertEqual(nidx2.stats()["graph_id"], "tiered-slo-policy-v2")
+
+        from fractions import Fraction as _Frac
+        import json as _json
+        rec_rows = [_json.loads(line) for line in r3.read_text(encoding="utf-8").splitlines() if line.strip()]
+        fx = [_Frac(str(r.get("error_rate", r.get("x")))) for r in rec_rows]
+        fy = [_Frac(str(r.get("latency", r.get("y")))) for r in rec_rows]
+        fz = [_Frac(str(r.get("queue_depth", r.get("z")))) for r in rec_rows]
+        with NativeCond3DIndex.from_rational_arrays(
+            s1.read_bytes(),
+            [f.numerator for f in fx],
+            [f.denominator for f in fx],
+            [f.numerator for f in fy],
+            [f.denominator for f in fy],
+            [f.numerator for f in fz],
+            [f.denominator for f in fz],
+        ) as nidx3:
+            self.assertTrue(nidx3.box_query(10, 20, 10, 20, 5, 15)["invariant"])
+            with self.assertRaises(RuntimeError):
+                nidx3.update_spec(b"{}")
+            up3_n = nidx3.update_spec(s2.read_bytes())
+            self.assertEqual(up3_n["kind"], "cond3d_policy_update")
+            self.assertEqual(up3_n["records_flipped"], 5)
 
 
 if __name__ == "__main__":

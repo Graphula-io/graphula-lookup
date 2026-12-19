@@ -172,6 +172,32 @@ char *gl_index_counterfactual_json(
 /** Full JSON index statistics report (free with gl_string_free). */
 char *gl_index_stats_json(const GlIndex *handle);
 
+/**
+ * Incrementally update a live 2D GlIndex to a new graphula/v1 atlas JSON payload.
+ * Leaves the existing index untouched on error. Free return with gl_string_free.
+ */
+char *gl_index_update_atlas_json(
+    GlIndex *handle,
+    const uint8_t *atlas_ptr,
+    size_t atlas_len
+);
+
+/**
+ * Exact 2D box-through-cliff uncertainty query over [x_min, x_max] x [y_min, y_max].
+ * Free return with gl_string_free.
+ */
+char *gl_index_box_query_json(
+    const GlIndex *handle,
+    const uint8_t *x_min_ptr,
+    size_t x_min_len,
+    const uint8_t *x_max_ptr,
+    size_t x_max_len,
+    const uint8_t *y_min_ptr,
+    size_t y_min_len,
+    const uint8_t *y_max_ptr,
+    size_t y_max_len
+);
+
 /** Full JSON policy blast-radius diff comparing old vs new compiled atlases. */
 char *gl_diff_atlases_json(
     const uint8_t *old_atlas_ptr,
@@ -299,6 +325,36 @@ char *gl_cond3d_index_counterfactual_json(
     const uint8_t *target_ptr,
     size_t target_len,
     size_t k
+);
+
+/**
+ * Incrementally update a live GlCond3DIndex to a new cond3d/v1 JSON spec payload.
+ * Leaves the existing index untouched on error. Free return with gl_string_free.
+ */
+char *gl_cond3d_index_update_spec_json(
+    GlCond3DIndex *handle,
+    const uint8_t *spec_ptr,
+    size_t spec_len
+);
+
+/**
+ * Exact 3D box-through-cliff uncertainty query over [x_min, x_max] x [y_min, y_max] x [z_min, z_max].
+ * Free return with gl_string_free.
+ */
+char *gl_cond3d_index_box_query_json(
+    const GlCond3DIndex *handle,
+    const uint8_t *x_min_ptr,
+    size_t x_min_len,
+    const uint8_t *x_max_ptr,
+    size_t x_max_len,
+    const uint8_t *y_min_ptr,
+    size_t y_min_len,
+    const uint8_t *y_max_ptr,
+    size_t y_max_len,
+    const uint8_t *z_min_ptr,
+    size_t z_min_len,
+    const uint8_t *z_max_ptr,
+    size_t z_max_len
 );
 
 /** Zero-allocation batch conditional 3D exact classification + 3D CSR k-NN. */

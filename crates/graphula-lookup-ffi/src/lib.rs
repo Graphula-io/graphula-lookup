@@ -121,6 +121,13 @@ unsafe fn index_ref<'a>(handle: *const GlIndex) -> Result<&'a RegimeIndex, Strin
     Ok(&(*handle).inner)
 }
 
+unsafe fn index_mut<'a>(handle: *mut GlIndex) -> Result<&'a mut RegimeIndex, String> {
+    if handle.is_null() {
+        return Err("GlIndex handle is null".to_string());
+    }
+    Ok(&mut (*handle).inner)
+}
+
 #[repr(C)]
 pub struct GlCond3DIndex {
     inner: Cond3DIndex,
@@ -131,6 +138,13 @@ unsafe fn cond3d_ref<'a>(handle: *const GlCond3DIndex) -> Result<&'a Cond3DIndex
         return Err("GlCond3DIndex handle is null".to_string());
     }
     Ok(&(*handle).inner)
+}
+
+unsafe fn cond3d_mut<'a>(handle: *mut GlCond3DIndex) -> Result<&'a mut Cond3DIndex, String> {
+    if handle.is_null() {
+        return Err("GlCond3DIndex handle is null".to_string());
+    }
+    Ok(&mut (*handle).inner)
 }
 
 fn rat_from_i64(num: i64, den: i64, name: &str) -> Result<Rat, String> {
@@ -582,6 +596,64 @@ pub unsafe extern "C" fn gl_index_stats_json(handle: *const GlIndex) -> *mut c_c
     })
 }
 
+/// Incrementally update a live 2D `GlIndex` to a new `graphula/v1` atlas JSON payload.
+/// On error the existing index remains unchanged. Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be valid or null; non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_update_atlas_json(
+    handle: *mut GlIndex,
+    atlas_ptr: *const u8,
+    atlas_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_mut(handle)?;
+        if atlas_len == 0 {
+            return Err("atlas payload must be non-empty".to_string());
+        }
+        let atlas_str = utf8_from_raw(atlas_ptr, atlas_len, "atlas")?;
+        let new_atlas = Atlas2D::from_json_str(atlas_str).map_err(|e| e.to_string())?;
+        let rep = idx.update_atlas(new_atlas).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Exact 2D box-through-cliff uncertainty query on a live `GlIndex`.
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be valid or null; non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn gl_index_box_query_json(
+    handle: *const GlIndex,
+    x_min_ptr: *const u8,
+    x_min_len: usize,
+    x_max_ptr: *const u8,
+    x_max_len: usize,
+    y_min_ptr: *const u8,
+    y_min_len: usize,
+    y_max_ptr: *const u8,
+    y_max_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        let x_lo =
+            Rat::parse(utf8_from_raw(x_min_ptr, x_min_len, "x_min")?).map_err(|e| e.to_string())?;
+        let x_hi =
+            Rat::parse(utf8_from_raw(x_max_ptr, x_max_len, "x_max")?).map_err(|e| e.to_string())?;
+        let y_lo =
+            Rat::parse(utf8_from_raw(y_min_ptr, y_min_len, "y_min")?).map_err(|e| e.to_string())?;
+        let y_hi =
+            Rat::parse(utf8_from_raw(y_max_ptr, y_max_len, "y_max")?).map_err(|e| e.to_string())?;
+        let rep = idx
+            .box_query(x_lo, x_hi, y_lo, y_hi)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
 /// Full JSON blast-radius diff comparing two compiled atlases across JSONL records.
 /// Caller must free non-null return with `gl_string_free`.
 ///
@@ -933,6 +1005,72 @@ pub unsafe extern "C" fn gl_cond3d_index_counterfactual_json(
         let z = Rat::parse(zs).map_err(|e| e.to_string())?;
         let rep = idx
             .counterfactual3d(x, y, z, target, k)
+            .map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Incrementally update a live `GlCond3DIndex` to a new `cond3d/v1` JSON spec payload.
+/// On error the existing index remains unchanged. Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be valid or null; non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_index_update_spec_json(
+    handle: *mut GlCond3DIndex,
+    spec_ptr: *const u8,
+    spec_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = cond3d_mut(handle)?;
+        if spec_len == 0 {
+            return Err("cond3d spec payload must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let new_spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let rep = idx.update_spec(new_spec).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Exact 3D box-through-cliff uncertainty query on a live `GlCond3DIndex`.
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be valid or null; non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn gl_cond3d_index_box_query_json(
+    handle: *const GlCond3DIndex,
+    x_min_ptr: *const u8,
+    x_min_len: usize,
+    x_max_ptr: *const u8,
+    x_max_len: usize,
+    y_min_ptr: *const u8,
+    y_min_len: usize,
+    y_max_ptr: *const u8,
+    y_max_len: usize,
+    z_min_ptr: *const u8,
+    z_min_len: usize,
+    z_max_ptr: *const u8,
+    z_max_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = cond3d_ref(handle)?;
+        let x_lo =
+            Rat::parse(utf8_from_raw(x_min_ptr, x_min_len, "x_min")?).map_err(|e| e.to_string())?;
+        let x_hi =
+            Rat::parse(utf8_from_raw(x_max_ptr, x_max_len, "x_max")?).map_err(|e| e.to_string())?;
+        let y_lo =
+            Rat::parse(utf8_from_raw(y_min_ptr, y_min_len, "y_min")?).map_err(|e| e.to_string())?;
+        let y_hi =
+            Rat::parse(utf8_from_raw(y_max_ptr, y_max_len, "y_max")?).map_err(|e| e.to_string())?;
+        let z_lo =
+            Rat::parse(utf8_from_raw(z_min_ptr, z_min_len, "z_min")?).map_err(|e| e.to_string())?;
+        let z_hi =
+            Rat::parse(utf8_from_raw(z_max_ptr, z_max_len, "z_max")?).map_err(|e| e.to_string())?;
+        let rep = idx
+            .box_query3d(x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)
             .map_err(|e| e.to_string())?;
         string_to_c_char(rep.to_json().to_json_string())
     })
@@ -1825,6 +1963,98 @@ mod tests {
             ));
             assert!(cf_st.contains("\"certified_target_regime\":true"));
             gl_cond3d_index_free(h_state);
+        }
+    }
+
+    #[test]
+    fn ffi_m7_live_policy_updates_and_box_queries() {
+        let a_v1 = fixture_bytes("tiered-slo-atlas2d.json");
+        let a_v2 = fixture_bytes("tiered-slo-v2-atlas2d.json");
+        let recs2d = fixture_bytes("sample-records.jsonl");
+        let s_v1 = fixture_bytes("fleet-3d-policy.json");
+        let s_v2 = fixture_bytes("fleet-3d-v2-policy.json");
+        let recs3d = fixture_bytes("fleet-3d-records.jsonl");
+
+        unsafe {
+            // 2D live update + box query + fail-closed rollback
+            let h2 = gl_index_new(a_v1.as_ptr(), a_v1.len(), recs2d.as_ptr(), recs2d.len());
+            assert!(!h2.is_null());
+            let b2_inv = take_cstr(gl_index_box_query_json(
+                h2,
+                b"5".as_ptr(),
+                1,
+                b"15".as_ptr(),
+                2,
+                b"5".as_ptr(),
+                1,
+                b"15".as_ptr(),
+                2,
+            ));
+            assert!(b2_inv.contains("\"invariant\":true"));
+            assert!(b2_inv.contains("\"escalate\":false"));
+
+            let b2_strad = take_cstr(gl_index_box_query_json(
+                h2,
+                b"85".as_ptr(),
+                2,
+                b"95".as_ptr(),
+                2,
+                b"5".as_ptr(),
+                1,
+                b"15".as_ptr(),
+                2,
+            ));
+            assert!(b2_strad.contains("\"invariant\":false"));
+            assert!(b2_strad.contains("\"escalate\":true"));
+
+            assert!(gl_index_update_atlas_json(h2, b"bad json".as_ptr(), 8).is_null());
+            assert!(gl_last_error_len() > 0);
+            let up2 = take_cstr(gl_index_update_atlas_json(h2, a_v2.as_ptr(), a_v2.len()));
+            assert!(up2.contains("\"kind\":\"policy_update\""));
+            let st2 = take_cstr(gl_index_stats_json(h2));
+            assert!(st2.contains("tiered-slo-policy-v2"));
+            gl_index_free(h2);
+
+            // 3D live update + box query + fail-closed rollback
+            let h3 = gl_cond3d_index_new(s_v1.as_ptr(), s_v1.len(), recs3d.as_ptr(), recs3d.len());
+            assert!(!h3.is_null());
+            let b3_inv = take_cstr(gl_cond3d_index_box_query_json(
+                h3,
+                b"10".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"5".as_ptr(),
+                1,
+                b"15".as_ptr(),
+                2,
+            ));
+            assert!(b3_inv.contains("\"invariant\":true"));
+
+            assert!(gl_cond3d_index_update_spec_json(h3, b"{}".as_ptr(), 2).is_null());
+            assert!(gl_last_error_len() > 0);
+            let up3 = take_cstr(gl_cond3d_index_update_spec_json(
+                h3,
+                s_v2.as_ptr(),
+                s_v2.len(),
+            ));
+            assert!(up3.contains("\"kind\":\"cond3d_policy_update\""));
+            let loc3 = take_cstr(gl_cond3d_index_locate_json(
+                h3,
+                b"20".as_ptr(),
+                2,
+                b"20".as_ptr(),
+                2,
+                b"10".as_ptr(),
+                2,
+                3,
+            ));
+            assert!(loc3.contains("fleet-3d-slo-v2"));
+            gl_cond3d_index_free(h3);
         }
     }
 }

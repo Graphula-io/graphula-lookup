@@ -23,14 +23,16 @@ fn usage() {
            graphula-lookup compile-atlas --graph <graph.json> --axis-x <name> --min-x <q> --max-x <q> --axis-y <name> --min-y <q> --max-y <q> --output <node> [--param k=v]... [--graphula-bin <bin>] --out <atlas.json>\n\
            graphula-lookup compile-rules --rules <rules.json|rules.csv> [--out <atlas.json>] [--json]\n\
            graphula-lookup cond3d-slice --spec <cond3d.json> (--z <q> | --x <q> | --y <q>) [--out-atlas <atlas.json>] [--json]\n\
-           graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--json]\n\
+           graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup cond3d-partial --spec <cond3d.json> [--x <q>] [--y <q>] [--z <q>] [--json]\n\
+           graphula-lookup cond3d-box --spec <cond3d.json> ((--x-min <q> --x-max <q> --y-min <q> --y-max <q> --z-min <q> --z-max <q>) | (--x <q> --dx <q> --y <q> --dy <q> --z <q> --dz <q>)) [--json]\n\
            graphula-lookup cond3d-diff --old-spec <v1.json> --new-spec <v2.json> --records <records3d.jsonl> [--eps <q>] [--limit N] [--json]\n\
            graphula-lookup cond3d-counterfactual --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> --target <verdict> [--k N] [--json]\n\
            graphula-lookup cond3d-bench --spec <cond3d.json> [--n-records N] [--n-queries Q] [--json]\n\
            graphula-lookup export-cond3d-html --spec <cond3d.json> [--records <records3d.jsonl>] [--steps N] --out <cond3d.html>\n\
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
+           graphula-lookup box-query --atlas <atlas.json> ((--x-min <q> --x-max <q> --y-min <q> --y-max <q>) | (--x <q> --dx <q> --y <q> --dy <q>)) [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
            graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
@@ -691,6 +693,25 @@ fn handle_serve_line(
                 .map_err(|e| e.to_string())
         }
         "stats" => Ok(idx.stats().to_json()),
+        "box_query" => {
+            let (x0, x1) = parse_json_axis_interval(obj, "x")?;
+            let (y0, y1) = parse_json_axis_interval(obj, "y")?;
+            idx.box_query(x0, x1, y0, y1)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "update_atlas" => {
+            let next_atlas_path = obj
+                .get("atlas")
+                .ok_or("update_atlas missing 'atlas'")?
+                .as_str()
+                .map_err(|e| format!("update_atlas 'atlas': {}", e))?
+                .to_string();
+            let new_atlas = load_atlas(&next_atlas_path)?;
+            let rep = idx.update_atlas(new_atlas).map_err(|e| e.to_string())?;
+            *atlas_path = next_atlas_path;
+            Ok(rep.to_json())
+        }
         "reload" => {
             let next_atlas = match obj.get("atlas") {
                 None | Some(JsonValue::Null) => atlas_path.clone(),
@@ -1248,6 +1269,199 @@ fn cmd_cond3d_slice(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_json_axis_interval(
+    obj: &BTreeMap<String, JsonValue>,
+    axis: &str,
+) -> Result<(Rat, Rat), String> {
+    let min_k = format!("{}_min", axis);
+    let max_k = format!("{}_max", axis);
+    let dk = format!("d{}", axis);
+    let lo_v = obj.get(&min_k).filter(|v| !matches!(v, JsonValue::Null));
+    let hi_v = obj.get(&max_k).filter(|v| !matches!(v, JsonValue::Null));
+    let c_v = obj.get(axis).filter(|v| !matches!(v, JsonValue::Null));
+    let d_v = obj.get(&dk).filter(|v| !matches!(v, JsonValue::Null));
+    match (lo_v, hi_v, c_v, d_v) {
+        (Some(lv), Some(hv), None, None) => {
+            let lo = lv.as_exact_rat().map_err(|e| format!("{}: {}", min_k, e))?;
+            let hi = hv.as_exact_rat().map_err(|e| format!("{}: {}", max_k, e))?;
+            if lo > hi {
+                return Err(format!("{} must be <= {}", min_k, max_k));
+            }
+            Ok((lo, hi))
+        }
+        (None, None, Some(cv), Some(dv)) => {
+            let c = cv.as_exact_rat().map_err(|e| format!("{}: {}", axis, e))?;
+            let d = dv.as_exact_rat().map_err(|e| format!("{}: {}", dk, e))?;
+            if d < Rat::ZERO {
+                return Err(format!("{} must be >= 0", dk));
+            }
+            let lo = c.checked_sub(d).map_err(|e| e.to_string())?;
+            let hi = c.checked_add(d).map_err(|e| e.to_string())?;
+            Ok((lo, hi))
+        }
+        _ => Err(format!(
+            "axis '{}' requires either ({}, {}) or ({}, {}) without mixing forms",
+            axis, min_k, max_k, axis, dk
+        )),
+    }
+}
+
+fn resolve_cli_axis_interval(
+    axis: &str,
+    lo_s: Option<String>,
+    hi_s: Option<String>,
+    c_s: Option<String>,
+    d_s: Option<String>,
+) -> Result<(Rat, Rat), String> {
+    match (lo_s, hi_s, c_s, d_s) {
+        (Some(ls), Some(hs), None, None) => {
+            let lo = Rat::parse(&ls).map_err(|e| e.to_string())?;
+            let hi = Rat::parse(&hs).map_err(|e| e.to_string())?;
+            if lo > hi {
+                return Err(format!("--{}-min must be <= --{}-max", axis, axis));
+            }
+            Ok((lo, hi))
+        }
+        (None, None, Some(cs), Some(ds)) => {
+            let c = Rat::parse(&cs).map_err(|e| e.to_string())?;
+            let d = Rat::parse(&ds).map_err(|e| e.to_string())?;
+            if d < Rat::ZERO {
+                return Err(format!("--d{} must be >= 0", axis));
+            }
+            let lo = c.checked_sub(d).map_err(|e| e.to_string())?;
+            let hi = c.checked_add(d).map_err(|e| e.to_string())?;
+            Ok((lo, hi))
+        }
+        _ => Err(format!(
+            "axis '{}' requires either (--{}-min, --{}-max) or (--{}, --d{}) without mixing forms",
+            axis, axis, axis, axis, axis
+        )),
+    }
+}
+
+fn cmd_box_query(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut x_min: Option<String> = None;
+    let mut x_max: Option<String> = None;
+    let mut y_min: Option<String> = None;
+    let mut y_max: Option<String> = None;
+    let mut x_c: Option<String> = None;
+    let mut dx: Option<String> = None;
+    let mut y_c: Option<String> = None;
+    let mut dy: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--x-min" => x_min = Some(next_arg(args, &mut i, "--x-min")?.to_string()),
+            "--x-max" => x_max = Some(next_arg(args, &mut i, "--x-max")?.to_string()),
+            "--y-min" => y_min = Some(next_arg(args, &mut i, "--y-min")?.to_string()),
+            "--y-max" => y_max = Some(next_arg(args, &mut i, "--y-max")?.to_string()),
+            "--x" => x_c = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--dx" => dx = Some(next_arg(args, &mut i, "--dx")?.to_string()),
+            "--y" => y_c = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--dy" => dy = Some(next_arg(args, &mut i, "--dy")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let ap = atlas_path.ok_or("box-query requires --atlas")?;
+    let (x0, x1) = resolve_cli_axis_interval("x", x_min, x_max, x_c, dx)?;
+    let (y0, y1) = resolve_cli_axis_interval("y", y_min, y_max, y_c, dy)?;
+    let atlas = load_atlas(&ap)?;
+    let rep = atlas.box_query(x0, x1, y0, y1).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "box-query ({}) x=[{},{}] y=[{},{}] -> status={} invariant={} escalate={} entropy={:.4} reachable={:?}",
+            rep.graph_id,
+            rep.x_min,
+            rep.x_max,
+            rep.y_min,
+            rep.y_max,
+            rep.status,
+            rep.invariant,
+            rep.escalate,
+            rep.box_entropy_bits,
+            rep.reachable_verdicts
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cond3d_box(args: &[String]) -> Result<(), String> {
+    let mut spec_path: Option<String> = None;
+    let mut x_min: Option<String> = None;
+    let mut x_max: Option<String> = None;
+    let mut y_min: Option<String> = None;
+    let mut y_max: Option<String> = None;
+    let mut z_min: Option<String> = None;
+    let mut z_max: Option<String> = None;
+    let mut x_c: Option<String> = None;
+    let mut dx: Option<String> = None;
+    let mut y_c: Option<String> = None;
+    let mut dy: Option<String> = None;
+    let mut z_c: Option<String> = None;
+    let mut dz: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--x-min" => x_min = Some(next_arg(args, &mut i, "--x-min")?.to_string()),
+            "--x-max" => x_max = Some(next_arg(args, &mut i, "--x-max")?.to_string()),
+            "--y-min" => y_min = Some(next_arg(args, &mut i, "--y-min")?.to_string()),
+            "--y-max" => y_max = Some(next_arg(args, &mut i, "--y-max")?.to_string()),
+            "--z-min" => z_min = Some(next_arg(args, &mut i, "--z-min")?.to_string()),
+            "--z-max" => z_max = Some(next_arg(args, &mut i, "--z-max")?.to_string()),
+            "--x" => x_c = Some(next_arg(args, &mut i, "--x")?.to_string()),
+            "--dx" => dx = Some(next_arg(args, &mut i, "--dx")?.to_string()),
+            "--y" => y_c = Some(next_arg(args, &mut i, "--y")?.to_string()),
+            "--dy" => dy = Some(next_arg(args, &mut i, "--dy")?.to_string()),
+            "--z" => z_c = Some(next_arg(args, &mut i, "--z")?.to_string()),
+            "--dz" => dz = Some(next_arg(args, &mut i, "--dz")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = spec_path.ok_or("cond3d-box requires --spec")?;
+    let (x0, x1) = resolve_cli_axis_interval("x", x_min, x_max, x_c, dx)?;
+    let (y0, y1) = resolve_cli_axis_interval("y", y_min, y_max, y_c, dy)?;
+    let (z0, z1) = resolve_cli_axis_interval("z", z_min, z_max, z_c, dz)?;
+    let spec = load_cond3d_spec(&sp)?;
+    let rep = spec
+        .box_query3d(x0, x1, y0, y1, z0, z1)
+        .map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "cond3d-box ({}) x=[{},{}] y=[{},{}] z=[{},{}] -> status={} invariant={} escalate={} entropy={:.4} reachable={:?}",
+            rep.graph_id,
+            rep.x_min,
+            rep.x_max,
+            rep.y_min,
+            rep.y_max,
+            rep.z_min,
+            rep.z_max,
+            rep.status,
+            rep.invariant,
+            rep.escalate,
+            rep.box_entropy_bits,
+            rep.reachable_verdicts
+        );
+    }
+    Ok(())
+}
+
 fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
     let mut spec_path: Option<String> = None;
     let mut records_path: Option<String> = None;
@@ -1255,6 +1469,7 @@ fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
     let mut y_str: Option<String> = None;
     let mut z_str: Option<String> = None;
     let mut k: usize = 5;
+    let mut tag: Option<String> = None;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1271,6 +1486,7 @@ fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --k '{}'", raw))?;
             }
+            "--tag" => tag = Some(next_arg(args, &mut i, "--tag")?.to_string()),
             "--json" => as_json = true,
             other => return Err(format!("unknown flag '{}'", other)),
         }
@@ -1291,7 +1507,9 @@ fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
     let x = Rat::parse(&x_str.ok_or("cond3d-locate requires --x")?).map_err(|e| e.to_string())?;
     let y = Rat::parse(&y_str.ok_or("cond3d-locate requires --y")?).map_err(|e| e.to_string())?;
     let z = Rat::parse(&z_str.ok_or("cond3d-locate requires --z")?).map_err(|e| e.to_string())?;
-    let rep = idx.locate3d(x, y, z, k).map_err(|e| e.to_string())?;
+    let rep = idx
+        .locate3d_filtered(x, y, z, k, tag.as_deref())
+        .map_err(|e| e.to_string())?;
 
     if as_json {
         println!("{}", rep.to_json().to_json_string());
@@ -1621,9 +1839,38 @@ fn handle_cond3d_serve_line(
                 .map(|v| json_as_usize(v, "k"))
                 .transpose()?
                 .unwrap_or(5);
-            idx.locate3d(x, y, z, k)
+            let tag = obj
+                .get("tag")
+                .and_then(|v| match v {
+                    JsonValue::Null => None,
+                    other => Some(other.as_str()),
+                })
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            idx.locate3d_filtered(x, y, z, k, tag)
                 .map(|r| r.to_json())
                 .map_err(|e| e.to_string())
+        }
+        "cond3d_box" => {
+            let (x0, x1) = parse_json_axis_interval(obj, "x")?;
+            let (y0, y1) = parse_json_axis_interval(obj, "y")?;
+            let (z0, z1) = parse_json_axis_interval(obj, "z")?;
+            idx.box_query3d(x0, x1, y0, y1, z0, z1)
+                .map(|r| r.to_json())
+                .map_err(|e| e.to_string())
+        }
+        "update_spec" => {
+            let next_spec_path = obj
+                .get("cond3d")
+                .or_else(|| obj.get("spec"))
+                .ok_or("update_spec missing 'cond3d'/'spec'")?
+                .as_str()
+                .map_err(|e| format!("update_spec 'spec': {}", e))?
+                .to_string();
+            let new_spec = load_cond3d_spec(&next_spec_path)?;
+            let rep = idx.update_spec(new_spec).map_err(|e| e.to_string())?;
+            *spec_path = next_spec_path;
+            Ok(rep.to_json())
         }
         "cond3d_partial" => {
             let parse_opt = |k: &str| -> Result<Option<Rat>, String> {
@@ -1914,11 +2161,13 @@ fn main() {
         "cond3d-slice" => cmd_cond3d_slice(&args[2..]),
         "cond3d-locate" => cmd_cond3d_locate(&args[2..]),
         "cond3d-partial" => cmd_cond3d_partial(&args[2..]),
+        "cond3d-box" => cmd_cond3d_box(&args[2..]),
         "cond3d-diff" => cmd_cond3d_diff(&args[2..]),
         "cond3d-counterfactual" => cmd_cond3d_counterfactual(&args[2..]),
         "cond3d-bench" => cmd_cond3d_bench(&args[2..]),
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
+        "box-query" => cmd_box_query(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
         "diff-atlas" => cmd_diff_atlas(&args[2..]),

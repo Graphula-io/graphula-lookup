@@ -370,3 +370,64 @@ func TestM4Cond3DDiffCounterfactualAndBench(t *testing.T) {
 		t.Fatalf("unexpected Cond3DBench report: %+v", bench)
 	}
 }
+
+func TestM7BoxQueriesAndLivePolicyUpdates(t *testing.T) {
+	c := NewClient("")
+	a1 := fixturePath("tiered-slo-atlas2d.json")
+	a2 := fixturePath("tiered-slo-v2-atlas2d.json")
+	r2 := fixturePath("sample-records.jsonl")
+
+	bq, err := c.BoxQuery(a1, "5", "15", "5", "15")
+	if err != nil {
+		t.Fatalf("BoxQuery failed: %v", err)
+	}
+	if !bq.Invariant || bq.Escalate || bq.Verdict == nil || *bq.Verdict != "healthy" {
+		t.Fatalf("expected invariant healthy box, got %+v", bq)
+	}
+
+	bqStrad, err := c.BoxQuery(a1, "85", "95", "5", "15")
+	if err != nil || bqStrad.Invariant || !bqStrad.Escalate || len(bqStrad.CrossedCliffs) == 0 {
+		t.Fatalf("expected cliff-straddling 2D box, got rep=%+v err=%v", bqStrad, err)
+	}
+
+	sess, err := c.OpenSession(a1, r2)
+	if err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	sbq, err := sess.BoxQuery("5", "15", "5", "15")
+	if err != nil || !sbq.Invariant {
+		t.Fatalf("Session.BoxQuery failed: rep=%+v err=%v", sbq, err)
+	}
+	up2, err := sess.UpdateAtlas(a2)
+	if err != nil || up2.Kind != "policy_update" || up2.NewGraphID != "tiered-slo-policy-v2" {
+		t.Fatalf("Session.UpdateAtlas failed: rep=%+v err=%v", up2, err)
+	}
+
+	s1 := fixturePath("fleet-3d-policy.json")
+	s2 := fixturePath("fleet-3d-v2-policy.json")
+	r3 := fixturePath("fleet-3d-records.jsonl")
+
+	b3, err := c.Cond3DBox(s1, "10", "20", "10", "20", "5", "15")
+	if err != nil || !b3.Invariant || b3.Escalate {
+		t.Fatalf("Cond3DBox invariant failed: rep=%+v err=%v", b3, err)
+	}
+
+	sess3, err := c.OpenCond3DSession(s1, r3)
+	if err != nil {
+		t.Fatalf("OpenCond3DSession failed: %v", err)
+	}
+	defer func() { _ = sess3.Close() }()
+	loc3, err := sess3.Locate("20", "20", "10", 3, "")
+	if err != nil || loc3.Verdict == nil || *loc3.Verdict != "healthy" || loc3.CliffViolations != 0 {
+		t.Fatalf("Cond3DSession.Locate failed: rep=%+v err=%v", loc3, err)
+	}
+	sb3, err := sess3.BoxQuery("80", "90", "10", "20", "10", "20")
+	if err != nil || sb3.Invariant || !sb3.Escalate {
+		t.Fatalf("Cond3DSession.BoxQuery straddling failed: rep=%+v err=%v", sb3, err)
+	}
+	up3, err := sess3.UpdateSpec(s2)
+	if err != nil || up3.Kind != "cond3d_policy_update" || up3.RecordsFlipped != 5 {
+		t.Fatalf("Cond3DSession.UpdateSpec failed: rep=%+v err=%v", up3, err)
+	}
+}

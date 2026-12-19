@@ -209,6 +209,91 @@ type ReloadReport struct {
 	Stats  StatsReport `json:"stats"`
 }
 
+type BoxCliffHit struct {
+	CliffEdgeIndex int    `json:"cliff_edge_index"`
+	LeftVerdict    string `json:"left_verdict"`
+	RightVerdict   string `json:"right_verdict"`
+}
+
+type BoxQueryReport struct {
+	Schema                 string             `json:"schema"`
+	Kind                   string             `json:"kind"`
+	GraphID                string             `json:"graph_id"`
+	Status                 string             `json:"status"`
+	Invariant              bool               `json:"invariant"`
+	Escalate               bool               `json:"escalate"`
+	FastPathLocked         bool               `json:"fast_path_locked"`
+	PartiallyOutsideDomain bool               `json:"partially_outside_domain"`
+	XMin                   string             `json:"x_min"`
+	XMax                   string             `json:"x_max"`
+	YMin                   string             `json:"y_min"`
+	YMax                   string             `json:"y_max"`
+	Verdict                *string            `json:"verdict"`
+	CenterVerdict          *string            `json:"center_verdict"`
+	ReachableVerdicts      []string           `json:"reachable_verdicts"`
+	VerdictShares          map[string]float64 `json:"verdict_shares"`
+	BoxEntropyBits         float64            `json:"box_entropy_bits"`
+	CenterCliffDist        *float64           `json:"center_cliff_dist"`
+	CrossedCliffs          []BoxCliffHit      `json:"crossed_cliffs"`
+}
+
+type Cond3DBoxReport struct {
+	Schema                 string             `json:"schema"`
+	Kind                   string             `json:"kind"`
+	GraphID                string             `json:"graph_id"`
+	Status                 string             `json:"status"`
+	Invariant              bool               `json:"invariant"`
+	Escalate               bool               `json:"escalate"`
+	FastPathLocked         bool               `json:"fast_path_locked"`
+	PartiallyOutsideDomain bool               `json:"partially_outside_domain"`
+	XMin                   string             `json:"x_min"`
+	XMax                   string             `json:"x_max"`
+	YMin                   string             `json:"y_min"`
+	YMax                   string             `json:"y_max"`
+	ZMin                   string             `json:"z_min"`
+	ZMax                   string             `json:"z_max"`
+	Verdict                *string            `json:"verdict"`
+	CenterVerdict          *string            `json:"center_verdict"`
+	ReachableVerdicts      []string           `json:"reachable_verdicts"`
+	VerdictShares          map[string]float64 `json:"verdict_shares"`
+	BoxEntropyBits         float64            `json:"box_entropy_bits"`
+	CrossingRules          []string           `json:"crossing_rules"`
+}
+
+type PolicyUpdateReport struct {
+	Schema               string  `json:"schema"`
+	Kind                 string  `json:"kind"`
+	OldGraphID           string  `json:"old_graph_id"`
+	NewGraphID           string  `json:"new_graph_id"`
+	NRecords             int     `json:"n_records"`
+	CellsTotal           int     `json:"cells_total"`
+	CellsSkippedLocked   int     `json:"cells_skipped_locked"`
+	RecordsSkippedLocked int     `json:"records_skipped_locked"`
+	RecordsReclassified  int     `json:"records_reclassified"`
+	RecordsFlipped       int     `json:"records_flipped"`
+	BucketsTotal         int     `json:"buckets_total"`
+	BucketsReused        int     `json:"buckets_reused"`
+	BucketsRebuilt       int     `json:"buckets_rebuilt"`
+	ElapsedUs            float64 `json:"elapsed_us"`
+}
+
+type Cond3DPolicyUpdateReport struct {
+	Schema               string  `json:"schema"`
+	Kind                 string  `json:"kind"`
+	OldGraphID           string  `json:"old_graph_id"`
+	NewGraphID           string  `json:"new_graph_id"`
+	NRecords             int     `json:"n_records"`
+	CellsTotal           int     `json:"cells_total"`
+	CellsSkippedLocked   int     `json:"cells_skipped_locked"`
+	RecordsSkippedLocked int     `json:"records_skipped_locked"`
+	RecordsReclassified  int     `json:"records_reclassified"`
+	RecordsFlipped       int     `json:"records_flipped"`
+	BucketsTotal         int     `json:"buckets_total"`
+	BucketsReused        int     `json:"buckets_reused"`
+	BucketsRebuilt       int     `json:"buckets_rebuilt"`
+	ElapsedUs            float64 `json:"elapsed_us"`
+}
+
 type FlippedRecord struct {
 	ID           string   `json:"id"`
 	X            string   `json:"x"`
@@ -670,11 +755,36 @@ func (c *Client) Cond3DSlice(specPath, axisFlag, val, outAtlas string) (*Cond3DS
 }
 
 func (c *Client) Cond3DLocate(specPath, recordsPath, x, y, z string, k int) (*Cond3DLocateReport, error) {
+	return c.Cond3DLocateWithTag(specPath, recordsPath, x, y, z, k, "")
+}
+
+func (c *Client) Cond3DLocateWithTag(specPath, recordsPath, x, y, z string, k int, tag string) (*Cond3DLocateReport, error) {
 	args := []string{"cond3d-locate", "--spec", specPath, "--x", x, "--y", y, "--z", z, "--k", fmt.Sprintf("%d", k), "--json"}
 	if recordsPath != "" {
 		args = append(args, "--records", recordsPath)
 	}
+	if tag != "" {
+		args = append(args, "--tag", tag)
+	}
 	var rep Cond3DLocateReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) BoxQuery(atlasPath, xMin, xMax, yMin, yMax string) (*BoxQueryReport, error) {
+	args := []string{"box-query", "--atlas", atlasPath, "--x-min", xMin, "--x-max", xMax, "--y-min", yMin, "--y-max", yMax, "--json"}
+	var rep BoxQueryReport
+	if err := c.runJSON(args, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (c *Client) Cond3DBox(specPath, xMin, xMax, yMin, yMax, zMin, zMax string) (*Cond3DBoxReport, error) {
+	args := []string{"cond3d-box", "--spec", specPath, "--x-min", xMin, "--x-max", xMax, "--y-min", yMin, "--y-max", yMax, "--z-min", zMin, "--z-max", zMax, "--json"}
+	var rep Cond3DBoxReport
 	if err := c.runJSON(args, &rep); err != nil {
 		return nil, err
 	}
@@ -956,6 +1066,24 @@ func (s *Session) Reload(atlasPath, recordsPath string) (*ReloadReport, error) {
 	return &rep, nil
 }
 
+func (s *Session) BoxQuery(xMin, xMax, yMin, yMax string) (*BoxQueryReport, error) {
+	req := map[string]any{"op": "box_query", "x_min": xMin, "x_max": xMax, "y_min": yMin, "y_max": yMax}
+	var rep BoxQueryReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Session) UpdateAtlas(atlasPath string) (*PolicyUpdateReport, error) {
+	req := map[string]any{"op": "update_atlas", "atlas": atlasPath}
+	var rep PolicyUpdateReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
 func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -967,6 +1095,163 @@ func (s *Session) Close() error {
 	if err := s.cmd.Wait(); err != nil {
 		s.waitErr = err
 		return fmt.Errorf("session exited with error: %w (%s)", err, strings.TrimSpace(s.stderr.String()))
+	}
+	return nil
+}
+
+// Cond3DSession maintains a persistent `graphula-lookup serve --cond3d --jsonl` worker.
+type Cond3DSession struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	reader  *bufio.Reader
+	stderr  lockedBuffer
+	waitErr error
+	closed  bool
+}
+
+func (c *Client) OpenCond3DSession(specPath, recordsPath string) (*Cond3DSession, error) {
+	args := []string{"serve", "--cond3d", specPath, "--jsonl"}
+	if recordsPath != "" {
+		args = append(args, "--records", recordsPath)
+	}
+	cmd := exec.Command(c.Bin, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	s := &Cond3DSession{
+		cmd:    cmd,
+		stdin:  stdin,
+		reader: bufio.NewReader(stdout),
+	}
+	cmd.Stderr = &s.stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("failed starting graphula-lookup cond3d serve: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Cond3DSession) reapLocked() string {
+	if !s.closed {
+		s.closed = true
+		_ = s.stdin.Close()
+		s.waitErr = s.cmd.Wait()
+	}
+	return strings.TrimSpace(s.stderr.String())
+}
+
+func (s *Cond3DSession) call(req any, dst any) error {
+	line, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("cond3d session is closed")
+	}
+	if _, err := s.stdin.Write(line); err != nil {
+		stderrMsg := s.reapLocked()
+		return fmt.Errorf("write failed: %w (%s)", err, stderrMsg)
+	}
+	resp, err := s.reader.ReadBytes('\n')
+	if err != nil {
+		stderrMsg := s.reapLocked()
+		return fmt.Errorf("read failed: %w (%s)", err, stderrMsg)
+	}
+	trimmed := bytes.TrimSpace(resp)
+	var env sessionErrorEnvelope
+	if err := json.Unmarshal(trimmed, &env); err == nil && (env.Kind == "error" || env.Status == "error") {
+		return fmt.Errorf("cond3d request failed: %s", env.Error)
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+func (s *Cond3DSession) Locate(x, y, z string, k int, tag string) (*Cond3DLocateReport, error) {
+	req := map[string]any{"op": "cond3d_locate", "x": x, "y": y, "z": z, "k": k}
+	if tag != "" {
+		req["tag"] = tag
+	}
+	var rep Cond3DLocateReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Cond3DSession) Partial(x, y, z string) (*Cond3DPartialReport, error) {
+	req := map[string]any{"op": "cond3d_partial"}
+	if x != "" {
+		req["x"] = x
+	}
+	if y != "" {
+		req["y"] = y
+	}
+	if z != "" {
+		req["z"] = z
+	}
+	var rep Cond3DPartialReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Cond3DSession) BoxQuery(xMin, xMax, yMin, yMax, zMin, zMax string) (*Cond3DBoxReport, error) {
+	req := map[string]any{
+		"op":    "cond3d_box",
+		"x_min": xMin,
+		"x_max": xMax,
+		"y_min": yMin,
+		"y_max": yMax,
+		"z_min": zMin,
+		"z_max": zMax,
+	}
+	var rep Cond3DBoxReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Cond3DSession) Counterfactual(x, y, z, target string, k int) (*Cond3DCounterfactualReport, error) {
+	req := map[string]any{"op": "cond3d_counterfactual", "x": x, "y": y, "z": z, "target": target, "k": k}
+	var rep Cond3DCounterfactualReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Cond3DSession) UpdateSpec(specPath string) (*Cond3DPolicyUpdateReport, error) {
+	req := map[string]any{"op": "update_spec", "spec": specPath}
+	var rep Cond3DPolicyUpdateReport
+	if err := s.call(req, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
+func (s *Cond3DSession) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	_ = s.stdin.Close()
+	if err := s.cmd.Wait(); err != nil {
+		s.waitErr = err
+		return fmt.Errorf("cond3d session exited with error: %w (%s)", err, strings.TrimSpace(s.stderr.String()))
 	}
 	return nil
 }

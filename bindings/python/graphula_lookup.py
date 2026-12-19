@@ -111,6 +111,20 @@ class GraphulaLookupSession:
     def stats(self) -> Dict[str, Any]:
         return self._call({"op": "stats"})
 
+    def box_query(self, x_min: Any, x_max: Any, y_min: Any, y_max: Any) -> Dict[str, Any]:
+        return self._call(
+            {
+                "op": "box_query",
+                "x_min": _exact_str(x_min),
+                "x_max": _exact_str(x_max),
+                "y_min": _exact_str(y_min),
+                "y_max": _exact_str(y_max),
+            }
+        )
+
+    def update_atlas(self, atlas: str | Path) -> Dict[str, Any]:
+        return self._call({"op": "update_atlas", "atlas": str(atlas)})
+
     def batch_locate(self, queries: Sequence[Dict[str, Any]], default_k: int = 5) -> Dict[str, Any]:
         wire: list[Dict[str, Any]] = []
         for q in queries:
@@ -335,6 +349,22 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     lib.gl_index_stats_json.argtypes = [ctypes.c_void_p]
     lib.gl_index_stats_json.restype = ctypes.c_void_p
 
+    lib.gl_index_update_atlas_json.argtypes = [ctypes.c_void_p, u8_p, ctypes.c_size_t]
+    lib.gl_index_update_atlas_json.restype = ctypes.c_void_p
+
+    lib.gl_index_box_query_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_index_box_query_json.restype = ctypes.c_void_p
+
     lib.gl_index_mine_boundary_json.argtypes = [
         ctypes.c_void_p,
         u8_p,
@@ -400,6 +430,26 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
 
     lib.gl_cond3d_index_free.argtypes = [ctypes.c_void_p]
     lib.gl_cond3d_index_free.restype = None
+
+    lib.gl_cond3d_index_update_spec_json.argtypes = [ctypes.c_void_p, u8_p, ctypes.c_size_t]
+    lib.gl_cond3d_index_update_spec_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_index_box_query_json.argtypes = [
+        ctypes.c_void_p,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+    ]
+    lib.gl_cond3d_index_box_query_json.restype = ctypes.c_void_p
 
     lib.gl_cond3d_index_batch_locate_knn_raw_rat.argtypes = [
         ctypes.c_void_p,
@@ -716,6 +766,21 @@ class NativeRegimeIndex:
         h = self._require_handle()
         return self._take_json(self._lib.gl_index_stats_json(h))
 
+    def update_atlas(self, atlas_bytes: bytes) -> Dict[str, Any]:
+        h = self._require_handle()
+        ab, al = _bytes_view(atlas_bytes)
+        return self._take_json(self._lib.gl_index_update_atlas_json(h, ab, al))
+
+    def box_query(self, x_min: Any, x_max: Any, y_min: Any, y_max: Any) -> Dict[str, Any]:
+        h = self._require_handle()
+        x0b, x0l = _bytes_view(_exact_str(x_min).encode("utf-8"))
+        x1b, x1l = _bytes_view(_exact_str(x_max).encode("utf-8"))
+        y0b, y0l = _bytes_view(_exact_str(y_min).encode("utf-8"))
+        y1b, y1l = _bytes_view(_exact_str(y_max).encode("utf-8"))
+        return self._take_json(
+            self._lib.gl_index_box_query_json(h, x0b, x0l, x1b, x1l, y0b, y0l, y1b, y1l)
+        )
+
     def mine_boundary(
         self,
         eps: Any,
@@ -827,6 +892,36 @@ class NativeCond3DIndex:
         if not self._handle:
             raise RuntimeError("NativeCond3DIndex is closed")
         return self._handle
+
+    def update_spec(self, spec_bytes: bytes) -> Dict[str, Any]:
+        h = self._require_handle()
+        sb, sl = _bytes_view(spec_bytes)
+        return NativeRegimeIndex._take_json_static(
+            self._lib, self._lib.gl_cond3d_index_update_spec_json(h, sb, sl)
+        )
+
+    def box_query(
+        self,
+        x_min: Any,
+        x_max: Any,
+        y_min: Any,
+        y_max: Any,
+        z_min: Any,
+        z_max: Any,
+    ) -> Dict[str, Any]:
+        h = self._require_handle()
+        x0b, x0l = _bytes_view(_exact_str(x_min).encode("utf-8"))
+        x1b, x1l = _bytes_view(_exact_str(x_max).encode("utf-8"))
+        y0b, y0l = _bytes_view(_exact_str(y_min).encode("utf-8"))
+        y1b, y1l = _bytes_view(_exact_str(y_max).encode("utf-8"))
+        z0b, z0l = _bytes_view(_exact_str(z_min).encode("utf-8"))
+        z1b, z1l = _bytes_view(_exact_str(z_max).encode("utf-8"))
+        return NativeRegimeIndex._take_json_static(
+            self._lib,
+            self._lib.gl_cond3d_index_box_query_json(
+                h, x0b, x0l, x1b, x1l, y0b, y0l, y1b, y1l, z0b, z0l, z1b, z1l
+            ),
+        )
 
     def batch_locate_knn_raw_rat(
         self,
@@ -1141,6 +1236,7 @@ class GraphulaLookupClient:
         z: Any,
         records: Optional[str | Path] = None,
         k: int = 5,
+        tag: Optional[str] = None,
     ) -> Dict[str, Any]:
         args = [
             "cond3d-locate",
@@ -1158,7 +1254,65 @@ class GraphulaLookupClient:
         ]
         if records is not None:
             args.extend(["--records", str(records)])
+        if tag:
+            args.extend(["--tag", tag])
         return self._run_json(args)
+
+    def box_query(
+        self,
+        atlas: str | Path,
+        x_min: Any,
+        x_max: Any,
+        y_min: Any,
+        y_max: Any,
+    ) -> Dict[str, Any]:
+        return self._run_json(
+            [
+                "box-query",
+                "--atlas",
+                str(atlas),
+                "--x-min",
+                _exact_str(x_min),
+                "--x-max",
+                _exact_str(x_max),
+                "--y-min",
+                _exact_str(y_min),
+                "--y-max",
+                _exact_str(y_max),
+                "--json",
+            ]
+        )
+
+    def cond3d_box(
+        self,
+        spec: str | Path,
+        x_min: Any,
+        x_max: Any,
+        y_min: Any,
+        y_max: Any,
+        z_min: Any,
+        z_max: Any,
+    ) -> Dict[str, Any]:
+        return self._run_json(
+            [
+                "cond3d-box",
+                "--spec",
+                str(spec),
+                "--x-min",
+                _exact_str(x_min),
+                "--x-max",
+                _exact_str(x_max),
+                "--y-min",
+                _exact_str(y_min),
+                "--y-max",
+                _exact_str(y_max),
+                "--z-min",
+                _exact_str(z_min),
+                "--z-max",
+                _exact_str(z_max),
+                "--json",
+            ]
+        )
 
     def cond3d_partial(
         self,
