@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M6-done
+current_phase: M7-done
 updated: 2026-12-18
-updated_by: M6 soundness hardening, water-filling anisotropic SoA 3D/2D CSR grids, streaming JSONL & columnar array cond3d-diff, showcase Tab 2/WASM fixes, and disjoint held-out Covertype vs 4x Per-Verdict cKDTree benchmark gate
+updated_by: M7 rare-bucket flat SoA fast path and selectivity tag filtering, diff-guided live incremental policy updates, exact box-through-cliff uncertainty queries across Rust/CLI/FFI/WASM/Go/Python, and M7 benchmark gate
 
 phases:
   - id: M0
@@ -62,6 +62,14 @@ phases:
       - id: M6.1
         title: P0 rational/3D FFI hardening, water-filling anisotropic 3D/2D SoA CSR with exact min-LB box expansion, zero-DOM streaming JSONL & columnar array cond3d-diff, Tab 2/parser/WASM showcase fixes, and M6 held-out benchmark gate
         status: done
+  - id: M7
+    title: Rare-bucket fast path, live incremental policy updates, and box-through-cliff uncertainty
+    status: done
+    completed: 2026-12-18
+    subphases:
+      - id: M7.1
+        title: Rare-bucket flat SoA scan with selectivity-aware tag filtering, diff-guided incremental update_atlas/update_spec reusing untouched buckets, exact box_query/box_query3d across CLI/FFI/WASM/Go/Python, and M7 benchmark gate
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -75,3 +83,4 @@ phases:
 | `M4` | Production Conditional 3D engine and real-world 581k UCI Forest Covertype benchmark | `done` | `hack/acceptance/m4.sh` |
 | `M5` | Zero-backend interactive WASM showcase and news/archive triage pack | `done` | `hack/acceptance/m5.sh` |
 | `M6` | Soundness hardening, anisotropic SoA 3D/2D CSR grids, streaming diff, and held-out benchmark gate | `done` | `hack/acceptance/m6.sh` |
+| `M7` | Rare-bucket fast path, live incremental policy updates, and box-through-cliff uncertainty | `done` | `hack/acceptance/m7.sh` |
