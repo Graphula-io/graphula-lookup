@@ -980,7 +980,13 @@ fn poly_area2_f64_from_br(poly: &[[BigRat; 2]]) -> f64 {
     sum.max(0.0)
 }
 
-fn slice_verdict_area2_f64(slice: &Atlas2D, u0: Rat, u1: Rat, v0: Rat, v1: Rat) -> BTreeMap<String, f64> {
+fn slice_verdict_area2_f64(
+    slice: &Atlas2D,
+    u0: Rat,
+    u1: Rat,
+    v0: Rat,
+    v1: Rat,
+) -> BTreeMap<String, f64> {
     let one = BigRat::from_i128(1);
     let neg_one = BigRat::from_i128(-1);
     let zero = BigRat::from_i128(0);
@@ -1687,6 +1693,7 @@ impl Cond3DSpec {
         self.box_query3d_with_fast(&fast, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn box_query3d_with_fast(
         &self,
         fast: &FastSpec3D,
@@ -1958,13 +1965,8 @@ impl Cond3DSpec {
                     }
                     let dz = (zb.to_f64() - za.to_f64()).max(0.0);
                     let z_mid = za.checked_add(zb)?.checked_div(two)?;
-                    let z_14 = three
-                        .checked_mul(za)?
-                        .checked_add(zb)?
-                        .checked_div(four)?;
-                    let z_34 = za
-                        .checked_add(three.checked_mul(zb)?)?
-                        .checked_div(four)?;
+                    let z_14 = three.checked_mul(za)?.checked_add(zb)?.checked_div(four)?;
+                    let z_34 = za.checked_add(three.checked_mul(zb)?)?.checked_div(four)?;
 
                     let sl_mid = sub_idx.spec.slice_at_z(z_mid)?;
                     sub_idx.collect_slice_verdicts(&sl_mid, 2, z_mid, &mut reachable_set)?;
@@ -2398,6 +2400,7 @@ impl FastSpec3D {
         Some((self.rules.len(), self.default_verdict_idx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn classify_cell_box_conservative(
         &self,
         spec: &Cond3DSpec,
@@ -3292,7 +3295,12 @@ impl Cond3DIndex {
         let old_to_new: Vec<Option<usize>> = self
             .verdicts
             .iter()
-            .map(|v| new_fast.verdicts.binary_search_by(|k| k.as_str().cmp(v)).ok())
+            .map(|v| {
+                new_fast
+                    .verdicts
+                    .binary_search_by(|k| k.as_str().cmp(v))
+                    .ok()
+            })
             .collect();
         let new_to_old: Vec<Option<usize>> = new_fast
             .verdicts
@@ -3372,8 +3380,9 @@ impl Cond3DIndex {
                                     records_reclassified += 1;
                                     records_flipped += 1;
                                     let rec = &mut self.records[ri as usize];
-                                    let nv_opt =
-                                        new_fast.eval_exact(&new_spec, rec.x, rec.y, rec.z).map(|(_, vi)| vi);
+                                    let nv_opt = new_fast
+                                        .eval_exact(&new_spec, rec.x, rec.y, rec.z)
+                                        .map(|(_, vi)| vi);
                                     rec.verdict_idx = nv_opt;
                                     match nv_opt {
                                         Some(nv) => {
@@ -3492,8 +3501,7 @@ impl Cond3DIndex {
         let mut new_buckets: Vec<VerdictBucket3D> = Vec::with_capacity(n_new);
         let mut buckets_reused = 0usize;
         let mut buckets_rebuilt = 0usize;
-        let mut old_slots: Vec<Option<VerdictBucket3D>> =
-            old_buckets.drain(..).map(Some).collect();
+        let mut old_slots: Vec<Option<VerdictBucket3D>> = old_buckets.drain(..).map(Some).collect();
         debug_assert_eq!(old_slots.len(), n_old);
 
         for (nv, &ov_opt) in new_to_old.iter().enumerate() {
@@ -5585,7 +5593,10 @@ mod tests {
         let rep_v2 = inc_idx.update_spec(v2_spec.clone()).unwrap();
         let fresh_v2 = Cond3DIndex::build(v2_spec.clone(), &inputs).unwrap();
         assert_eq!(inc_idx.in_domain_count(), fresh_v2.in_domain_count());
-        assert_eq!(inc_idx.outside_scope_count(), fresh_v2.outside_scope_count());
+        assert_eq!(
+            inc_idx.outside_scope_count(),
+            fresh_v2.outside_scope_count()
+        );
         assert_eq!(inc_idx.verdicts, fresh_v2.verdicts);
         assert!(rep_v2.records_flipped > 0);
         assert!(rep_v2.cells_skipped_locked > 0);
@@ -5631,7 +5642,10 @@ mod tests {
         let fresh_add = Cond3DIndex::build(added_spec, &inputs).unwrap();
         assert_eq!(inc_idx.verdicts, fresh_add.verdicts);
         assert_eq!(inc_idx.in_domain_count(), fresh_add.in_domain_count());
-        assert_eq!(inc_idx.outside_scope_count(), fresh_add.outside_scope_count());
+        assert_eq!(
+            inc_idx.outside_scope_count(),
+            fresh_add.outside_scope_count()
+        );
         assert!(rep_add.buckets_rebuilt >= 1);
         for (ri, (a, b)) in inc_idx
             .records
@@ -5720,8 +5734,7 @@ mod tests {
             {"id": "contradict", "verdict": "alert", "when": "x - y >= 40 && y - x >= 40"}
           ]
         }"#;
-        let fp_idx =
-            Cond3DIndex::build(Cond3DSpec::from_json_str(fp_json).unwrap(), &[]).unwrap();
+        let fp_idx = Cond3DIndex::build(Cond3DSpec::from_json_str(fp_json).unwrap(), &[]).unwrap();
         let fp_rep = fp_idx
             .box_query3d(
                 Rat::from_int(0),
@@ -5765,7 +5778,9 @@ mod tests {
             .unwrap();
         assert!(!seam_rep.invariant);
         assert!(seam_rep.escalate);
-        assert!(seam_rep.reachable_verdicts.contains(&"seam_hit".to_string()));
+        assert!(seam_rep
+            .reachable_verdicts
+            .contains(&"seam_hit".to_string()));
 
         // 5. Degenerate 0D, 1D, 2D boxes + partial OOS + invalid bounds
         let p0 = idx
