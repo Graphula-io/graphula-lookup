@@ -895,6 +895,7 @@ impl RegimeIndex {
     /// conservatively locked inside a target polygon and reusing untouched buckets in place.
     /// Fails closed before mutating `self` if axis names mismatch.
     pub fn update_atlas(&mut self, new_atlas: Atlas2D) -> Result<PolicyUpdateReport, LookupError> {
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = Instant::now();
         if new_atlas.axis_x != self.atlas.axis_x || new_atlas.axis_y != self.atlas.axis_y {
             return Err(LookupError(format!(
@@ -986,7 +987,9 @@ impl RegimeIndex {
                         new_atlas
                             .regimes
                             .iter()
-                            .find(|nr| regime_contains_cell_box_conservative(nr, bx0, bx1, by0, by1))
+                            .find(|nr| {
+                                regime_contains_cell_box_conservative(nr, bx0, bx1, by0, by1)
+                            })
                             .map(|nr| nr.index)
                     };
 
@@ -1074,7 +1077,8 @@ impl RegimeIndex {
             let nr = &new_atlas.regimes[ni];
             let exact_oi_opt = new_to_old_exact[ni];
             if let Some(oi) = exact_oi_opt {
-                let cliffs_same = regime_cliffs_match(&self.atlas, &self.atlas.regimes[oi], &new_atlas, nr);
+                let cliffs_same =
+                    regime_cliffs_match(&self.atlas, &self.atlas.regimes[oi], &new_atlas, nr);
                 if !bucket_dirty[ni] && cliffs_same {
                     let reused = old_slots[oi].take().unwrap();
                     if oi != ni {
@@ -1118,6 +1122,11 @@ impl RegimeIndex {
         self.outside_indices = new_outside_indices;
         self.outside_scope_count = outside_count;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_us = 0.0;
+
         Ok(PolicyUpdateReport {
             old_graph_id,
             new_graph_id,
@@ -1130,7 +1139,7 @@ impl RegimeIndex {
             buckets_total: n_new,
             buckets_reused,
             buckets_rebuilt,
-            elapsed_us: t0.elapsed().as_secs_f64() * 1e6,
+            elapsed_us,
         })
     }
 
@@ -3318,7 +3327,9 @@ mod tests {
             });
         }
         let idx = RegimeIndex::build(atlas, &records);
-        let h_reg = idx.locate_regime(Rat::from_int(5), Rat::from_int(5)).unwrap();
+        let h_reg = idx
+            .locate_regime(Rat::from_int(5), Rat::from_int(5))
+            .unwrap();
         assert_eq!(idx.buckets[h_reg].nx, 1);
         assert_eq!(idx.buckets[h_reg].ny, 1);
 

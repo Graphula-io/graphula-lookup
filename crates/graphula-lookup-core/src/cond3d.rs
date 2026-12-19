@@ -3270,6 +3270,7 @@ impl Cond3DIndex {
         &mut self,
         new_spec: Cond3DSpec,
     ) -> Result<Cond3DPolicyUpdateReport, LookupError> {
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = Instant::now();
         if new_spec.axis_x != self.spec.axis_x
             || new_spec.axis_y != self.spec.axis_y
@@ -3545,6 +3546,11 @@ impl Cond3DIndex {
         self.outside_scope_records = outside_count;
         self.in_domain_records = in_domain_count;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_us = 0.0;
+
         Ok(Cond3DPolicyUpdateReport {
             old_graph_id,
             new_graph_id,
@@ -3557,7 +3563,7 @@ impl Cond3DIndex {
             buckets_total: n_new,
             buckets_reused,
             buckets_rebuilt,
-            elapsed_us: t0.elapsed().as_secs_f64() * 1e6,
+            elapsed_us,
         })
     }
 
