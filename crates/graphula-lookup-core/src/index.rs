@@ -8,6 +8,7 @@ use crate::json::{parse_json, write_escaped_str, JsonValue};
 use crate::rational::{rat_to_string, Rat};
 
 pub const LOOKUP_SCHEMA_V1: &str = "graphula-lookup/v1";
+pub(crate) const RARE_BUCKET_FLAT_THRESHOLD: usize = 256;
 
 /// Allocate per-axis grid cell counts using continuous logarithmic water-filling so cell
 /// aspect ratios match coordinate spans while freezing zero/thin axes at 1 and capping total cells.
@@ -496,6 +497,7 @@ pub struct RegimeIndex {
     records: Vec<CompactRecord>,
     buckets: Vec<RegimeBucket>,
     tag_postings: HashMap<String, Vec<u32>>,
+    outside_indices: Vec<u32>,
     outside_scope_count: usize,
 }
 
@@ -554,6 +556,7 @@ impl RegimeIndex {
         let n_reg = atlas.regimes.len();
         let mut records = Vec::with_capacity(coords.len());
         let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_reg];
+        let mut outside_indices = Vec::new();
         let mut outside_scope_count = 0usize;
 
         for (idx, &(x, y)) in coords.iter().enumerate() {
@@ -577,6 +580,7 @@ impl RegimeIndex {
                     (best_sq.sqrt(), best_ce)
                 }
             } else {
+                outside_indices.push(idx as u32);
                 outside_scope_count += 1;
                 (f64::INFINITY, usize::MAX)
             };
@@ -619,7 +623,7 @@ impl RegimeIndex {
             };
             let x_span_f = (x_max_f - x_min_f).max(0.0);
             let y_span_f = (y_max_f - y_min_f).max(0.0);
-            let dims = if len == 0 {
+            let dims = if len <= RARE_BUCKET_FLAT_THRESHOLD {
                 vec![1, 1]
             } else {
                 allocate_anisotropic_grid((len as f64) / 4.5, &[x_span_f, y_span_f], 262_144, 512)
@@ -711,6 +715,7 @@ impl RegimeIndex {
             records,
             buckets,
             tag_postings,
+            outside_indices,
             outside_scope_count,
         }
     }
@@ -828,10 +833,24 @@ impl RegimeIndex {
             out.reserve(k - out.capacity());
         }
 
-        let (qcx, qcy) = bucket.cell_coords(qx, qy);
         let nx = bucket.nx;
         let ny = bucket.ny;
         let mut kth_sq = f64::INFINITY;
+
+        if nx == 1 && ny == 1 {
+            let xs = &bucket.xs;
+            let ys = &bucket.ys;
+            let recs = &bucket.cell_rec_indices;
+            for i in 0..xs.len() {
+                let dx = xs[i] - qx;
+                let dy = ys[i] - qy;
+                let dsq = dx * dx + dy * dy;
+                insert_sorted_knn(out, &mut kth_sq, k, dsq, recs[i]);
+            }
+            return crowd;
+        }
+
+        let (qcx, qcy) = bucket.cell_coords(qx, qy);
 
         let scan_cell = |cx: usize, cy: usize, out: &mut Vec<(f64, u32)>, kth_sq: &mut f64| {
             if out.len() >= k && bucket.cell_min_dist_sq(qx, qy, cx, cy) > *kth_sq {
@@ -967,16 +986,31 @@ impl RegimeIndex {
             let Some(postings) = self.tag_postings.get(tag) else {
                 return (0, Vec::new());
             };
+            let bucket_recs = &self.buckets[r_idx].record_indices;
             let mut crowd = 0usize;
             let mut cands: Vec<(f64, u32)> = Vec::new();
-            for &rec_idx in postings {
-                let rec = &self.records[rec_idx as usize];
-                if rec.regime_idx == Some(r_idx) {
-                    crowd += 1;
-                    if k > 0 {
-                        let dx = rec.xf - qx;
-                        let dy = rec.yf - qy;
-                        cands.push((dx * dx + dy * dy, rec_idx));
+            if postings.len() <= bucket_recs.len() {
+                for &rec_idx in postings {
+                    let rec = &self.records[rec_idx as usize];
+                    if rec.regime_idx == Some(r_idx) {
+                        crowd += 1;
+                        if k > 0 {
+                            let dx = rec.xf - qx;
+                            let dy = rec.yf - qy;
+                            cands.push((dx * dx + dy * dy, rec_idx));
+                        }
+                    }
+                }
+            } else {
+                for &rec_idx in bucket_recs {
+                    if postings.binary_search(&rec_idx).is_ok() {
+                        crowd += 1;
+                        if k > 0 {
+                            let rec = &self.records[rec_idx as usize];
+                            let dx = rec.xf - qx;
+                            let dy = rec.yf - qy;
+                            cands.push((dx * dx + dy * dy, rec_idx));
+                        }
                     }
                 }
             }
@@ -2838,5 +2872,73 @@ mod tests {
             band_both_in.to_json_string_direct(),
             band_both_in.to_json().to_json_string()
         );
+    }
+
+    #[test]
+    fn rare_bucket_flat_scan_and_selectivity_tag_filter_match_bruteforce() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let mut records = Vec::new();
+        // 300 common-tag records in shed (x=10..30, y=80..98)
+        for i in 0..300usize {
+            let mut tags = vec!["common".to_string()];
+            if i == 17 || i == 113 || i == 251 {
+                tags.push("rare_tag".to_string());
+            }
+            records.push(RecordInput {
+                id: format!("shed_{}", i),
+                x: Rat::new((100 + (i % 200)) as i128, 10).unwrap(),
+                y: Rat::new((800 + (i % 180)) as i128, 10).unwrap(),
+                tags,
+            });
+        }
+        // 40 rare-bucket records in healthy (x=1..20, y=1..20) all carrying "common"
+        for i in 0..40usize {
+            records.push(RecordInput {
+                id: format!("healthy_{}", i),
+                x: Rat::new((10 + (i * 4)) as i128, 10).unwrap(),
+                y: Rat::new((10 + (i % 19) * 10) as i128, 10).unwrap(),
+                tags: vec!["common".to_string()],
+            });
+        }
+        let idx = RegimeIndex::build(atlas, &records);
+        let h_reg = idx.locate_regime(Rat::from_int(5), Rat::from_int(5)).unwrap();
+        assert_eq!(idx.buckets[h_reg].nx, 1);
+        assert_eq!(idx.buckets[h_reg].ny, 1);
+
+        // Flat scan k-NN parity
+        let mut got = Vec::new();
+        let qx = Rat::from_int(5);
+        let qy = Rat::from_int(5);
+        idx.locate_knn_raw(qx, qy, 7, &mut got).unwrap();
+        let qxf = qx.to_f64();
+        let qyf = qy.to_f64();
+        let mut bf: Vec<(f64, u32)> = idx.buckets[h_reg]
+            .record_indices
+            .iter()
+            .map(|&ri| {
+                let r = &idx.records[ri as usize];
+                ((r.xf - qxf).powi(2) + (r.yf - qyf).powi(2), ri)
+            })
+            .collect();
+        bf.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        bf.truncate(7);
+        assert_eq!(got, bf);
+
+        // Rare-tag on large bucket (postings.len() <= bucket.len())
+        let rare_hit = idx.locate(Rat::from_int(15), Rat::from_int(85), 5, Some("rare_tag"));
+        assert_eq!(rare_hit.crowd_k, 3);
+        assert_eq!(rare_hit.neighbors.len(), 3);
+        assert_eq!(rare_hit.cliff_violations, 0);
+
+        // Common-tag on rare bucket (postings.len() > bucket.len() => bucket scan + binary search)
+        let common_hit = idx.locate(Rat::from_int(5), Rat::from_int(5), 5, Some("common"));
+        assert_eq!(common_hit.crowd_k, 40);
+        assert_eq!(common_hit.neighbors.len(), 5);
+        assert_eq!(common_hit.cliff_violations, 0);
+
+        // Unknown tag
+        let miss = idx.locate(Rat::from_int(5), Rat::from_int(5), 5, Some("missing_tag"));
+        assert_eq!(miss.crowd_k, 0);
+        assert!(miss.neighbors.is_empty());
     }
 }

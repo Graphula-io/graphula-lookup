@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use crate::atlas::Atlas2D;
@@ -7,6 +7,7 @@ use crate::diff::{evaluate_point_cliff, CliffBandWindow};
 use crate::error::LookupError;
 use crate::index::{
     allocate_anisotropic_grid, axis_gap_sq_f64, cell_bounds_f64, clamp_bin_f64, LOOKUP_SCHEMA_V1,
+    RARE_BUCKET_FLAT_THRESHOLD,
 };
 use crate::json::{parse_json, JsonObjectCursor, JsonValue};
 use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
@@ -1935,15 +1936,17 @@ impl VerdictBucket3D {
         let x_span_f = (x1 - x0).max(0.0);
         let y_span_f = (y1 - y0).max(0.0);
         let z_span_f = (z1 - z0).max(0.0);
-        let dims = allocate_anisotropic_grid(
-            (len as f64) / 4.0,
-            &[x_span_f, y_span_f, z_span_f],
-            262_144,
-            512,
-        );
-        let nx = dims[0];
-        let ny = dims[1];
-        let nz = dims[2];
+        let (nx, ny, nz) = if len <= RARE_BUCKET_FLAT_THRESHOLD {
+            (1, 1, 1)
+        } else {
+            let dims = allocate_anisotropic_grid(
+                (len as f64) / 4.0,
+                &[x_span_f, y_span_f, z_span_f],
+                262_144,
+                512,
+            );
+            (dims[0], dims[1], dims[2])
+        };
 
         let step_x = x_span_f / (nx as f64);
         let step_y = y_span_f / (ny as f64);
@@ -2079,12 +2082,27 @@ impl VerdictBucket3D {
         }
 
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let mut count = 0usize;
+        let mut kth_sq = f64::INFINITY;
+
+        if nx == 1 && ny == 1 && nz == 1 {
+            let xs = &self.xs;
+            let ys = &self.ys;
+            let zs = &self.zs;
+            let recs = &self.rec_indices;
+            for i in 0..xs.len() {
+                let dx = xs[i] - qx;
+                let dy = ys[i] - qy;
+                let dz = zs[i] - qz;
+                let dsq = dx * dx + dy * dy + dz * dz;
+                insert_sorted_slice(out, &mut count, target_k, &mut kth_sq, dsq, recs[i]);
+            }
+            return count;
+        }
+
         let qcx = clamp_bin_f64(qx, self.x_min_f, self.inv_step_x, nx);
         let qcy = clamp_bin_f64(qy, self.y_min_f, self.inv_step_y, ny);
         let qcz = clamp_bin_f64(qz, self.z_min_f, self.inv_step_z, nz);
-
-        let mut count = 0usize;
-        let mut kth_sq = f64::INFINITY;
 
         let scan_cell = |cx: usize,
                          cy: usize,
@@ -2281,8 +2299,10 @@ pub struct Cond3DIndex {
     fast_spec: FastSpec3D,
     ids: IdStore3D,
     tags: Vec<Vec<String>>,
+    tag_postings: HashMap<String, Vec<u32>>,
     records: Vec<CompactRecord3D>,
     buckets: Vec<VerdictBucket3D>,
+    outside_indices: Vec<u32>,
     in_domain_records: usize,
     outside_scope_records: usize,
 }
@@ -2364,7 +2384,9 @@ impl Cond3DIndex {
         let mut records = Vec::with_capacity(inputs.len());
         let mut explicit_ids = Vec::with_capacity(inputs.len());
         let mut tags = Vec::with_capacity(inputs.len());
+        let mut tag_postings: HashMap<String, Vec<u32>> = HashMap::new();
         let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut outside_indices = Vec::new();
         let mut in_domain = 0usize;
         let mut outside = 0usize;
 
@@ -2376,7 +2398,11 @@ impl Cond3DIndex {
                 bucket_lists[v_idx].push(idx as u32);
                 in_domain += 1;
             } else {
+                outside_indices.push(idx as u32);
                 outside += 1;
+            }
+            for t in &rec.tags {
+                tag_postings.entry(t.clone()).or_default().push(idx as u32);
             }
             explicit_ids.push(rec.id.clone());
             tags.push(rec.tags.clone());
@@ -2389,6 +2415,10 @@ impl Cond3DIndex {
                 zf: rec.z.to_f64(),
                 verdict_idx: v_opt,
             });
+        }
+        for list in tag_postings.values_mut() {
+            list.sort_unstable();
+            list.dedup();
         }
 
         let buckets = bucket_lists
@@ -2403,8 +2433,10 @@ impl Cond3DIndex {
             fast_spec,
             ids: IdStore3D::Explicit(explicit_ids),
             tags,
+            tag_postings,
             records,
             buckets,
+            outside_indices,
             in_domain_records: in_domain,
             outside_scope_records: outside,
         })
@@ -2420,6 +2452,7 @@ impl Cond3DIndex {
         let n_verdicts = fast_spec.verdicts.len();
         let mut records = Vec::with_capacity(coords.len());
         let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); n_verdicts];
+        let mut outside_indices = Vec::new();
         let mut in_domain = 0usize;
         let mut outside = 0usize;
 
@@ -2429,6 +2462,7 @@ impl Cond3DIndex {
                 bucket_lists[v_idx].push(idx as u32);
                 in_domain += 1;
             } else {
+                outside_indices.push(idx as u32);
                 outside += 1;
             }
             records.push(CompactRecord3D {
@@ -2457,8 +2491,10 @@ impl Cond3DIndex {
                 len: coords.len(),
             },
             tags: Vec::new(),
+            tag_postings: HashMap::new(),
             records,
             buckets,
+            outside_indices,
             in_domain_records: in_domain,
             outside_scope_records: outside,
         })
@@ -2503,6 +2539,17 @@ impl Cond3DIndex {
         z: Rat,
         k: usize,
     ) -> Result<Cond3DLocateReport, LookupError> {
+        self.locate3d_filtered(x, y, z, k, None)
+    }
+
+    pub fn locate3d_filtered(
+        &self,
+        x: Rat,
+        y: Rat,
+        z: Rat,
+        k: usize,
+        tag_filter: Option<&str>,
+    ) -> Result<Cond3DLocateReport, LookupError> {
         let Some((rule_idx, v_idx)) = self.fast_spec.eval_exact(&self.spec, x, y, z) else {
             return Ok(Cond3DLocateReport {
                 graph_id: self.spec.graph_id.clone(),
@@ -2546,65 +2593,134 @@ impl Cond3DIndex {
 
         let mut neighbors = Vec::new();
         if k > 0 && !self.buckets[v_idx].rec_indices.is_empty() {
-            let k_fetch = k.saturating_add(16).min(self.records.len());
-            let mut raw = vec![(0.0f64, 0u32); k_fetch];
-            let written =
-                self.buckets[v_idx].knn_raw(x.to_f64(), y.to_f64(), z.to_f64(), k_fetch, &mut raw);
-            raw.truncate(written);
-            let kth_f64 = if written >= k {
-                raw[k - 1].0
+            let raw = if let Some(tag) = tag_filter {
+                if let Some(postings) = self.tag_postings.get(tag) {
+                    let qxf = x.to_f64();
+                    let qyf = y.to_f64();
+                    let qzf = z.to_f64();
+                    let bucket_recs = &self.buckets[v_idx].rec_indices;
+                    let mut cands: Vec<(f64, u32)> = Vec::new();
+                    if postings.len() <= bucket_recs.len() {
+                        for &rec_idx in postings {
+                            let rec = &self.records[rec_idx as usize];
+                            if rec.verdict_idx == Some(v_idx) {
+                                let dx = rec.xf - qxf;
+                                let dy = rec.yf - qyf;
+                                let dz = rec.zf - qzf;
+                                cands.push((dx * dx + dy * dy + dz * dz, rec_idx));
+                            }
+                        }
+                    } else {
+                        for &rec_idx in bucket_recs {
+                            if postings.binary_search(&rec_idx).is_ok() {
+                                let rec = &self.records[rec_idx as usize];
+                                let dx = rec.xf - qxf;
+                                let dy = rec.yf - qyf;
+                                let dz = rec.zf - qzf;
+                                cands.push((dx * dx + dy * dy + dz * dz, rec_idx));
+                            }
+                        }
+                    }
+                    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    if cands.len() > 1
+                        && cands
+                            .windows(2)
+                            .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0))
+                    {
+                        cands.sort_by(|a, b| {
+                            let ra = &self.records[a.1 as usize];
+                            let rb = &self.records[b.1 as usize];
+                            let da_br = {
+                                let bx = BigRat::from_rat(ra.x).sub_br(&BigRat::from_rat(x));
+                                let by = BigRat::from_rat(ra.y).sub_br(&BigRat::from_rat(y));
+                                let bz = BigRat::from_rat(ra.z).sub_br(&BigRat::from_rat(z));
+                                bx.mul_br(&bx)
+                                    .add_br(&by.mul_br(&by))
+                                    .add_br(&bz.mul_br(&bz))
+                            };
+                            let db_br = {
+                                let bx = BigRat::from_rat(rb.x).sub_br(&BigRat::from_rat(x));
+                                let by = BigRat::from_rat(rb.y).sub_br(&BigRat::from_rat(y));
+                                let bz = BigRat::from_rat(rb.z).sub_br(&BigRat::from_rat(z));
+                                bx.mul_br(&bx)
+                                    .add_br(&by.mul_br(&by))
+                                    .add_br(&bz.mul_br(&bz))
+                            };
+                            da_br.cmp_br(&db_br).then_with(|| a.1.cmp(&b.1))
+                        });
+                    }
+                    cands.truncate(k);
+                    cands
+                } else {
+                    Vec::new()
+                }
             } else {
-                f64::INFINITY
+                let k_fetch = k.saturating_add(16).min(self.records.len());
+                let mut raw = vec![(0.0f64, 0u32); k_fetch];
+                let written = self.buckets[v_idx].knn_raw(
+                    x.to_f64(),
+                    y.to_f64(),
+                    z.to_f64(),
+                    k_fetch,
+                    &mut raw,
+                );
+                raw.truncate(written);
+                let kth_f64 = if written >= k {
+                    raw[k - 1].0
+                } else {
+                    f64::INFINITY
+                };
+                let boundary_tie = written == k_fetch
+                    && (raw[k_fetch - 1].0 - kth_f64).abs() <= 1e-12 * kth_f64.max(1.0);
+                if boundary_tie {
+                    let qxf = x.to_f64();
+                    let qyf = y.to_f64();
+                    let qzf = z.to_f64();
+                    raw = self
+                        .records
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.verdict_idx == Some(v_idx))
+                        .map(|(ri, r)| {
+                            let dx = r.xf - qxf;
+                            let dy = r.yf - qyf;
+                            let dz = r.zf - qzf;
+                            (dx * dx + dy * dy + dz * dz, ri as u32)
+                        })
+                        .collect();
+                }
+                // Verify any exact floating-point distance ties in arbitrary-precision BigRat
+                if raw.len() > 1
+                    && (boundary_tie
+                        || raw
+                            .windows(2)
+                            .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0)))
+                {
+                    raw.sort_by(|a, b| {
+                        let ra = &self.records[a.1 as usize];
+                        let rb = &self.records[b.1 as usize];
+                        let da_br = {
+                            let bx = BigRat::from_rat(ra.x).sub_br(&BigRat::from_rat(x));
+                            let by = BigRat::from_rat(ra.y).sub_br(&BigRat::from_rat(y));
+                            let bz = BigRat::from_rat(ra.z).sub_br(&BigRat::from_rat(z));
+                            bx.mul_br(&bx)
+                                .add_br(&by.mul_br(&by))
+                                .add_br(&bz.mul_br(&bz))
+                        };
+                        let db_br = {
+                            let bx = BigRat::from_rat(rb.x).sub_br(&BigRat::from_rat(x));
+                            let by = BigRat::from_rat(rb.y).sub_br(&BigRat::from_rat(y));
+                            let bz = BigRat::from_rat(rb.z).sub_br(&BigRat::from_rat(z));
+                            bx.mul_br(&bx)
+                                .add_br(&by.mul_br(&by))
+                                .add_br(&bz.mul_br(&bz))
+                        };
+                        da_br.cmp_br(&db_br).then_with(|| a.1.cmp(&b.1))
+                    });
+                }
+                raw.truncate(k);
+                raw
             };
-            let boundary_tie = written == k_fetch
-                && (raw[k_fetch - 1].0 - kth_f64).abs() <= 1e-12 * kth_f64.max(1.0);
-            if boundary_tie {
-                let qxf = x.to_f64();
-                let qyf = y.to_f64();
-                let qzf = z.to_f64();
-                raw = self
-                    .records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.verdict_idx == Some(v_idx))
-                    .map(|(ri, r)| {
-                        let dx = r.xf - qxf;
-                        let dy = r.yf - qyf;
-                        let dz = r.zf - qzf;
-                        (dx * dx + dy * dy + dz * dz, ri as u32)
-                    })
-                    .collect();
-            }
-            // Verify any exact floating-point distance ties in arbitrary-precision BigRat
-            if raw.len() > 1
-                && (boundary_tie
-                    || raw
-                        .windows(2)
-                        .any(|w| (w[0].0 - w[1].0).abs() <= 1e-12 * w[1].0.max(1.0)))
-            {
-                raw.sort_by(|a, b| {
-                    let ra = &self.records[a.1 as usize];
-                    let rb = &self.records[b.1 as usize];
-                    let da_br = {
-                        let bx = BigRat::from_rat(ra.x).sub_br(&BigRat::from_rat(x));
-                        let by = BigRat::from_rat(ra.y).sub_br(&BigRat::from_rat(y));
-                        let bz = BigRat::from_rat(ra.z).sub_br(&BigRat::from_rat(z));
-                        bx.mul_br(&bx)
-                            .add_br(&by.mul_br(&by))
-                            .add_br(&bz.mul_br(&bz))
-                    };
-                    let db_br = {
-                        let bx = BigRat::from_rat(rb.x).sub_br(&BigRat::from_rat(x));
-                        let by = BigRat::from_rat(rb.y).sub_br(&BigRat::from_rat(y));
-                        let bz = BigRat::from_rat(rb.z).sub_br(&BigRat::from_rat(z));
-                        bx.mul_br(&bx)
-                            .add_br(&by.mul_br(&by))
-                            .add_br(&bz.mul_br(&bz))
-                    };
-                    da_br.cmp_br(&db_br).then_with(|| a.1.cmp(&b.1))
-                });
-            }
-            raw.truncate(k);
             for (d2_f, rec_idx) in raw {
                 let r_i = rec_idx as usize;
                 let rec = &self.records[r_i];
@@ -4270,5 +4386,106 @@ mod tests {
             assert!(parse_records_3d_jsonl(bad, &new_spec).is_err());
             assert!(diff_cond3d_jsonl(&old_spec, &new_spec, bad, Rat::from_int(5), 5).is_err());
         }
+    }
+
+    #[test]
+    fn rare_bucket_3d_flat_scan_and_selectivity_tag_filter_match_bruteforce() {
+        let spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let mut inputs = Vec::new();
+        // 300 records in healthy with "common" (+ 3 with "rare_tag")
+        for i in 0..300usize {
+            let mut tags = vec!["common".to_string()];
+            if i == 11 || i == 99 || i == 222 {
+                tags.push("rare_tag".to_string());
+            }
+            inputs.push(Record3DInput {
+                id: format!("h_{}", i),
+                x: Rat::new((50 + (i % 200)) as i128, 10).unwrap(),
+                y: Rat::new((50 + (i % 150)) as i128, 10).unwrap(),
+                z: Rat::new((50 + (i % 100)) as i128, 10).unwrap(),
+                tags,
+            });
+        }
+        // 30 rare-bucket records in shed all carrying "common"
+        for i in 0..30usize {
+            inputs.push(Record3DInput {
+                id: format!("s_{}", i),
+                x: Rat::new((910 + (i % 8) * 10) as i128, 10).unwrap(),
+                y: Rat::new((100 + (i % 10) * 10) as i128, 10).unwrap(),
+                z: Rat::new((100 + (i % 5) * 10) as i128, 10).unwrap(),
+                tags: vec!["common".to_string()],
+            });
+        }
+        let idx = Cond3DIndex::build(spec, &inputs).unwrap();
+        let shed_vi = idx.verdicts.iter().position(|v| v == "shed").unwrap();
+        assert_eq!(idx.buckets[shed_vi].nx, 1);
+        assert_eq!(idx.buckets[shed_vi].ny, 1);
+        assert_eq!(idx.buckets[shed_vi].nz, 1);
+
+        // Flat scan k-NN parity
+        let mut got = [(0.0f64, 0u32); 6];
+        let (_, cnt) = idx
+            .locate3d_knn_raw(
+                Rat::from_int(94),
+                Rat::from_int(14),
+                Rat::from_int(12),
+                6,
+                &mut got,
+            )
+            .unwrap();
+        assert_eq!(cnt, 6);
+        let (qxf, qyf, qzf) = (94.0f64, 14.0f64, 12.0f64);
+        let mut bf: Vec<(f64, u32)> = idx.buckets[shed_vi]
+            .rec_indices
+            .iter()
+            .map(|&ri| {
+                let r = &idx.records[ri as usize];
+                (
+                    (r.xf - qxf).powi(2) + (r.yf - qyf).powi(2) + (r.zf - qzf).powi(2),
+                    ri,
+                )
+            })
+            .collect();
+        bf.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        bf.truncate(6);
+        assert_eq!(&got[..cnt], bf.as_slice());
+
+        // Rare-tag on large bucket
+        let rare = idx
+            .locate3d_filtered(
+                Rat::from_int(15),
+                Rat::from_int(12),
+                Rat::from_int(10),
+                5,
+                Some("rare_tag"),
+            )
+            .unwrap();
+        assert_eq!(rare.neighbors.len(), 3);
+        assert_eq!(rare.cliff_violations, 0);
+
+        // Common-tag on rare bucket
+        let common = idx
+            .locate3d_filtered(
+                Rat::from_int(94),
+                Rat::from_int(14),
+                Rat::from_int(12),
+                5,
+                Some("common"),
+            )
+            .unwrap();
+        assert_eq!(common.neighbors.len(), 5);
+        assert_eq!(common.cliff_violations, 0);
+
+        // Unknown tag
+        let miss = idx
+            .locate3d_filtered(
+                Rat::from_int(94),
+                Rat::from_int(14),
+                Rat::from_int(12),
+                5,
+                Some("no_such_tag"),
+            )
+            .unwrap();
+        assert!(miss.neighbors.is_empty());
     }
 }
