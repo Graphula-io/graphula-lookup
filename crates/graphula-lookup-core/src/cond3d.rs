@@ -1560,6 +1560,13 @@ pub fn parse_records_3d_jsonl(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClauseBoxState {
+    AlwaysTrue,
+    AlwaysFalse,
+    Mixed,
+}
+
 #[derive(Debug, Clone)]
 pub struct FastClause3D {
     pub fast: Option<(i128, i128, i128, i128)>,
@@ -1745,6 +1752,69 @@ impl FastClause3D {
         let rhs = re.mul_br(&re).mul_br(&norm_sq);
         lhs.cmp_br(&rhs) != Ordering::Greater
     }
+
+    #[inline]
+    pub(crate) fn eval_box_f64_conservative(
+        &self,
+        bx0: f64,
+        bx1: f64,
+        by0: f64,
+        by1: f64,
+        bz0: f64,
+        bz1: f64,
+    ) -> ClauseBoxState {
+        let (a, b, d, c) = (self.a_f, self.b_f, self.d_f, self.c_f);
+        let ax0 = a * bx0;
+        let ax1 = a * bx1;
+        let by0v = b * by0;
+        let by1v = b * by1;
+        let dz0 = d * bz0;
+        let dz1 = d * bz1;
+        let f_max = ax0.max(ax1) + by0v.max(by1v) + dz0.max(dz1) - c;
+        let f_min = ax0.min(ax1) + by0v.min(by1v) + dz0.min(dz1) - c;
+        let err = 64.0
+            * f64::EPSILON
+            * (a.abs() * bx0.abs().max(bx1.abs())
+                + b.abs() * by0.abs().max(by1.abs())
+                + d.abs() * bz0.abs().max(bz1.abs())
+                + c.abs()
+                + 1.0);
+        if !f_max.is_finite() || !f_min.is_finite() || !err.is_finite() {
+            return ClauseBoxState::Mixed;
+        }
+        if f_max + err < 0.0 {
+            ClauseBoxState::AlwaysTrue
+        } else if f_min - err > 0.0 {
+            ClauseBoxState::AlwaysFalse
+        } else {
+            ClauseBoxState::Mixed
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eval_box_exact(
+        &self,
+        x0: Rat,
+        x1: Rat,
+        y0: Rat,
+        y1: Rat,
+        z0: Rat,
+        z1: Rat,
+    ) -> ClauseBoxState {
+        let c0 = self.fallback.coeffs[0];
+        let c1 = self.fallback.coeffs[1];
+        let c2 = self.fallback.coeffs[2];
+        let (max_x, min_x) = if c0 >= Rat::ZERO { (x1, x0) } else { (x0, x1) };
+        let (max_y, min_y) = if c1 >= Rat::ZERO { (y1, y0) } else { (y0, y1) };
+        let (max_z, min_z) = if c2 >= Rat::ZERO { (z1, z0) } else { (z0, z1) };
+        if self.matches_fast(max_x, max_y, max_z) {
+            ClauseBoxState::AlwaysTrue
+        } else if !self.matches_fast(min_x, min_y, min_z) {
+            ClauseBoxState::AlwaysFalse
+        } else {
+            ClauseBoxState::Mixed
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1793,6 +1863,76 @@ impl FastSpec3D {
             }
         }
         Some((self.rules.len(), self.default_verdict_idx))
+    }
+
+    pub(crate) fn classify_cell_box_conservative(
+        &self,
+        spec: &Cond3DSpec,
+        bx0: f64,
+        bx1: f64,
+        by0: f64,
+        by1: f64,
+        bz0: f64,
+        bz1: f64,
+    ) -> Option<usize> {
+        let x0 = spec.min_x.to_f64();
+        let x1 = spec.max_x.to_f64();
+        let y0 = spec.min_y.to_f64();
+        let y1 = spec.max_y.to_f64();
+        let z0 = spec.min_z.to_f64();
+        let z1 = spec.max_z.to_f64();
+        let mx = 64.0 * f64::EPSILON * (x1 - x0).abs().max(x0.abs()).max(x1.abs()).max(1.0);
+        let my = 64.0 * f64::EPSILON * (y1 - y0).abs().max(y0.abs()).max(y1.abs()).max(1.0);
+        let mz = 64.0 * f64::EPSILON * (z1 - z0).abs().max(z0.abs()).max(z1.abs()).max(1.0);
+        if bx0 <= x0 + mx
+            || bx1 >= x1 - mx
+            || by0 <= y0 + my
+            || by1 >= y1 - my
+            || bz0 <= z0 + mz
+            || bz1 >= z1 - mz
+        {
+            return None;
+        }
+
+        let mut possible_verdict: Option<usize> = None;
+        for (rv_idx, clauses) in &self.rules {
+            let mut any_false = false;
+            let mut all_true = true;
+            for cl in clauses {
+                match cl.eval_box_f64_conservative(bx0, bx1, by0, by1, bz0, bz1) {
+                    ClauseBoxState::AlwaysFalse => {
+                        any_false = true;
+                        break;
+                    }
+                    ClauseBoxState::Mixed => {
+                        all_true = false;
+                    }
+                    ClauseBoxState::AlwaysTrue => {}
+                }
+            }
+            if any_false {
+                continue;
+            }
+            if all_true {
+                return if possible_verdict.is_none() || possible_verdict == Some(*rv_idx) {
+                    Some(*rv_idx)
+                } else {
+                    None
+                };
+            }
+            match possible_verdict {
+                None => possible_verdict = Some(*rv_idx),
+                Some(prev) if prev != *rv_idx => {
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+        match possible_verdict {
+            None => Some(self.default_verdict_idx),
+            Some(prev) if prev == self.default_verdict_idx => Some(self.default_verdict_idx),
+            Some(_) => None,
+        }
     }
 }
 
@@ -2308,6 +2448,85 @@ pub struct Cond3DIndex {
 }
 
 #[derive(Debug, Clone)]
+pub struct Cond3DPolicyUpdateReport {
+    pub old_graph_id: String,
+    pub new_graph_id: String,
+    pub n_records: usize,
+    pub cells_total: usize,
+    pub cells_skipped_locked: usize,
+    pub records_skipped_locked: usize,
+    pub records_reclassified: usize,
+    pub records_flipped: usize,
+    pub buckets_total: usize,
+    pub buckets_reused: usize,
+    pub buckets_rebuilt: usize,
+    pub elapsed_us: f64,
+}
+
+impl Cond3DPolicyUpdateReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("cond3d_policy_update".to_string()),
+        );
+        m.insert(
+            "old_graph_id".to_string(),
+            JsonValue::Str(self.old_graph_id.clone()),
+        );
+        m.insert(
+            "new_graph_id".to_string(),
+            JsonValue::Str(self.new_graph_id.clone()),
+        );
+        m.insert(
+            "n_records".to_string(),
+            JsonValue::Int(self.n_records as i128),
+        );
+        m.insert(
+            "cells_total".to_string(),
+            JsonValue::Int(self.cells_total as i128),
+        );
+        m.insert(
+            "cells_skipped_locked".to_string(),
+            JsonValue::Int(self.cells_skipped_locked as i128),
+        );
+        m.insert(
+            "records_skipped_locked".to_string(),
+            JsonValue::Int(self.records_skipped_locked as i128),
+        );
+        m.insert(
+            "records_reclassified".to_string(),
+            JsonValue::Int(self.records_reclassified as i128),
+        );
+        m.insert(
+            "records_flipped".to_string(),
+            JsonValue::Int(self.records_flipped as i128),
+        );
+        m.insert(
+            "buckets_total".to_string(),
+            JsonValue::Int(self.buckets_total as i128),
+        );
+        m.insert(
+            "buckets_reused".to_string(),
+            JsonValue::Int(self.buckets_reused as i128),
+        );
+        m.insert(
+            "buckets_rebuilt".to_string(),
+            JsonValue::Int(self.buckets_rebuilt as i128),
+        );
+        m.insert(
+            "elapsed_us".to_string(),
+            JsonValue::RawFloat(format!("{:.4}", self.elapsed_us)),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Cond3DBenchReport {
     pub graph_id: String,
     pub n_records: usize,
@@ -2506,6 +2725,299 @@ impl Cond3DIndex {
 
     pub fn outside_scope_count(&self) -> usize {
         self.outside_scope_records
+    }
+
+    /// Incrementally update this index to `new_spec` using conservative CSR cell-box locking
+    /// so untouched cells and buckets avoid reclassification and spatial rebuilds.
+    /// Fails closed before mutating `self` if axes mismatch or breakpoint computation fails.
+    pub fn update_spec(
+        &mut self,
+        new_spec: Cond3DSpec,
+    ) -> Result<Cond3DPolicyUpdateReport, LookupError> {
+        let t0 = Instant::now();
+        if new_spec.axis_x != self.spec.axis_x
+            || new_spec.axis_y != self.spec.axis_y
+            || new_spec.axis_z != self.spec.axis_z
+        {
+            return Err(LookupError(format!(
+                "cond3d update_spec axis mismatch: old=({}, {}, {}) new=({}, {}, {})",
+                self.spec.axis_x,
+                self.spec.axis_y,
+                self.spec.axis_z,
+                new_spec.axis_x,
+                new_spec.axis_y,
+                new_spec.axis_z
+            )));
+        }
+        let new_critical_z = new_spec.critical_z_breakpoints()?;
+        let new_fast = FastSpec3D::compile(&new_spec);
+        let old_graph_id = self.spec.graph_id.clone();
+        let new_graph_id = new_spec.graph_id.clone();
+        let n_old = self.verdicts.len();
+        let n_new = new_fast.verdicts.len();
+
+        let old_to_new: Vec<Option<usize>> = self
+            .verdicts
+            .iter()
+            .map(|v| new_fast.verdicts.binary_search_by(|k| k.as_str().cmp(v)).ok())
+            .collect();
+        let new_to_old: Vec<Option<usize>> = new_fast
+            .verdicts
+            .iter()
+            .map(|v| self.verdicts.binary_search_by(|k| k.as_str().cmp(v)).ok())
+            .collect();
+
+        let mut cells_total = 0usize;
+        let mut cells_skipped_locked = 0usize;
+        let mut records_skipped_locked = 0usize;
+        let mut records_reclassified = 0usize;
+        let mut records_flipped = 0usize;
+        let mut bucket_dirty = vec![false; n_new];
+        let mut incoming: Vec<Vec<u32>> = vec![Vec::new(); n_new];
+        let mut new_outside_indices: Vec<u32> = Vec::new();
+        let mut moved = vec![false; self.records.len()];
+
+        for (ov, bucket) in self.buckets.iter().enumerate() {
+            let mapped_ov = old_to_new[ov];
+            if bucket.rec_indices.is_empty() {
+                continue;
+            }
+            if mapped_ov.is_none() {
+                // Old verdict vanished from new_spec; every record in this bucket must flip.
+                for cz in 0..bucket.nz {
+                    for cy in 0..bucket.ny {
+                        for cx in 0..bucket.nx {
+                            let flat = (cz * bucket.ny + cy) * bucket.nx + cx;
+                            let start = bucket.cell_offsets[flat] as usize;
+                            let end = bucket.cell_offsets[flat + 1] as usize;
+                            if start == end {
+                                continue;
+                            }
+                            cells_total += 1;
+                            let (x0, x1) = cell_bounds_f64(
+                                cx,
+                                bucket.nx,
+                                bucket.x_min_f,
+                                bucket.x_max_f,
+                                bucket.step_x,
+                            );
+                            let (y0, y1) = cell_bounds_f64(
+                                cy,
+                                bucket.ny,
+                                bucket.y_min_f,
+                                bucket.y_max_f,
+                                bucket.step_y,
+                            );
+                            let (z0, z1) = cell_bounds_f64(
+                                cz,
+                                bucket.nz,
+                                bucket.z_min_f,
+                                bucket.z_max_f,
+                                bucket.step_z,
+                            );
+                            if let Some(locked_nv) = new_fast.classify_cell_box_conservative(
+                                &new_spec,
+                                x0 - bucket.pad_x,
+                                x1 + bucket.pad_x,
+                                y0 - bucket.pad_y,
+                                y1 + bucket.pad_y,
+                                z0 - bucket.pad_z,
+                                z1 + bucket.pad_z,
+                            ) {
+                                cells_skipped_locked += 1;
+                                records_skipped_locked += end - start;
+                                records_flipped += end - start;
+                                bucket_dirty[locked_nv] = true;
+                                for &ri in &bucket.rec_indices[start..end] {
+                                    moved[ri as usize] = true;
+                                    self.records[ri as usize].verdict_idx = Some(locked_nv);
+                                    incoming[locked_nv].push(ri);
+                                }
+                            } else {
+                                for &ri in &bucket.rec_indices[start..end] {
+                                    moved[ri as usize] = true;
+                                    records_reclassified += 1;
+                                    records_flipped += 1;
+                                    let rec = &mut self.records[ri as usize];
+                                    let nv_opt =
+                                        new_fast.eval_exact(&new_spec, rec.x, rec.y, rec.z).map(|(_, vi)| vi);
+                                    rec.verdict_idx = nv_opt;
+                                    match nv_opt {
+                                        Some(nv) => {
+                                            bucket_dirty[nv] = true;
+                                            incoming[nv].push(ri);
+                                        }
+                                        None => new_outside_indices.push(ri),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let same_nv = mapped_ov.unwrap();
+            for cz in 0..bucket.nz {
+                for cy in 0..bucket.ny {
+                    for cx in 0..bucket.nx {
+                        let flat = (cz * bucket.ny + cy) * bucket.nx + cx;
+                        let start = bucket.cell_offsets[flat] as usize;
+                        let end = bucket.cell_offsets[flat + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+                        cells_total += 1;
+                        let (x0, x1) = cell_bounds_f64(
+                            cx,
+                            bucket.nx,
+                            bucket.x_min_f,
+                            bucket.x_max_f,
+                            bucket.step_x,
+                        );
+                        let (y0, y1) = cell_bounds_f64(
+                            cy,
+                            bucket.ny,
+                            bucket.y_min_f,
+                            bucket.y_max_f,
+                            bucket.step_y,
+                        );
+                        let (z0, z1) = cell_bounds_f64(
+                            cz,
+                            bucket.nz,
+                            bucket.z_min_f,
+                            bucket.z_max_f,
+                            bucket.step_z,
+                        );
+                        if let Some(locked_nv) = new_fast.classify_cell_box_conservative(
+                            &new_spec,
+                            x0 - bucket.pad_x,
+                            x1 + bucket.pad_x,
+                            y0 - bucket.pad_y,
+                            y1 + bucket.pad_y,
+                            z0 - bucket.pad_z,
+                            z1 + bucket.pad_z,
+                        ) {
+                            cells_skipped_locked += 1;
+                            records_skipped_locked += end - start;
+                            if locked_nv != same_nv {
+                                records_flipped += end - start;
+                                bucket_dirty[same_nv] = true;
+                                bucket_dirty[locked_nv] = true;
+                                for &ri in &bucket.rec_indices[start..end] {
+                                    moved[ri as usize] = true;
+                                    self.records[ri as usize].verdict_idx = Some(locked_nv);
+                                    incoming[locked_nv].push(ri);
+                                }
+                            }
+                        } else {
+                            for &ri in &bucket.rec_indices[start..end] {
+                                records_reclassified += 1;
+                                let rec = &mut self.records[ri as usize];
+                                let nv_opt = new_fast
+                                    .eval_exact(&new_spec, rec.x, rec.y, rec.z)
+                                    .map(|(_, vi)| vi);
+                                if nv_opt != Some(same_nv) {
+                                    moved[ri as usize] = true;
+                                    records_flipped += 1;
+                                    bucket_dirty[same_nv] = true;
+                                    rec.verdict_idx = nv_opt;
+                                    match nv_opt {
+                                        Some(nv) => {
+                                            bucket_dirty[nv] = true;
+                                            incoming[nv].push(ri);
+                                        }
+                                        None => new_outside_indices.push(ri),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Re-evaluate previously outside-domain records in case the new domain expanded.
+        for &ri in &self.outside_indices {
+            records_reclassified += 1;
+            let rec = &mut self.records[ri as usize];
+            let nv_opt = new_fast
+                .eval_exact(&new_spec, rec.x, rec.y, rec.z)
+                .map(|(_, vi)| vi);
+            rec.verdict_idx = nv_opt;
+            match nv_opt {
+                Some(nv) => {
+                    records_flipped += 1;
+                    bucket_dirty[nv] = true;
+                    incoming[nv].push(ri);
+                }
+                None => new_outside_indices.push(ri),
+            }
+        }
+
+        let mut old_buckets = std::mem::take(&mut self.buckets);
+        let mut new_buckets: Vec<VerdictBucket3D> = Vec::with_capacity(n_new);
+        let mut buckets_reused = 0usize;
+        let mut buckets_rebuilt = 0usize;
+        let mut old_slots: Vec<Option<VerdictBucket3D>> =
+            old_buckets.drain(..).map(Some).collect();
+        debug_assert_eq!(old_slots.len(), n_old);
+
+        for (nv, &ov_opt) in new_to_old.iter().enumerate() {
+            if !bucket_dirty[nv] {
+                if let Some(ov) = ov_opt {
+                    let reused = old_slots[ov].take().unwrap();
+                    if ov != nv {
+                        for &ri in &reused.rec_indices {
+                            self.records[ri as usize].verdict_idx = Some(nv);
+                        }
+                    }
+                    new_buckets.push(reused);
+                    buckets_reused += 1;
+                    continue;
+                }
+            }
+            buckets_rebuilt += 1;
+            let mut list = std::mem::take(&mut incoming[nv]);
+            if let Some(ov) = ov_opt {
+                if let Some(old_b) = old_slots[ov].take() {
+                    for ri in old_b.rec_indices {
+                        if !moved[ri as usize] {
+                            self.records[ri as usize].verdict_idx = Some(nv);
+                            list.push(ri);
+                        }
+                    }
+                }
+            }
+            list.sort_unstable();
+            new_buckets.push(VerdictBucket3D::build(list, &self.records));
+        }
+
+        let outside_count = new_outside_indices.len();
+        let in_domain_count = self.records.len() - outside_count;
+        self.verdicts = new_fast.verdicts.clone();
+        self.spec = new_spec;
+        self.critical_z = new_critical_z;
+        self.fast_spec = new_fast;
+        self.buckets = new_buckets;
+        self.outside_indices = new_outside_indices;
+        self.outside_scope_records = outside_count;
+        self.in_domain_records = in_domain_count;
+
+        Ok(Cond3DPolicyUpdateReport {
+            old_graph_id,
+            new_graph_id,
+            n_records: self.records.len(),
+            cells_total,
+            cells_skipped_locked,
+            records_skipped_locked,
+            records_reclassified,
+            records_flipped,
+            buckets_total: n_new,
+            buckets_reused,
+            buckets_rebuilt,
+            elapsed_us: t0.elapsed().as_secs_f64() * 1e6,
+        })
     }
 
     #[inline]
@@ -4487,5 +4999,119 @@ mod tests {
             )
             .unwrap();
         assert!(miss.neighbors.is_empty());
+    }
+
+    #[test]
+    fn cond3d_update_spec_matches_fresh_build_and_reuses_untouched_buckets() {
+        let base_spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let mut st: u64 = 0x517C_C1B7_2722_0A95;
+        let mut inputs = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            let x = Rat::new((splitmix64(&mut st) % 1200) as i128 - 100, 10).unwrap();
+            let y = Rat::new((splitmix64(&mut st) % 1001) as i128, 10).unwrap();
+            let z = Rat::new((splitmix64(&mut st) % 1001) as i128, 10).unwrap();
+            inputs.push(Record3DInput {
+                id: format!("rec_{}", i),
+                x,
+                y,
+                z,
+                tags: vec![],
+            });
+        }
+
+        // 1. Axis mismatch must fail closed without mutating self
+        let mut idx_keep = Cond3DIndex::build(base_spec.clone(), &inputs).unwrap();
+        let mut bad_axis = base_spec.clone();
+        bad_axis.axis_x = "err_x".to_string();
+        assert!(idx_keep.update_spec(bad_axis).is_err());
+        assert_eq!(idx_keep.spec.graph_id, base_spec.graph_id);
+
+        // 2. Identical / zero-flip update reuses all buckets
+        let rep_noop = idx_keep.update_spec(base_spec.clone()).unwrap();
+        assert_eq!(rep_noop.records_flipped, 0);
+        assert_eq!(rep_noop.buckets_reused, rep_noop.buckets_total);
+        assert_eq!(rep_noop.buckets_rebuilt, 0);
+
+        // 3. Threshold + oblique slope shift (fleet v1 -> v2) matches fresh build bit-for-bit
+        let v2_spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-v2-policy.json")).unwrap();
+        let mut inc_idx = Cond3DIndex::build(base_spec.clone(), &inputs).unwrap();
+        let rep_v2 = inc_idx.update_spec(v2_spec.clone()).unwrap();
+        let fresh_v2 = Cond3DIndex::build(v2_spec.clone(), &inputs).unwrap();
+        assert_eq!(inc_idx.in_domain_count(), fresh_v2.in_domain_count());
+        assert_eq!(inc_idx.outside_scope_count(), fresh_v2.outside_scope_count());
+        assert_eq!(inc_idx.verdicts, fresh_v2.verdicts);
+        assert!(rep_v2.records_flipped > 0);
+        assert!(rep_v2.cells_skipped_locked > 0);
+        for (ri, (a, b)) in inc_idx
+            .records
+            .iter()
+            .zip(fresh_v2.records.iter())
+            .enumerate()
+        {
+            assert_eq!(a.verdict_idx, b.verdict_idx, "record {} mismatch", ri);
+        }
+
+        let mut buf_a = [(0.0f64, 0u32); 5];
+        let mut buf_b = [(0.0f64, 0u32); 5];
+        for _ in 0..100 {
+            let qx = Rat::new((splitmix64(&mut st) % 1001) as i128, 10).unwrap();
+            let qy = Rat::new((splitmix64(&mut st) % 1001) as i128, 10).unwrap();
+            let qz = Rat::new((splitmix64(&mut st) % 1001) as i128, 10).unwrap();
+            let a = inc_idx.locate3d_knn_raw(qx, qy, qz, 5, &mut buf_a);
+            let b = fresh_v2.locate3d_knn_raw(qx, qy, qz, 5, &mut buf_b);
+            assert_eq!(a, b);
+            if let Some((_, cnt)) = a {
+                assert_eq!(&buf_a[..cnt], &buf_b[..cnt]);
+            }
+        }
+
+        // 4. Add a new verdict & expand domain, then remove it & shrink domain
+        let added_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "fleet-expanded",
+          "output": "verdict",
+          "axis_x": {"name": "error_rate", "min": "-10", "max": "110"},
+          "axis_y": {"name": "latency", "min": "0", "max": "100"},
+          "axis_z": {"name": "queue_depth", "min": "0", "max": "100"},
+          "default": "healthy",
+          "rules": [
+            {"id": "crit", "verdict": "aaa_critical", "when": "error_rate >= 95 && queue_depth >= 80"},
+            {"id": "shed", "verdict": "shed", "when": "error_rate >= 85"}
+          ]
+        }"#;
+        let added_spec = Cond3DSpec::from_json_str(added_json).unwrap();
+        let rep_add = inc_idx.update_spec(added_spec.clone()).unwrap();
+        let fresh_add = Cond3DIndex::build(added_spec, &inputs).unwrap();
+        assert_eq!(inc_idx.verdicts, fresh_add.verdicts);
+        assert_eq!(inc_idx.in_domain_count(), fresh_add.in_domain_count());
+        assert_eq!(inc_idx.outside_scope_count(), fresh_add.outside_scope_count());
+        assert!(rep_add.buckets_rebuilt >= 1);
+        for (ri, (a, b)) in inc_idx
+            .records
+            .iter()
+            .zip(fresh_add.records.iter())
+            .enumerate()
+        {
+            assert_eq!(a.verdict_idx, b.verdict_idx, "expanded rec {} mismatch", ri);
+        }
+
+        // Shrink back & drop aaa_critical
+        let shrunk_spec = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        inc_idx.update_spec(shrunk_spec.clone()).unwrap();
+        let fresh_shrunk = Cond3DIndex::build(shrunk_spec, &inputs).unwrap();
+        assert_eq!(inc_idx.verdicts, fresh_shrunk.verdicts);
+        assert_eq!(inc_idx.in_domain_count(), fresh_shrunk.in_domain_count());
+        assert_eq!(
+            inc_idx.outside_scope_count(),
+            fresh_shrunk.outside_scope_count()
+        );
+        for (ri, (a, b)) in inc_idx
+            .records
+            .iter()
+            .zip(fresh_shrunk.records.iter())
+            .enumerate()
+        {
+            assert_eq!(a.verdict_idx, b.verdict_idx, "shrunk rec {} mismatch", ri);
+        }
     }
 }

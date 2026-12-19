@@ -18,8 +18,8 @@ pub use cond3d::{
     diff_cond3d, diff_cond3d_coords, diff_cond3d_jsonl, parse_records_3d_jsonl,
     run_cond3d_benchmark, Cond3DBenchReport, Cond3DCounterfactualReport, Cond3DDiffReport,
     Cond3DFlippedRecord, Cond3DIndex, Cond3DLocateReport, Cond3DNeighbor, Cond3DPartialReport,
-    Cond3DRule, Cond3DSlabFlip, Cond3DSpec, FastClause3D, Record3DInput, SliceInterval1D,
-    COND3D_SCHEMA_V1,
+    Cond3DPolicyUpdateReport, Cond3DRule, Cond3DSlabFlip, Cond3DSpec, FastClause3D, Record3DInput,
+    SliceInterval1D, COND3D_SCHEMA_V1,
 };
 pub use diff::{diff_atlases, AtlasDiffReport, FlippedRecord, FragileRecord};
 pub use error::LookupError;
@@ -27,7 +27,8 @@ pub use explorer::{export_cond3d_html, export_diff_html, export_explorer_html, E
 pub use index::{
     parse_records_jsonl, run_benchmark, BenchReport, CliffBandHit, CliffBandReport,
     CliffThresholdOut, CounterfactualReport, LocateReport, NeighborMatch, PartialIntervalOut,
-    PartialReport, RecordInput, RegimeIndex, RegimeStatsOut, StatsReport, LOOKUP_SCHEMA_V1,
+    PartialReport, PolicyUpdateReport, RecordInput, RegimeIndex, RegimeStatsOut, StatsReport,
+    LOOKUP_SCHEMA_V1,
 };
 pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
 pub use multi::{
