@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use crate::atlas::{Atlas2D, PartialAxis, RegimePolygon};
+use crate::atlas::{Atlas2D, BoxQueryReport, PartialAxis, RegimePolygon};
 use crate::error::LookupError;
 use crate::json::{parse_json, write_escaped_str, JsonValue};
 use crate::rational::{rat_to_string, Rat};
@@ -1166,6 +1166,17 @@ impl RegimeIndex {
     #[inline]
     pub fn locate_regime(&self, x: Rat, y: Rat) -> Option<usize> {
         self.atlas.classify_exact(x, y)
+    }
+
+    /// Exact box-through-cliff uncertainty query over `[x_lo, x_hi] x [y_lo, y_hi]`.
+    pub fn box_query(
+        &self,
+        x_lo: Rat,
+        x_hi: Rat,
+        y_lo: Rat,
+        y_hi: Rat,
+    ) -> Result<BoxQueryReport, LookupError> {
+        self.atlas.box_query(x_lo, x_hi, y_lo, y_hi)
     }
 
     /// Zero-allocation exact regime classification + same-regime `k`-NN into caller-owned `out`
@@ -3411,5 +3422,147 @@ mod tests {
         bad.axis_x = "wrong_axis".to_string();
         assert!(idx.update_atlas(bad).is_err());
         assert_eq!(idx.atlas.graph_id, v2.graph_id);
+    }
+
+    #[test]
+    fn box_query_2d_fast_path_shares_degenerate_and_fuzz_zero_false_invariance() {
+        let atlas = load_atlas("tiered-slo-atlas2d.json");
+        let idx = RegimeIndex::build(atlas, &[]);
+
+        // 1. Interior invariant box locks via fast path
+        let inv = idx
+            .box_query(
+                Rat::from_int(5),
+                Rat::from_int(15),
+                Rat::from_int(5),
+                Rat::from_int(15),
+            )
+            .unwrap();
+        assert_eq!(inv.status, "invariant");
+        assert!(inv.invariant);
+        assert!(!inv.escalate);
+        assert!(inv.fast_path_locked);
+        assert_eq!(inv.verdict.as_deref(), Some("healthy"));
+        assert_eq!(inv.box_entropy_bits, 0.0);
+        assert!(inv.crossed_cliffs.is_empty());
+
+        // 2. Cliff-straddling box around x=90 vertical cliff (y in [5, 15]: throttle vs shed)
+        let strad = idx
+            .box_query(
+                Rat::from_int(85),
+                Rat::from_int(95),
+                Rat::from_int(5),
+                Rat::from_int(15),
+            )
+            .unwrap();
+        assert_eq!(strad.status, "cliff_straddling");
+        assert!(!strad.invariant);
+        assert!(strad.escalate);
+        assert!(!strad.crossed_cliffs.is_empty());
+        assert!(strad.box_entropy_bits > 0.0);
+        let sum_shares: f64 = strad.verdict_shares.values().sum();
+        assert!((sum_shares - 1.0).abs() < 1e-4, "sum={}", sum_shares);
+
+        // 3. Partially outside domain escalates even if in-domain slice is pure
+        let part_oos = idx
+            .box_query(
+                Rat::from_int(-5),
+                Rat::from_int(10),
+                Rat::from_int(5),
+                Rat::from_int(15),
+            )
+            .unwrap();
+        assert!(part_oos.partially_outside_domain);
+        assert!(!part_oos.invariant);
+        assert!(part_oos.escalate);
+
+        // 4. Fully outside domain
+        let oos = idx
+            .box_query(
+                Rat::from_int(110),
+                Rat::from_int(120),
+                Rat::from_int(5),
+                Rat::from_int(15),
+            )
+            .unwrap();
+        assert_eq!(oos.status, "outsideScope");
+        assert!(!oos.invariant);
+        assert!(oos.escalate);
+
+        // 5. Degenerate 0D point & 1D segment
+        let pt = idx
+            .box_query(
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(pt.invariant);
+        assert_eq!(pt.verdict.as_deref(), Some("healthy"));
+
+        let seg_mix = idx
+            .box_query(
+                Rat::from_int(85),
+                Rat::from_int(95),
+                Rat::from_int(10),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(!seg_mix.invariant);
+        assert!(seg_mix.escalate);
+
+        // 6. Invalid min > max fails closed
+        assert!(idx
+            .box_query(
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(0),
+                Rat::from_int(10),
+            )
+            .is_err());
+
+        // 7. Randomized 200-box dense verification: strictly 0 false invariances
+        let mut st: u64 = 0xB0C5_2D00_2026_1218;
+        for bi in 0..200usize {
+            let cx = (splitmix64(&mut st) % 1001) as i128;
+            let cy = (splitmix64(&mut st) % 1001) as i128;
+            let rx = ((splitmix64(&mut st) % 120) + 1) as i128;
+            let ry = ((splitmix64(&mut st) % 120) + 1) as i128;
+            let x0 = Rat::new((cx - rx).max(0), 10).unwrap();
+            let x1 = Rat::new((cx + rx).min(1000), 10).unwrap();
+            let y0 = Rat::new((cy - ry).max(0), 10).unwrap();
+            let y1 = Rat::new((cy + ry).min(1000), 10).unwrap();
+            let rep = idx.box_query(x0, x1, y0, y1).unwrap();
+            if rep.invariant {
+                let want = rep.verdict.as_deref().unwrap();
+                for ix in 0..=4i128 {
+                    for iy in 0..=4i128 {
+                        let tx = x0
+                            .checked_add(
+                                x1.checked_sub(x0)
+                                    .unwrap()
+                                    .checked_mul(Rat::new(ix, 4).unwrap())
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        let ty = y0
+                            .checked_add(
+                                y1.checked_sub(y0)
+                                    .unwrap()
+                                    .checked_mul(Rat::new(iy, 4).unwrap())
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        let r = idx.atlas.classify_exact(tx, ty).unwrap();
+                        assert_eq!(
+                            idx.atlas.regimes[r].verdict, want,
+                            "false invariance box {} at ({}, {})",
+                            bi, tx, ty
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -12,8 +12,8 @@ use crate::index::{
 use crate::json::{parse_json, JsonObjectCursor, JsonValue};
 use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
 use crate::rules::{
-    extract_verdict_adjacencies, parse_linear_clause, partition_rect_by_rules, HalfSpace2DBr,
-    LinearClause,
+    clip_polygon_halfspace, extract_verdict_adjacencies, parse_linear_clause,
+    partition_rect_by_rules, polygon_area2_br, HalfSpace2DBr, LinearClause,
 };
 
 pub const COND3D_SCHEMA_V1: &str = "graphula-lookup.cond3d/v1";
@@ -857,6 +857,173 @@ pub fn diff_cond3d_jsonl(
 }
 
 #[derive(Debug, Clone)]
+pub struct Cond3DBoxReport {
+    pub graph_id: String,
+    pub status: String,
+    pub invariant: bool,
+    pub escalate: bool,
+    pub fast_path_locked: bool,
+    pub partially_outside_domain: bool,
+    pub x_min: String,
+    pub x_max: String,
+    pub y_min: String,
+    pub y_max: String,
+    pub z_min: String,
+    pub z_max: String,
+    pub verdict: Option<String>,
+    pub center_verdict: Option<String>,
+    pub reachable_verdicts: Vec<String>,
+    pub verdict_shares: BTreeMap<String, f64>,
+    pub box_entropy_bits: f64,
+    pub crossing_rules: Vec<String>,
+}
+
+impl Cond3DBoxReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("cond3d_box".to_string()));
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert("invariant".to_string(), JsonValue::Bool(self.invariant));
+        m.insert("escalate".to_string(), JsonValue::Bool(self.escalate));
+        m.insert(
+            "fast_path_locked".to_string(),
+            JsonValue::Bool(self.fast_path_locked),
+        );
+        m.insert(
+            "partially_outside_domain".to_string(),
+            JsonValue::Bool(self.partially_outside_domain),
+        );
+        m.insert("x_min".to_string(), JsonValue::Str(self.x_min.clone()));
+        m.insert("x_max".to_string(), JsonValue::Str(self.x_max.clone()));
+        m.insert("y_min".to_string(), JsonValue::Str(self.y_min.clone()));
+        m.insert("y_max".to_string(), JsonValue::Str(self.y_max.clone()));
+        m.insert("z_min".to_string(), JsonValue::Str(self.z_min.clone()));
+        m.insert("z_max".to_string(), JsonValue::Str(self.z_max.clone()));
+        m.insert(
+            "verdict".to_string(),
+            self.verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "center_verdict".to_string(),
+            self.center_verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "reachable_verdicts".to_string(),
+            JsonValue::Array(
+                self.reachable_verdicts
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        );
+        let shares = self
+            .verdict_shares
+            .iter()
+            .map(|(k, &v)| (k.clone(), JsonValue::RawFloat(format!("{:.6}", v))))
+            .collect();
+        m.insert("verdict_shares".to_string(), JsonValue::Object(shares));
+        m.insert(
+            "box_entropy_bits".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.box_entropy_bits)),
+        );
+        m.insert(
+            "crossing_rules".to_string(),
+            JsonValue::Array(
+                self.crossing_rules
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+fn poly_area2_f64_from_br(poly: &[[BigRat; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let a2 = polygon_area2_br(poly);
+    if let Ok(r) = a2.to_rat() {
+        return r.to_f64().max(0.0);
+    }
+    // Fallback to f64 shoelace when exact BigRat intermediate exceeds i128
+    let mut sum = 0.0f64;
+    for i in 0..poly.len() {
+        let j = (i + 1) % poly.len();
+        let (Ok(ax), Ok(ay), Ok(bx), Ok(by)) = (
+            poly[i][0].to_rat(),
+            poly[i][1].to_rat(),
+            poly[j][0].to_rat(),
+            poly[j][1].to_rat(),
+        ) else {
+            return 0.0;
+        };
+        sum += ax.to_f64() * by.to_f64() - bx.to_f64() * ay.to_f64();
+    }
+    sum.max(0.0)
+}
+
+fn slice_verdict_area2_f64(slice: &Atlas2D, u0: Rat, u1: Rat, v0: Rat, v1: Rat) -> BTreeMap<String, f64> {
+    let one = BigRat::from_i128(1);
+    let neg_one = BigRat::from_i128(-1);
+    let zero = BigRat::from_i128(0);
+    let bu1 = BigRat::from_rat(u1);
+    let nbu0 = BigRat::from_rat(u0).neg_br();
+    let bv1 = BigRat::from_rat(v1);
+    let nbv0 = BigRat::from_rat(v0).neg_br();
+    let mut areas: BTreeMap<String, f64> = BTreeMap::new();
+    for r in &slice.regimes {
+        let poly: Vec<[BigRat; 2]> = r
+            .vertices
+            .iter()
+            .map(|p| [BigRat::from_rat(p[0]), BigRat::from_rat(p[1])])
+            .collect();
+        let p1 = clip_polygon_halfspace(&poly, &one, &zero, &bu1);
+        let p2 = clip_polygon_halfspace(&p1, &neg_one, &zero, &nbu0);
+        let p3 = clip_polygon_halfspace(&p2, &zero, &one, &bv1);
+        let p4 = clip_polygon_halfspace(&p3, &zero, &neg_one, &nbv0);
+        if p4.len() >= 3 {
+            let a2 = poly_area2_f64_from_br(&p4);
+            if a2 > 0.0 {
+                *areas.entry(r.verdict.clone()).or_insert(0.0) += a2;
+            }
+        }
+    }
+    areas
+}
+
+fn entropy_bits_from_shares(shares: &BTreeMap<String, f64>) -> f64 {
+    let mut ent = 0.0f64;
+    for &p in shares.values() {
+        if p > 0.0 {
+            ent -= p * p.log2();
+        }
+    }
+    if ent.abs() < 1e-12 {
+        0.0
+    } else {
+        ent
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Cond3DLocateReport {
     pub graph_id: String,
     pub status: String,
@@ -1504,6 +1671,372 @@ impl Cond3DSpec {
 
     pub fn slice_at_y(&self, y: Rat) -> Result<Atlas2D, LookupError> {
         self.slice_at_axis(1, y)
+    }
+
+    /// Exact 3D box-through-cliff reachability query over `[x_lo, x_hi] x [y_lo, y_hi] x [z_lo, z_hi]`.
+    pub fn box_query3d(
+        &self,
+        x_lo: Rat,
+        x_hi: Rat,
+        y_lo: Rat,
+        y_hi: Rat,
+        z_lo: Rat,
+        z_hi: Rat,
+    ) -> Result<Cond3DBoxReport, LookupError> {
+        let fast = FastSpec3D::compile(self);
+        self.box_query3d_with_fast(&fast, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)
+    }
+
+    pub(crate) fn box_query3d_with_fast(
+        &self,
+        fast: &FastSpec3D,
+        x_lo: Rat,
+        x_hi: Rat,
+        y_lo: Rat,
+        y_hi: Rat,
+        z_lo: Rat,
+        z_hi: Rat,
+    ) -> Result<Cond3DBoxReport, LookupError> {
+        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            return Err(LookupError(format!(
+                "invalid 3D box bounds: x=[{}, {}], y=[{}, {}], z=[{}, {}] (require min <= max)",
+                rat_to_string(x_lo),
+                rat_to_string(x_hi),
+                rat_to_string(y_lo),
+                rat_to_string(y_hi),
+                rat_to_string(z_lo),
+                rat_to_string(z_hi)
+            )));
+        }
+
+        let partially_outside_domain = x_lo < self.min_x
+            || x_hi > self.max_x
+            || y_lo < self.min_y
+            || y_hi > self.max_y
+            || z_lo < self.min_z
+            || z_hi > self.max_z;
+        let ix0 = x_lo.max(self.min_x);
+        let ix1 = x_hi.min(self.max_x);
+        let iy0 = y_lo.max(self.min_y);
+        let iy1 = y_hi.min(self.max_y);
+        let iz0 = z_lo.max(self.min_z);
+        let iz1 = z_hi.min(self.max_z);
+
+        if ix0 > ix1 || iy0 > iy1 || iz0 > iz1 {
+            return Ok(Cond3DBoxReport {
+                graph_id: self.graph_id.clone(),
+                status: "outsideScope".to_string(),
+                invariant: false,
+                escalate: true,
+                fast_path_locked: false,
+                partially_outside_domain: true,
+                x_min: rat_to_string(x_lo),
+                x_max: rat_to_string(x_hi),
+                y_min: rat_to_string(y_lo),
+                y_max: rat_to_string(y_hi),
+                z_min: rat_to_string(z_lo),
+                z_max: rat_to_string(z_hi),
+                verdict: None,
+                center_verdict: None,
+                reachable_verdicts: Vec::new(),
+                verdict_shares: BTreeMap::new(),
+                box_entropy_bits: 0.0,
+                crossing_rules: Vec::new(),
+            });
+        }
+
+        let two = Rat::from_int(2);
+        let mx = ix0.checked_add(ix1)?.checked_div(two)?;
+        let my = iy0.checked_add(iy1)?.checked_div(two)?;
+        let mz = iz0.checked_add(iz1)?.checked_div(two)?;
+        let center_verdict = fast
+            .eval_exact(self, mx, my, mz)
+            .map(|(_, vi)| fast.verdicts[vi].clone());
+
+        // Fast path: exact rational interval evaluation across priority rules
+        let mut active_rules: Vec<Cond3DRule> = Vec::new();
+        let mut candidate_verdicts: BTreeSet<String> = BTreeSet::new();
+        let mut crossing_rules: Vec<String> = Vec::new();
+        let mut folded_default = self.default_verdict.clone();
+        let mut terminated_early = false;
+
+        for (ri, (rv_idx, clauses)) in fast.rules.iter().enumerate() {
+            let mut any_false = false;
+            let mut all_true = true;
+            for cl in clauses {
+                match cl.eval_box_exact(ix0, ix1, iy0, iy1, iz0, iz1) {
+                    ClauseBoxState::AlwaysFalse => {
+                        any_false = true;
+                        break;
+                    }
+                    ClauseBoxState::Mixed => {
+                        all_true = false;
+                    }
+                    ClauseBoxState::AlwaysTrue => {}
+                }
+            }
+            if any_false {
+                continue;
+            }
+            let rv_name = fast.verdicts[*rv_idx].clone();
+            if all_true {
+                candidate_verdicts.insert(rv_name.clone());
+                folded_default = rv_name;
+                terminated_early = true;
+                break;
+            }
+            candidate_verdicts.insert(rv_name);
+            crossing_rules.push(self.rules[ri].id.clone());
+            active_rules.push(self.rules[ri].clone());
+        }
+        if !terminated_early {
+            candidate_verdicts.insert(folded_default.clone());
+        }
+
+        if candidate_verdicts.len() == 1 {
+            let v = candidate_verdicts.into_iter().next().unwrap();
+            let mut shares = BTreeMap::new();
+            shares.insert(v.clone(), 1.0);
+            let invariant = !partially_outside_domain;
+            return Ok(Cond3DBoxReport {
+                graph_id: self.graph_id.clone(),
+                status: if invariant {
+                    "invariant"
+                } else {
+                    "cliff_straddling"
+                }
+                .to_string(),
+                invariant,
+                escalate: !invariant,
+                fast_path_locked: true,
+                partially_outside_domain,
+                x_min: rat_to_string(x_lo),
+                x_max: rat_to_string(x_hi),
+                y_min: rat_to_string(y_lo),
+                y_max: rat_to_string(y_hi),
+                z_min: rat_to_string(z_lo),
+                z_max: rat_to_string(z_hi),
+                verdict: if invariant { Some(v.clone()) } else { None },
+                center_verdict,
+                reachable_verdicts: vec![v],
+                verdict_shares: shares,
+                box_entropy_bits: 0.0,
+                crossing_rules,
+            });
+        }
+
+        // Exact sub-box resolution when interval test reports > 1 candidate verdicts
+        let fx_fixed = ix0 == ix1;
+        let fy_fixed = iy0 == iy1;
+        let fz_fixed = iz0 == iz1;
+        let fixed_count = fx_fixed as usize + fy_fixed as usize + fz_fixed as usize;
+
+        let mut reachable_set = BTreeSet::new();
+        let mut weights: BTreeMap<String, f64> = BTreeMap::new();
+
+        match fixed_count {
+            3 => {
+                if let Some(ref v) = center_verdict {
+                    reachable_set.insert(v.clone());
+                    weights.insert(v.clone(), 1.0);
+                }
+            }
+            2 => {
+                // Restricted 1D sweep over the single free axis
+                let (free_idx, lo_f, hi_f) = if !fx_fixed {
+                    (0usize, ix0, ix1)
+                } else if !fy_fixed {
+                    (1usize, iy0, iy1)
+                } else {
+                    (2usize, iz0, iz1)
+                };
+                let sub_spec = Cond3DSpec {
+                    graph_id: self.graph_id.clone(),
+                    output: self.output.clone(),
+                    axis_x: self.axis_x.clone(),
+                    min_x: if fx_fixed { self.min_x } else { ix0 },
+                    max_x: if fx_fixed { self.max_x } else { ix1 },
+                    axis_y: self.axis_y.clone(),
+                    min_y: if fy_fixed { self.min_y } else { iy0 },
+                    max_y: if fy_fixed { self.max_y } else { iy1 },
+                    axis_z: self.axis_z.clone(),
+                    min_z: if fz_fixed { self.min_z } else { iz0 },
+                    max_z: if fz_fixed { self.max_z } else { iz1 },
+                    default_verdict: folded_default,
+                    rules: active_rules,
+                };
+                let sub_idx = Cond3DIndex::build(sub_spec, &[])?;
+                let p_rep = sub_idx.partial_1d_sweep(
+                    free_idx,
+                    if fx_fixed { Some(ix0) } else { None },
+                    if fy_fixed { Some(iy0) } else { None },
+                    if fz_fixed { Some(iz0) } else { None },
+                )?;
+                let span_f = (hi_f.to_f64() - lo_f.to_f64()).max(1e-300);
+                for iv in p_rep.intervals_1d {
+                    let a = iv.lo.max(lo_f);
+                    let b = iv.hi.min(hi_f);
+                    if a > b {
+                        continue;
+                    }
+                    reachable_set.insert(iv.verdict.clone());
+                    let len = (b.to_f64() - a.to_f64()).max(0.0) / span_f;
+                    if len > 0.0 {
+                        *weights.entry(iv.verdict).or_insert(0.0) += len;
+                    }
+                }
+            }
+            1 => {
+                // Restricted 2D slice over the two free axes
+                let (fixed_idx, fixed_val, u0, u1, v0, v1) = if fx_fixed {
+                    (0usize, ix0, iy0, iy1, iz0, iz1)
+                } else if fy_fixed {
+                    (1usize, iy0, ix0, ix1, iz0, iz1)
+                } else {
+                    (2usize, iz0, ix0, ix1, iy0, iy1)
+                };
+                let sub_spec = Cond3DSpec {
+                    graph_id: self.graph_id.clone(),
+                    output: self.output.clone(),
+                    axis_x: self.axis_x.clone(),
+                    min_x: if fx_fixed { self.min_x } else { ix0 },
+                    max_x: if fx_fixed { self.max_x } else { ix1 },
+                    axis_y: self.axis_y.clone(),
+                    min_y: if fy_fixed { self.min_y } else { iy0 },
+                    max_y: if fy_fixed { self.max_y } else { iy1 },
+                    axis_z: self.axis_z.clone(),
+                    min_z: if fz_fixed { self.min_z } else { iz0 },
+                    max_z: if fz_fixed { self.max_z } else { iz1 },
+                    default_verdict: folded_default,
+                    rules: active_rules,
+                };
+                let sub_idx = Cond3DIndex::build(sub_spec, &[])?;
+                let slice = sub_idx.spec.slice_at_axis(fixed_idx, fixed_val)?;
+                sub_idx.collect_slice_verdicts(&slice, fixed_idx, fixed_val, &mut reachable_set)?;
+                let area2_map = slice_verdict_area2_f64(&slice, u0, u1, v0, v1);
+                for (v, a2) in area2_map {
+                    if a2 > 0.0 {
+                        reachable_set.insert(v.clone());
+                        *weights.entry(v).or_insert(0.0) += a2;
+                    }
+                }
+            }
+            _ => {
+                // Full 3D sub-box: exact critical-z breakpoints + slab seam coverage + open 3-point quadratic volume
+                let sub_spec = Cond3DSpec {
+                    graph_id: self.graph_id.clone(),
+                    output: self.output.clone(),
+                    axis_x: self.axis_x.clone(),
+                    min_x: ix0,
+                    max_x: ix1,
+                    axis_y: self.axis_y.clone(),
+                    min_y: iy0,
+                    max_y: iy1,
+                    axis_z: self.axis_z.clone(),
+                    min_z: iz0,
+                    max_z: iz1,
+                    default_verdict: folded_default,
+                    rules: active_rules,
+                };
+                let sub_idx = Cond3DIndex::build(sub_spec, &[])?;
+                let bps = &sub_idx.critical_z;
+                let four = Rat::from_int(4);
+                let three = Rat::from_int(3);
+
+                // Check every breakpoint slice for exact lower-dimensional / strict seams
+                for &zb in bps {
+                    let slice = sub_idx.spec.slice_at_z(zb)?;
+                    sub_idx.collect_slice_verdicts(&slice, 2, zb, &mut reachable_set)?;
+                }
+
+                // Check every slab midpoint and integrate exact 3D volume via open 3-point quadratic rule
+                for pair in bps.windows(2) {
+                    let za = pair[0];
+                    let zb = pair[1];
+                    if zb <= za {
+                        continue;
+                    }
+                    let dz = (zb.to_f64() - za.to_f64()).max(0.0);
+                    let z_mid = za.checked_add(zb)?.checked_div(two)?;
+                    let z_14 = three
+                        .checked_mul(za)?
+                        .checked_add(zb)?
+                        .checked_div(four)?;
+                    let z_34 = za
+                        .checked_add(three.checked_mul(zb)?)?
+                        .checked_div(four)?;
+
+                    let sl_mid = sub_idx.spec.slice_at_z(z_mid)?;
+                    sub_idx.collect_slice_verdicts(&sl_mid, 2, z_mid, &mut reachable_set)?;
+                    let sl_14 = sub_idx.spec.slice_at_z(z_14)?;
+                    let sl_34 = sub_idx.spec.slice_at_z(z_34)?;
+
+                    let a_14 = slice_verdict_area2_f64(&sl_14, ix0, ix1, iy0, iy1);
+                    let a_mid = slice_verdict_area2_f64(&sl_mid, ix0, ix1, iy0, iy1);
+                    let a_34 = slice_verdict_area2_f64(&sl_34, ix0, ix1, iy0, iy1);
+                    let mut slab_vs = BTreeSet::new();
+                    slab_vs.extend(a_14.keys().cloned());
+                    slab_vs.extend(a_mid.keys().cloned());
+                    slab_vs.extend(a_34.keys().cloned());
+
+                    for v in slab_vs {
+                        let f14 = a_14.get(&v).copied().unwrap_or(0.0);
+                        let fmid = a_mid.get(&v).copied().unwrap_or(0.0);
+                        let f34 = a_34.get(&v).copied().unwrap_or(0.0);
+                        let vol = ((dz / 3.0) * (2.0 * f14 - fmid + 2.0 * f34)).max(0.0);
+                        if vol > 0.0 {
+                            reachable_set.insert(v.clone());
+                            *weights.entry(v).or_insert(0.0) += vol;
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_w: f64 = weights.values().sum();
+        let mut shares = BTreeMap::new();
+        for v in &reachable_set {
+            let s = if total_w > 0.0 {
+                weights.get(v).copied().unwrap_or(0.0) / total_w
+            } else {
+                0.0
+            };
+            shares.insert(v.clone(), s.clamp(0.0, 1.0));
+        }
+
+        let reachable: Vec<String> = reachable_set.into_iter().collect();
+        let invariant = reachable.len() == 1 && !partially_outside_domain;
+        let ent = entropy_bits_from_shares(&shares);
+
+        Ok(Cond3DBoxReport {
+            graph_id: self.graph_id.clone(),
+            status: if invariant {
+                "invariant"
+            } else {
+                "cliff_straddling"
+            }
+            .to_string(),
+            invariant,
+            escalate: !invariant,
+            fast_path_locked: false,
+            partially_outside_domain,
+            x_min: rat_to_string(x_lo),
+            x_max: rat_to_string(x_hi),
+            y_min: rat_to_string(y_lo),
+            y_max: rat_to_string(y_hi),
+            z_min: rat_to_string(z_lo),
+            z_max: rat_to_string(z_hi),
+            verdict: if invariant {
+                reachable.first().cloned()
+            } else {
+                None
+            },
+            center_verdict,
+            reachable_verdicts: reachable,
+            verdict_shares: shares,
+            box_entropy_bits: ent,
+            crossing_rules,
+        })
     }
 }
 
@@ -3023,6 +3556,20 @@ impl Cond3DIndex {
     #[inline]
     pub fn eval_fast_exact(&self, x: Rat, y: Rat, z: Rat) -> Option<(usize, usize)> {
         self.fast_spec.eval_exact(&self.spec, x, y, z)
+    }
+
+    /// Exact 3D box-through-cliff reachability query reusing this index's compiled `FastSpec3D`.
+    pub fn box_query3d(
+        &self,
+        x_lo: Rat,
+        x_hi: Rat,
+        y_lo: Rat,
+        y_hi: Rat,
+        z_lo: Rat,
+        z_hi: Rat,
+    ) -> Result<Cond3DBoxReport, LookupError> {
+        self.spec
+            .box_query3d_with_fast(&self.fast_spec, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)
     }
 
     /// Zero-allocation exact verdict classification + 3D CSR `k`-NN returning `Some((verdict_idx, count))`.
@@ -5112,6 +5659,228 @@ mod tests {
             .enumerate()
         {
             assert_eq!(a.verdict_idx, b.verdict_idx, "shrunk rec {} mismatch", ri);
+        }
+    }
+
+    #[test]
+    fn cond3d_box_query_fast_path_interval_false_pos_seam_and_fuzz() {
+        let fleet = Cond3DSpec::from_json_str(&load_fixture("fleet-3d-policy.json")).unwrap();
+        let idx = Cond3DIndex::build(fleet, &[]).unwrap();
+
+        // 1. Interior invariant box locks immediately via interval fast path
+        let inv = idx
+            .box_query3d(
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(5),
+                Rat::from_int(15),
+            )
+            .unwrap();
+        assert_eq!(inv.status, "invariant");
+        assert!(inv.invariant);
+        assert!(!inv.escalate);
+        assert!(inv.fast_path_locked);
+        assert_eq!(inv.verdict.as_deref(), Some("healthy"));
+        assert_eq!(inv.box_entropy_bits, 0.0);
+
+        // 2. Cliff-straddling box around error_rate = 85 returns ~50/50 volume share
+        let strad = idx
+            .box_query3d(
+                Rat::from_int(80),
+                Rat::from_int(90),
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(20),
+            )
+            .unwrap();
+        assert_eq!(strad.status, "cliff_straddling");
+        assert!(!strad.invariant);
+        assert!(strad.escalate);
+        assert!(!strad.crossing_rules.is_empty());
+        assert!(strad.box_entropy_bits > 0.5);
+        let sum_sh: f64 = strad.verdict_shares.values().sum();
+        assert!((sum_sh - 1.0).abs() < 1e-4, "sum={}", sum_sh);
+
+        // 3. Interval-false-positive test: both clauses x >= 60 and y >= 60 are Mixed in x+y <= 100
+        // over [50, 70] x [50, 70] — wait: rule is x + y >= 150 && x >= 55 && y >= 55!
+        // On [50, 70] x [50, 70] x [0, 10], max(x+y) = 140 < 150 (always false).
+        // Better: two clauses `x - y >= 40` and `y - x >= 40` (contradictory inside [0, 60]^2!).
+        let fp_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "interval-fp",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "safe",
+          "rules": [
+            {"id": "contradict", "verdict": "alert", "when": "x - y >= 40 && y - x >= 40"}
+          ]
+        }"#;
+        let fp_idx =
+            Cond3DIndex::build(Cond3DSpec::from_json_str(fp_json).unwrap(), &[]).unwrap();
+        let fp_rep = fp_idx
+            .box_query3d(
+                Rat::from_int(0),
+                Rat::from_int(60),
+                Rat::from_int(0),
+                Rat::from_int(60),
+                Rat::from_int(0),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(!fp_rep.fast_path_locked);
+        assert!(fp_rep.invariant);
+        assert!(!fp_rep.escalate);
+        assert_eq!(fp_rep.verdict.as_deref(), Some("safe"));
+
+        // 4. Strict-inequality zero-measure seam must NOT report invariant
+        let seam_json = r#"{
+          "schema": "graphula-lookup.cond3d/v1",
+          "graph_id": "strict-seam",
+          "output": "verdict",
+          "axis_x": {"name": "x", "min": "0", "max": "100"},
+          "axis_y": {"name": "y", "min": "0", "max": "100"},
+          "axis_z": {"name": "z", "min": "0", "max": "100"},
+          "default": "seam_hit",
+          "rules": [
+            {"id": "lo", "verdict": "ok", "when": "x < 50"},
+            {"id": "hi", "verdict": "ok", "when": "x > 50"}
+          ]
+        }"#;
+        let seam_idx =
+            Cond3DIndex::build(Cond3DSpec::from_json_str(seam_json).unwrap(), &[]).unwrap();
+        let seam_rep = seam_idx
+            .box_query3d(
+                Rat::from_int(40),
+                Rat::from_int(60),
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(20),
+            )
+            .unwrap();
+        assert!(!seam_rep.invariant);
+        assert!(seam_rep.escalate);
+        assert!(seam_rep.reachable_verdicts.contains(&"seam_hit".to_string()));
+
+        // 5. Degenerate 0D, 1D, 2D boxes + partial OOS + invalid bounds
+        let p0 = idx
+            .box_query3d(
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(p0.invariant);
+        let p1 = idx
+            .box_query3d(
+                Rat::from_int(80),
+                Rat::from_int(90),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(!p1.invariant);
+        assert!(p1.escalate);
+        let p2 = idx
+            .box_query3d(
+                Rat::from_int(80),
+                Rat::from_int(90),
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(10),
+            )
+            .unwrap();
+        assert!(!p2.invariant);
+        assert!(p2.escalate);
+        let part_oos = idx
+            .box_query3d(
+                Rat::from_int(-5),
+                Rat::from_int(10),
+                Rat::from_int(10),
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(20),
+            )
+            .unwrap();
+        assert!(part_oos.partially_outside_domain);
+        assert!(!part_oos.invariant);
+        assert!(idx
+            .box_query3d(
+                Rat::from_int(20),
+                Rat::from_int(10),
+                Rat::from_int(0),
+                Rat::from_int(10),
+                Rat::from_int(0),
+                Rat::from_int(10),
+            )
+            .is_err());
+
+        // 6. Randomized 200-box dense verification: strictly 0 false invariances
+        let mut st: u64 = 0xB0C5_3D00_2026_1218;
+        for bi in 0..200usize {
+            let cx = (splitmix64(&mut st) % 1001) as i128;
+            let cy = (splitmix64(&mut st) % 1001) as i128;
+            let cz = (splitmix64(&mut st) % 1001) as i128;
+            let rx = ((splitmix64(&mut st) % 120) + 1) as i128;
+            let ry = ((splitmix64(&mut st) % 120) + 1) as i128;
+            let rz = ((splitmix64(&mut st) % 120) + 1) as i128;
+            let x0 = Rat::new((cx - rx).max(0), 10).unwrap();
+            let x1 = Rat::new((cx + rx).min(1000), 10).unwrap();
+            let y0 = Rat::new((cy - ry).max(0), 10).unwrap();
+            let y1 = Rat::new((cy + ry).min(1000), 10).unwrap();
+            let z0 = Rat::new((cz - rz).max(0), 10).unwrap();
+            let z1 = Rat::new((cz + rz).min(1000), 10).unwrap();
+            let rep = idx.box_query3d(x0, x1, y0, y1, z0, z1).unwrap();
+            if rep.invariant {
+                let want = rep.verdict.as_deref().unwrap();
+                for ix in 0..=2i128 {
+                    for iy in 0..=2i128 {
+                        for iz in 0..=2i128 {
+                            let tx = x0
+                                .checked_add(
+                                    x1.checked_sub(x0)
+                                        .unwrap()
+                                        .checked_mul(Rat::new(ix, 2).unwrap())
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                            let ty = y0
+                                .checked_add(
+                                    y1.checked_sub(y0)
+                                        .unwrap()
+                                        .checked_mul(Rat::new(iy, 2).unwrap())
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                            let tz = z0
+                                .checked_add(
+                                    z1.checked_sub(z0)
+                                        .unwrap()
+                                        .checked_mul(Rat::new(iz, 2).unwrap())
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                            let (_, vi) = idx.eval_fast_exact(tx, ty, tz).unwrap();
+                            assert_eq!(
+                                idx.verdicts[vi], want,
+                                "false 3D invariance box {} at ({}, {}, {})",
+                                bi, tx, ty, tz
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

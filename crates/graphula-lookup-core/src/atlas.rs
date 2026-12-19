@@ -2,8 +2,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::LookupError;
+use crate::index::LOOKUP_SCHEMA_V1;
 use crate::json::{parse_json, JsonValue};
 use crate::rational::{gcd_u128, halfspace_eval_sign, rat_to_string, BigRat, Rat, I512};
+use crate::rules::{clip_polygon_halfspace, polygon_area2_br};
 
 pub const GRAPHULA_SCHEMA_V1: &str = "graphula/v1";
 pub const TILE_GRID: usize = 64;
@@ -367,6 +369,233 @@ enum TileCell {
 pub enum PartialAxis {
     X,
     Y,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoxCliffHit {
+    pub cliff_edge_index: usize,
+    pub left_verdict: String,
+    pub right_verdict: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoxQueryReport {
+    pub graph_id: String,
+    pub status: String,
+    pub invariant: bool,
+    pub escalate: bool,
+    pub fast_path_locked: bool,
+    pub partially_outside_domain: bool,
+    pub x_min: String,
+    pub x_max: String,
+    pub y_min: String,
+    pub y_max: String,
+    pub verdict: Option<String>,
+    pub center_verdict: Option<String>,
+    pub reachable_verdicts: Vec<String>,
+    pub verdict_shares: BTreeMap<String, f64>,
+    pub box_entropy_bits: f64,
+    pub center_cliff_dist: Option<f64>,
+    pub crossed_cliffs: Vec<BoxCliffHit>,
+}
+
+impl BoxQueryReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert("kind".to_string(), JsonValue::Str("box_query".to_string()));
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert("invariant".to_string(), JsonValue::Bool(self.invariant));
+        m.insert("escalate".to_string(), JsonValue::Bool(self.escalate));
+        m.insert(
+            "fast_path_locked".to_string(),
+            JsonValue::Bool(self.fast_path_locked),
+        );
+        m.insert(
+            "partially_outside_domain".to_string(),
+            JsonValue::Bool(self.partially_outside_domain),
+        );
+        m.insert("x_min".to_string(), JsonValue::Str(self.x_min.clone()));
+        m.insert("x_max".to_string(), JsonValue::Str(self.x_max.clone()));
+        m.insert("y_min".to_string(), JsonValue::Str(self.y_min.clone()));
+        m.insert("y_max".to_string(), JsonValue::Str(self.y_max.clone()));
+        m.insert(
+            "verdict".to_string(),
+            self.verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "center_verdict".to_string(),
+            self.center_verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "reachable_verdicts".to_string(),
+            JsonValue::Array(
+                self.reachable_verdicts
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        );
+        let shares = self
+            .verdict_shares
+            .iter()
+            .map(|(k, &v)| (k.clone(), JsonValue::RawFloat(format!("{:.6}", v))))
+            .collect();
+        m.insert("verdict_shares".to_string(), JsonValue::Object(shares));
+        m.insert(
+            "box_entropy_bits".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.box_entropy_bits)),
+        );
+        m.insert(
+            "center_cliff_dist".to_string(),
+            self.center_cliff_dist
+                .map(|d| JsonValue::RawFloat(format!("{:.6}", d)))
+                .unwrap_or(JsonValue::Null),
+        );
+        let j_cliffs = self
+            .crossed_cliffs
+            .iter()
+            .map(|c| {
+                let mut cm = BTreeMap::new();
+                cm.insert(
+                    "cliff_edge_index".to_string(),
+                    JsonValue::Int(c.cliff_edge_index as i128),
+                );
+                cm.insert(
+                    "left_verdict".to_string(),
+                    JsonValue::Str(c.left_verdict.clone()),
+                );
+                cm.insert(
+                    "right_verdict".to_string(),
+                    JsonValue::Str(c.right_verdict.clone()),
+                );
+                JsonValue::Object(cm)
+            })
+            .collect();
+        m.insert("crossed_cliffs".to_string(), JsonValue::Array(j_cliffs));
+        JsonValue::Object(m)
+    }
+}
+
+/// Exact Liang-Barsky segment-vs-axis-aligned-box intersection in arbitrary-precision `BigRat`.
+fn segment_intersects_box_exact(
+    p0: [Rat; 2],
+    p1: [Rat; 2],
+    x0: Rat,
+    x1: Rat,
+    y0: Rat,
+    y1: Rat,
+) -> bool {
+    let bx0 = BigRat::from_rat(x0);
+    let bx1 = BigRat::from_rat(x1);
+    let by0 = BigRat::from_rat(y0);
+    let by1 = BigRat::from_rat(y1);
+    let s0x = BigRat::from_rat(p0[0]);
+    let s0y = BigRat::from_rat(p0[1]);
+    let dx = BigRat::from_rat(p1[0]).sub_br(&s0x);
+    let dy = BigRat::from_rat(p1[1]).sub_br(&s0y);
+
+    let mut t0 = BigRat::from_i128(0);
+    let mut t1 = BigRat::from_i128(1);
+
+    let mut clip = |p: &BigRat, q: &BigRat| -> bool {
+        if p.is_zero() {
+            return q.num.signum() >= 0;
+        }
+        let Ok(r) = q.div_br(p) else {
+            return false;
+        };
+        if p.num.signum() < 0 {
+            if r.cmp_br(&t1) == Ordering::Greater {
+                return false;
+            }
+            if r.cmp_br(&t0) == Ordering::Greater {
+                t0 = r;
+            }
+        } else {
+            if r.cmp_br(&t0) == Ordering::Less {
+                return false;
+            }
+            if r.cmp_br(&t1) == Ordering::Less {
+                t1 = r;
+            }
+        }
+        true
+    };
+
+    if !clip(&dx.neg_br(), &s0x.sub_br(&bx0)) {
+        return false;
+    }
+    if !clip(&dx, &bx1.sub_br(&s0x)) {
+        return false;
+    }
+    if !clip(&dy.neg_br(), &s0y.sub_br(&by0)) {
+        return false;
+    }
+    if !clip(&dy, &by1.sub_br(&s0y)) {
+        return false;
+    }
+    t0.cmp_br(&t1) != Ordering::Greater
+}
+
+fn shannon_entropy_bits(shares: &BTreeMap<String, f64>) -> f64 {
+    let mut ent = 0.0f64;
+    for &p in shares.values() {
+        if p > 0.0 {
+            ent -= p * p.log2();
+        }
+    }
+    if ent.abs() < 1e-12 {
+        0.0
+    } else {
+        ent
+    }
+}
+
+fn clip_poly_to_box_br(
+    verts: &[[Rat; 2]],
+    ix0: Rat,
+    ix1: Rat,
+    iy0: Rat,
+    iy1: Rat,
+) -> Vec<[BigRat; 2]> {
+    let poly: Vec<[BigRat; 2]> = verts
+        .iter()
+        .map(|v| [BigRat::from_rat(v[0]), BigRat::from_rat(v[1])])
+        .collect();
+    let one = BigRat::from_i128(1);
+    let neg_one = BigRat::from_i128(-1);
+    let zero = BigRat::from_i128(0);
+    let p1 = clip_polygon_halfspace(&poly, &one, &zero, &BigRat::from_rat(ix1));
+    let p2 = clip_polygon_halfspace(&p1, &neg_one, &zero, &BigRat::from_rat(ix0).neg_br());
+    let p3 = clip_polygon_halfspace(&p2, &zero, &one, &BigRat::from_rat(iy1));
+    clip_polygon_halfspace(&p3, &zero, &neg_one, &BigRat::from_rat(iy0).neg_br())
+}
+
+fn ratio_br_to_f64(num: &BigRat, den: &BigRat) -> f64 {
+    if den.is_zero() || num.is_zero() {
+        return 0.0;
+    }
+    if let Ok(q) = num.div_br(den) {
+        if let Ok(r) = q.to_rat() {
+            return r.to_f64().clamp(0.0, 1.0);
+        }
+    }
+    0.0
 }
 
 #[derive(Debug, Clone)]
@@ -1211,6 +1440,329 @@ impl Atlas2D {
         }
 
         Ok(Some(coalesced))
+    }
+
+    /// Exact box-through-cliff reachability query over `[x_lo, x_hi] x [y_lo, y_hi]`.
+    /// Returns `invariant = true, escalate = false` iff every point inside the box lies in-domain
+    /// and maps to the exact same verdict.
+    pub fn box_query(
+        &self,
+        x_lo: Rat,
+        x_hi: Rat,
+        y_lo: Rat,
+        y_hi: Rat,
+    ) -> Result<BoxQueryReport, LookupError> {
+        if x_lo > x_hi || y_lo > y_hi {
+            return Err(LookupError(format!(
+                "invalid box bounds: x=[{}, {}], y=[{}, {}] (require min <= max)",
+                rat_to_string(x_lo),
+                rat_to_string(x_hi),
+                rat_to_string(y_lo),
+                rat_to_string(y_hi)
+            )));
+        }
+
+        let partially_outside_domain =
+            x_lo < self.x_min || x_hi > self.x_max || y_lo < self.y_min || y_hi > self.y_max;
+        let ix0 = x_lo.max(self.x_min);
+        let ix1 = x_hi.min(self.x_max);
+        let iy0 = y_lo.max(self.y_min);
+        let iy1 = y_hi.min(self.y_max);
+
+        if ix0 > ix1 || iy0 > iy1 {
+            return Ok(BoxQueryReport {
+                graph_id: self.graph_id.clone(),
+                status: "outsideScope".to_string(),
+                invariant: false,
+                escalate: true,
+                fast_path_locked: false,
+                partially_outside_domain: true,
+                x_min: rat_to_string(x_lo),
+                x_max: rat_to_string(x_hi),
+                y_min: rat_to_string(y_lo),
+                y_max: rat_to_string(y_hi),
+                verdict: None,
+                center_verdict: None,
+                reachable_verdicts: Vec::new(),
+                verdict_shares: BTreeMap::new(),
+                box_entropy_bits: 0.0,
+                center_cliff_dist: None,
+                crossed_cliffs: Vec::new(),
+            });
+        }
+
+        let two = Rat::from_int(2);
+        let mx = ix0.checked_add(ix1)?.checked_div(two)?;
+        let my = iy0.checked_add(iy1)?.checked_div(two)?;
+        let center_reg = self.classify_exact(mx, my);
+        let center_verdict = center_reg.map(|ri| self.regimes[ri].verdict.clone());
+        let center_cliff_dist = center_reg.and_then(|ri| {
+            let mxf = mx.to_f64();
+            let myf = my.to_f64();
+            let mut best_sq = f64::INFINITY;
+            for &ci in &self.regimes[ri].verdict_cliff_indices {
+                let dsq = self.cliffs[ci].dist_sq_f64(mxf, myf);
+                if dsq < best_sq {
+                    best_sq = dsq;
+                }
+            }
+            if best_sq.is_finite() {
+                Some(best_sq.sqrt())
+            } else {
+                None
+            }
+        });
+
+        let crossed_cliffs: Vec<BoxCliffHit> = self
+            .cliffs
+            .iter()
+            .filter(|ce| segment_intersects_box_exact(ce.p0, ce.p1, ix0, ix1, iy0, iy1))
+            .map(|ce| BoxCliffHit {
+                cliff_edge_index: ce.index,
+                left_verdict: ce.left_verdict.clone(),
+                right_verdict: ce.right_verdict.clone(),
+            })
+            .collect();
+
+        // Degenerate 0D point box
+        if ix0 == ix1 && iy0 == iy1 {
+            let mut reachable = Vec::new();
+            let mut shares = BTreeMap::new();
+            if let Some(ref v) = center_verdict {
+                reachable.push(v.clone());
+                shares.insert(v.clone(), 1.0);
+            }
+            let invariant = reachable.len() == 1 && !partially_outside_domain;
+            return Ok(BoxQueryReport {
+                graph_id: self.graph_id.clone(),
+                status: if invariant {
+                    "invariant"
+                } else {
+                    "cliff_straddling"
+                }
+                .to_string(),
+                invariant,
+                escalate: !invariant,
+                fast_path_locked: true,
+                partially_outside_domain,
+                x_min: rat_to_string(x_lo),
+                x_max: rat_to_string(x_hi),
+                y_min: rat_to_string(y_lo),
+                y_max: rat_to_string(y_hi),
+                verdict: if invariant {
+                    center_verdict.clone()
+                } else {
+                    None
+                },
+                center_verdict,
+                reachable_verdicts: reachable,
+                verdict_shares: shares,
+                box_entropy_bits: 0.0,
+                center_cliff_dist,
+                crossed_cliffs,
+            });
+        }
+
+        // Degenerate 1D line-segment box
+        if ix0 == ix1 || iy0 == iy1 {
+            let (axis, fixed_val, seg_lo, seg_hi) = if ix0 == ix1 {
+                (PartialAxis::X, ix0, iy0, iy1)
+            } else {
+                (PartialAxis::Y, iy0, ix0, ix1)
+            };
+            let ivs = self.partial_slice(axis, fixed_val)?.unwrap_or_default();
+            let seg_len = BigRat::from_rat(seg_hi.checked_sub(seg_lo)?);
+            let mut weights: BTreeMap<String, BigRat> = BTreeMap::new();
+            let mut reachable_set = BTreeSet::new();
+            for iv in &ivs {
+                let lo = iv.lo.max(seg_lo);
+                let hi = iv.hi.min(seg_hi);
+                if lo > hi {
+                    continue;
+                }
+                if lo == hi {
+                    let (px, py) = match axis {
+                        PartialAxis::X => (fixed_val, lo),
+                        PartialAxis::Y => (lo, fixed_val),
+                    };
+                    if let Some(ri) = self.classify_exact(px, py) {
+                        reachable_set.insert(self.regimes[ri].verdict.clone());
+                    }
+                    continue;
+                }
+                reachable_set.insert(iv.verdict.clone());
+                let len_br = BigRat::from_rat(hi.checked_sub(lo)?);
+                let entry = weights
+                    .entry(iv.verdict.clone())
+                    .or_insert_with(|| BigRat::from_i128(0));
+                *entry = entry.add_br(&len_br);
+            }
+            let mut shares = BTreeMap::new();
+            for v in &reachable_set {
+                let s = weights
+                    .get(v)
+                    .map(|w| ratio_br_to_f64(w, &seg_len))
+                    .unwrap_or(0.0);
+                shares.insert(v.clone(), s);
+            }
+            let reachable: Vec<String> = reachable_set.into_iter().collect();
+            let invariant = reachable.len() == 1 && !partially_outside_domain;
+            let ent = shannon_entropy_bits(&shares);
+            return Ok(BoxQueryReport {
+                graph_id: self.graph_id.clone(),
+                status: if invariant {
+                    "invariant"
+                } else {
+                    "cliff_straddling"
+                }
+                .to_string(),
+                invariant,
+                escalate: !invariant,
+                fast_path_locked: false,
+                partially_outside_domain,
+                x_min: rat_to_string(x_lo),
+                x_max: rat_to_string(x_hi),
+                y_min: rat_to_string(y_lo),
+                y_max: rat_to_string(y_hi),
+                verdict: if invariant {
+                    reachable.first().cloned()
+                } else {
+                    None
+                },
+                center_verdict,
+                reachable_verdicts: reachable,
+                verdict_shares: shares,
+                box_entropy_bits: ent,
+                center_cliff_dist,
+                crossed_cliffs,
+            });
+        }
+
+        // Full 2D box fast path: strict interior containment of all 4 corners proves invariance by convexity.
+        if let Some(cri) = center_reg {
+            let r = &self.regimes[cri];
+            if r.strictly_contains_exact(ix0, iy0)
+                && r.strictly_contains_exact(ix1, iy0)
+                && r.strictly_contains_exact(ix0, iy1)
+                && r.strictly_contains_exact(ix1, iy1)
+            {
+                let v = r.verdict.clone();
+                let mut shares = BTreeMap::new();
+                shares.insert(v.clone(), 1.0);
+                let invariant = !partially_outside_domain;
+                return Ok(BoxQueryReport {
+                    graph_id: self.graph_id.clone(),
+                    status: if invariant {
+                        "invariant"
+                    } else {
+                        "cliff_straddling"
+                    }
+                    .to_string(),
+                    invariant,
+                    escalate: !invariant,
+                    fast_path_locked: true,
+                    partially_outside_domain,
+                    x_min: rat_to_string(x_lo),
+                    x_max: rat_to_string(x_hi),
+                    y_min: rat_to_string(y_lo),
+                    y_max: rat_to_string(y_hi),
+                    verdict: if invariant { Some(v.clone()) } else { None },
+                    center_verdict: Some(v.clone()),
+                    reachable_verdicts: vec![v],
+                    verdict_shares: shares,
+                    box_entropy_bits: 0.0,
+                    center_cliff_dist,
+                    crossed_cliffs,
+                });
+            }
+        }
+
+        // Exact boundary clipping path in arbitrary-precision BigRat
+        let box_area2 = BigRat::from_i128(2)
+            .mul_br(&BigRat::from_rat(ix1.checked_sub(ix0)?))
+            .mul_br(&BigRat::from_rat(iy1.checked_sub(iy0)?));
+        let mut weights: BTreeMap<String, BigRat> = BTreeMap::new();
+        let mut reachable_set = BTreeSet::new();
+
+        for r in &self.regimes {
+            if !polygon_intersects_box(r, ix0, ix1, iy0, iy1) {
+                continue;
+            }
+            let clipped = clip_poly_to_box_br(&r.vertices, ix0, ix1, iy0, iy1);
+            if clipped.len() >= 3 {
+                let a2 = polygon_area2_br(&clipped);
+                if a2.num.signum() > 0 {
+                    reachable_set.insert(r.verdict.clone());
+                    let entry = weights
+                        .entry(r.verdict.clone())
+                        .or_insert_with(|| BigRat::from_i128(0));
+                    *entry = entry.add_br(&a2);
+                }
+                // Check clipped vertices and edge midpoints via classify_exact for seam tie-breaks
+                for i in 0..clipped.len() {
+                    let p0 = &clipped[i];
+                    let p1 = &clipped[(i + 1) % clipped.len()];
+                    if let (Ok(rx), Ok(ry)) = (p0[0].to_rat(), p0[1].to_rat()) {
+                        if let Some(ri) = self.classify_exact(rx, ry) {
+                            reachable_set.insert(self.regimes[ri].verdict.clone());
+                        }
+                    }
+                    let mid_x = p0[0].add_br(&p1[0]).div_br(&BigRat::from_i128(2))?;
+                    let mid_y = p0[1].add_br(&p1[1]).div_br(&BigRat::from_i128(2))?;
+                    if let (Ok(rx), Ok(ry)) = (mid_x.to_rat(), mid_y.to_rat()) {
+                        if let Some(ri) = self.classify_exact(rx, ry) {
+                            reachable_set.insert(self.regimes[ri].verdict.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Check all 4 box corners explicitly for lowest-index boundary ties
+        for (cx, cy) in [(ix0, iy0), (ix1, iy0), (ix0, iy1), (ix1, iy1)] {
+            if let Some(ri) = self.classify_exact(cx, cy) {
+                reachable_set.insert(self.regimes[ri].verdict.clone());
+            }
+        }
+
+        let mut shares = BTreeMap::new();
+        for v in &reachable_set {
+            let s = weights
+                .get(v)
+                .map(|w| ratio_br_to_f64(w, &box_area2))
+                .unwrap_or(0.0);
+            shares.insert(v.clone(), s);
+        }
+        let reachable: Vec<String> = reachable_set.into_iter().collect();
+        let invariant = reachable.len() == 1 && !partially_outside_domain;
+        let ent = shannon_entropy_bits(&shares);
+        Ok(BoxQueryReport {
+            graph_id: self.graph_id.clone(),
+            status: if invariant {
+                "invariant"
+            } else {
+                "cliff_straddling"
+            }
+            .to_string(),
+            invariant,
+            escalate: !invariant,
+            fast_path_locked: false,
+            partially_outside_domain,
+            x_min: rat_to_string(x_lo),
+            x_max: rat_to_string(x_hi),
+            y_min: rat_to_string(y_lo),
+            y_max: rat_to_string(y_hi),
+            verdict: if invariant {
+                reachable.first().cloned()
+            } else {
+                None
+            },
+            center_verdict,
+            reachable_verdicts: reachable,
+            verdict_shares: shares,
+            box_entropy_bits: ent,
+            center_cliff_dist,
+            crossed_cliffs,
+        })
     }
 
     pub fn unique_verdicts(&self) -> Vec<String> {
