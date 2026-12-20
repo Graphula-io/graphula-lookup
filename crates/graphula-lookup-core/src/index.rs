@@ -1918,6 +1918,27 @@ fn exact_project_onto_segment(qx: Rat, qy: Rat, p0: [Rat; 2], p1: [Rat; 2]) -> O
 }
 
 pub fn parse_records_jsonl(raw: &str) -> Result<Vec<RecordInput>, LookupError> {
+    parse_records_jsonl_with_axes(raw, None, None)
+}
+
+/// Parse 2D JSONL records accepting either the atlas's declared axis names
+/// (`atlas.axis_x` / `atlas.axis_y`) or fallback `"x"` / `"y"` keys.
+pub fn parse_records_jsonl_for_atlas(
+    raw: &str,
+    atlas: &Atlas2D,
+) -> Result<Vec<RecordInput>, LookupError> {
+    parse_records_jsonl_with_axes(
+        raw,
+        Some(atlas.axis_x.as_str()),
+        Some(atlas.axis_y.as_str()),
+    )
+}
+
+fn parse_records_jsonl_with_axes(
+    raw: &str,
+    axis_x: Option<&str>,
+    axis_y: Option<&str>,
+) -> Result<Vec<RecordInput>, LookupError> {
     let mut out = Vec::new();
     for (line_idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -1932,16 +1953,34 @@ pub fn parse_records_jsonl(raw: &str) -> Result<Vec<RecordInput>, LookupError> {
             .ok_or_else(|| LookupError(format!("line {}: missing 'id'", line_idx + 1)))?
             .as_str()?
             .to_string();
-        let x = obj
-            .get("x")
-            .ok_or_else(|| LookupError(format!("line {}: missing 'x'", line_idx + 1)))?
-            .as_exact_rat()
-            .map_err(|e| LookupError(format!("line {} field 'x': {}", line_idx + 1, e)))?;
-        let y = obj
-            .get("y")
-            .ok_or_else(|| LookupError(format!("line {}: missing 'y'", line_idx + 1)))?
-            .as_exact_rat()
-            .map_err(|e| LookupError(format!("line {} field 'y': {}", line_idx + 1, e)))?;
+        let extract = |axis_name: Option<&str>, short_key: &str| -> Result<Rat, LookupError> {
+            let v = match axis_name {
+                Some(name) => obj
+                    .get(name)
+                    .or_else(|| obj.get(short_key))
+                    .ok_or_else(|| {
+                        LookupError(format!(
+                            "line {}: missing '{}'/'{}'",
+                            line_idx + 1,
+                            name,
+                            short_key
+                        ))
+                    })?,
+                None => obj.get(short_key).ok_or_else(|| {
+                    LookupError(format!("line {}: missing '{}'", line_idx + 1, short_key))
+                })?,
+            };
+            v.as_exact_rat().map_err(|e| {
+                LookupError(format!(
+                    "line {} field '{}': {}",
+                    line_idx + 1,
+                    short_key,
+                    e
+                ))
+            })
+        };
+        let x = extract(axis_x, "x")?;
+        let y = extract(axis_y, "y")?;
         let tags = match obj.get("tags") {
             Some(tv) => {
                 let arr = tv.as_arr()?;
@@ -3040,6 +3079,31 @@ mod tests {
     fn jsonl_rejects_raw_floats_fail_closed() {
         let err = parse_records_jsonl("{\"id\":\"bad\",\"x\":12.5,\"y\":\"10\"}\n").unwrap_err();
         assert!(err.to_string().contains("raw IEEE-754 float"));
+    }
+
+    #[test]
+    fn parse_records_jsonl_for_atlas_accepts_named_and_fallback_axes() {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.pop();
+        p.pop();
+        p.push("fixtures");
+        p.push("tiered-slo-atlas2d.json");
+        let atlas = Atlas2D::from_json_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let raw =
+            "{\"id\":\"named\",\"load_pct\":\"10\",\"error_rate_bps\":\"20\",\"tags\":[\"a\"]}\n\
+                   {\"id\":\"short\",\"x\":\"15\",\"y\":\"25\"}\n";
+        let recs = parse_records_jsonl_for_atlas(raw, &atlas).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].id, "named");
+        assert_eq!(recs[0].x, Rat::from_int(10));
+        assert_eq!(recs[0].y, Rat::from_int(20));
+        assert_eq!(recs[0].tags, vec!["a".to_string()]);
+        assert_eq!(recs[1].id, "short");
+        assert_eq!(recs[1].x, Rat::from_int(15));
+        assert_eq!(recs[1].y, Rat::from_int(25));
+
+        let bad = "{\"id\":\"bad\",\"load_pct\":1.5,\"error_rate_bps\":\"20\"}\n";
+        assert!(parse_records_jsonl_for_atlas(bad, &atlas).is_err());
     }
 
     #[test]
