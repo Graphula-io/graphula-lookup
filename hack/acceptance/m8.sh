@@ -5,7 +5,6 @@ ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
 BIN="${GRAPHULA_LOOKUP_BIN:-$ROOT/target/release/graphula-lookup}"
 WASM_PATH="$ROOT/target/wasm32-unknown-unknown/release/graphula_lookup_ffi.wasm"
 A_V1="$ROOT/fixtures/tiered-slo-atlas2d.json"
-A_V2="$ROOT/fixtures/tiered-slo-v2-atlas2d.json"
 S_V1="$ROOT/fixtures/fleet-3d-policy.json"
 S_V2="$ROOT/fixtures/fleet-3d-v2-policy.json"
 
