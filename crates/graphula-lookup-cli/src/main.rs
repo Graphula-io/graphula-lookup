@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    diff_atlases, diff_cond3d_jsonl, export_cond3d_html, export_diff_html, export_explorer_html,
-    mine_boundary, parse_json, parse_multi_records_jsonl, parse_records_3d_jsonl,
-    parse_records_jsonl, rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CombineMode,
-    Cond3DIndex, Cond3DSpec, ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat,
-    RegimeIndex, RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1,
-    VERSION,
+    compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases, diff_cond3d_jsonl,
+    eval_feature_rows_2d, eval_feature_rows_3d, export_cond3d_html, export_diff_html,
+    export_explorer_html, mine_boundary, parse_feature_rows_jsonl, parse_json,
+    parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl_for_atlas,
+    rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CombineMode, Cond3DIndex,
+    Cond3DSpec, ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex,
+    RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -23,23 +24,24 @@ fn usage() {
            graphula-lookup compile-atlas --graph <graph.json> --axis-x <name> --min-x <q> --max-x <q> --axis-y <name> --min-y <q> --max-y <q> --output <node> [--param k=v]... [--graphula-bin <bin>] --out <atlas.json>\n\
            graphula-lookup compile-rules --rules <rules.json|rules.csv> [--out <atlas.json>] [--json]\n\
            graphula-lookup cond3d-slice --spec <cond3d.json> (--z <q> | --x <q> | --y <q>) [--out-atlas <atlas.json>] [--json]\n\
-           graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> [--k N] [--tag T] [--json]\n\
+           graphula-lookup cond3d-locate --spec <cond3d.json> [--records <records3d.jsonl|->] --x <q> --y <q> --z <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup cond3d-partial --spec <cond3d.json> [--x <q>] [--y <q>] [--z <q>] [--json]\n\
            graphula-lookup cond3d-box --spec <cond3d.json> ((--x-min <q> --x-max <q> --y-min <q> --y-max <q> --z-min <q> --z-max <q>) | (--x <q> --dx <q> --y <q> --dy <q> --z <q> --dz <q>)) [--json]\n\
-           graphula-lookup cond3d-diff --old-spec <v1.json> --new-spec <v2.json> --records <records3d.jsonl> [--eps <q>] [--limit N] [--json]\n\
-           graphula-lookup cond3d-counterfactual --spec <cond3d.json> [--records <records3d.jsonl>] --x <q> --y <q> --z <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup cond3d-diff --old-spec <v1.json> --new-spec <v2.json> --records <records3d.jsonl|-> [--eps <q>] [--limit N] [--json]\n\
+           graphula-lookup cond3d-counterfactual --spec <cond3d.json> [--records <records3d.jsonl|->] --x <q> --y <q> --z <q> --target <verdict> [--k N] [--json]\n\
            graphula-lookup cond3d-bench --spec <cond3d.json> [--n-records N] [--n-queries Q] [--json]\n\
-           graphula-lookup export-cond3d-html --spec <cond3d.json> [--records <records3d.jsonl>] [--steps N] --out <cond3d.html>\n\
-           graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
-           graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl>] (--x <q> | --y <q>) [--json]\n\
+           graphula-lookup export-cond3d-html --spec <cond3d.json> [--records <records3d.jsonl|->] [--steps N] --out <cond3d.html>\n\
+           graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl|->] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
+           graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl|->] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup box-query --atlas <atlas.json> ((--x-min <q> --x-max <q> --y-min <q> --y-max <q>) | (--x <q> --dx <q> --y <q> --dy <q>)) [--json]\n\
-           graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--json]\n\
-           graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl>] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
-           graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
-           graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl>] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
+           graphula-lookup batch-eval (--atlas <atlas.json> | --spec <cond3d.json>) [--compare <v2.json>] --input <rows.jsonl|-> [--drifted-only] [--json]\n\
+           graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl|-> --eps <q> [--limit N] [--json]\n\
+           graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl|->] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
+           graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl|-> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
+           graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl|->] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
            graphula-lookup multi-partial --manifest <multi.json> [--axis k=v]... [--circumstance k=v]... [--json]\n\
-           graphula-lookup mine-boundary --atlas <atlas.json> --records <records.jsonl> --eps <q> [--limit N] [--target <verdict>] [--k N] [--jsonl | --json] [--out <file>]\n\
-           graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl>] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
+           graphula-lookup mine-boundary --atlas <atlas.json> --records <records.jsonl|-> --eps <q> [--limit N] [--target <verdict>] [--k N] [--jsonl | --json] [--out <file>]\n\
+           graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl|->] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
            graphula-lookup serve --atlas <atlas.json> [--records <records.jsonl>] --jsonl\n\
            graphula-lookup bench --atlas <atlas.json> --n-records <N> --n-queries <Q> [--eps <q>] [--json]",
@@ -53,13 +55,24 @@ fn load_atlas(path: &str) -> Result<Atlas2D, String> {
     Atlas2D::from_json_str(&raw).map_err(|e| format!("failed to parse atlas '{}': {}", path, e))
 }
 
+fn read_text_or_stdin(path: &str, label: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read {} from stdin: {}", label, e))?;
+        Ok(buf)
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("failed to read {} '{}': {}", label, path, e))
+    }
+}
+
 fn load_index(atlas_path: &str, records_path: Option<&str>) -> Result<RegimeIndex, String> {
     let atlas = load_atlas(atlas_path)?;
     let records = match records_path {
         Some(p) => {
-            let raw = fs::read_to_string(p)
-                .map_err(|e| format!("failed to read records '{}': {}", p, e))?;
-            parse_records_jsonl(&raw).map_err(|e| e.to_string())?
+            let raw = read_text_or_stdin(p, "records")?;
+            parse_records_jsonl_for_atlas(&raw, &atlas).map_err(|e| e.to_string())?
         }
         None => Vec::new(),
     };
@@ -787,9 +800,8 @@ fn cmd_diff_atlas(args: &[String]) -> Result<(), String> {
     let rp = records_path.ok_or("diff-atlas requires --records")?;
     let old_atlas = load_atlas(&op)?;
     let new_atlas = load_atlas(&np)?;
-    let raw_rec =
-        fs::read_to_string(&rp).map_err(|e| format!("failed to read records '{}': {}", rp, e))?;
-    let records = parse_records_jsonl(&raw_rec).map_err(|e| e.to_string())?;
+    let raw_rec = read_text_or_stdin(&rp, "records")?;
+    let records = parse_records_jsonl_for_atlas(&raw_rec, &old_atlas).map_err(|e| e.to_string())?;
     let rep =
         diff_atlases(&old_atlas, &new_atlas, &records, eps, limit).map_err(|e| e.to_string())?;
 
@@ -956,8 +968,7 @@ fn load_multi_index(
 
     let records = match records_path {
         Some(rp) => {
-            let rec_raw = fs::read_to_string(rp)
-                .map_err(|e| format!("failed to read multi records '{}': {}", rp, e))?;
+            let rec_raw = read_text_or_stdin(rp, "multi records")?;
             parse_multi_records_jsonl(&rec_raw).map_err(|e| e.to_string())?
         }
         None => Vec::new(),
@@ -1497,8 +1508,7 @@ fn cmd_cond3d_locate(args: &[String]) -> Result<(), String> {
     let spec = load_cond3d_spec(&sp)?;
     let records = match records_path {
         Some(rp) => {
-            let raw =
-                fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            let raw = read_text_or_stdin(&rp, "records")?;
             parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
         }
         None => Vec::new(),
@@ -1606,8 +1616,7 @@ fn cmd_export_cond3d_html(args: &[String]) -> Result<(), String> {
     let spec = load_cond3d_spec(&sp)?;
     let records = match records_path {
         Some(rp) => {
-            let raw =
-                fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            let raw = read_text_or_stdin(&rp, "records")?;
             parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
         }
         None => Vec::new(),
@@ -1627,8 +1636,7 @@ fn load_cond3d_index(spec_path: &str, records_path: Option<&str>) -> Result<Cond
     let spec = load_cond3d_spec(spec_path)?;
     let records = match records_path {
         Some(rp) => {
-            let raw =
-                fs::read_to_string(rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+            let raw = read_text_or_stdin(rp, "records")?;
             parse_records_3d_jsonl(&raw, &spec).map_err(|e| e.to_string())?
         }
         None => Vec::new(),
@@ -1670,7 +1678,7 @@ fn cmd_cond3d_diff(args: &[String]) -> Result<(), String> {
     let rp = records_path.ok_or("cond3d-diff requires --records")?;
     let old_spec = load_cond3d_spec(&op)?;
     let new_spec = load_cond3d_spec(&np)?;
-    let raw_rec = fs::read_to_string(&rp).map_err(|e| format!("failed reading '{}': {}", rp, e))?;
+    let raw_rec = read_text_or_stdin(&rp, "records")?;
     let rep =
         diff_cond3d_jsonl(&old_spec, &new_spec, &raw_rec, eps, limit).map_err(|e| e.to_string())?;
 
@@ -2036,6 +2044,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if atlas_path.is_some() && cond3d_path.is_some() {
         return Err("serve cannot combine --atlas and --cond3d".to_string());
     }
+    if records_path.as_deref() == Some("-") {
+        return Err(
+            "serve cannot read --records from stdin because commands use stdin".to_string(),
+        );
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -2148,6 +2161,104 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut spec_path: Option<String> = None;
+    let mut compare_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut drifted_only = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--compare" => compare_path = Some(next_arg(args, &mut i, "--compare")?.to_string()),
+            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--drifted-only" => drifted_only = true,
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    if atlas_path.is_some() && spec_path.is_some() {
+        return Err("batch-eval cannot combine --atlas and --spec".to_string());
+    }
+    if atlas_path.is_none() && spec_path.is_none() {
+        return Err("batch-eval requires --atlas or --spec".to_string());
+    }
+    let ip = input_path.ok_or("batch-eval requires --input <path|->")?;
+    let raw = read_text_or_stdin(&ip, "feature rows")?;
+    let rows = parse_feature_rows_jsonl(&raw).map_err(|e| e.to_string())?;
+
+    if let Some(ap) = atlas_path {
+        let atlas = load_atlas(&ap)?;
+        if let Some(cp) = compare_path {
+            let cmp = load_atlas(&cp)?;
+            let rep = compare_feature_rows_2d(&atlas, &cmp, &rows, drifted_only)
+                .map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                println!(
+                    "batch-eval compare {} -> {}: rows={} drifted={}",
+                    rep.old_graph_id, rep.new_graph_id, rep.n_rows, rep.drifted_count
+                );
+            }
+        } else {
+            let rep = eval_feature_rows_2d(&atlas, &rows).map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                println!(
+                    "batch-eval {}: rows={} determined={} unresolved={} outside_scope={} early_exit={}",
+                    rep.graph_id,
+                    rep.n_rows,
+                    rep.determined_count,
+                    rep.unresolved_count,
+                    rep.outside_scope_count,
+                    rep.early_exit_count
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let sp = spec_path.unwrap();
+    let spec = load_cond3d_spec(&sp)?;
+    if let Some(cp) = compare_path {
+        let cmp = load_cond3d_spec(&cp)?;
+        let rep =
+            compare_feature_rows_3d(&spec, &cmp, &rows, drifted_only).map_err(|e| e.to_string())?;
+        if as_json {
+            println!("{}", rep.to_json().to_json_string());
+        } else {
+            println!(
+                "batch-eval compare {} -> {}: rows={} drifted={}",
+                rep.old_graph_id, rep.new_graph_id, rep.n_rows, rep.drifted_count
+            );
+        }
+    } else {
+        let rep = eval_feature_rows_3d(&spec, &rows).map_err(|e| e.to_string())?;
+        if as_json {
+            println!("{}", rep.to_json().to_json_string());
+        } else {
+            println!(
+                "batch-eval {}: rows={} determined={} unresolved={} outside_scope={} early_exit={}",
+                rep.graph_id,
+                rep.n_rows,
+                rep.determined_count,
+                rep.unresolved_count,
+                rep.outside_scope_count,
+                rep.early_exit_count
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2168,6 +2279,7 @@ fn main() {
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
         "box-query" => cmd_box_query(&args[2..]),
+        "batch-eval" => cmd_batch_eval(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),
         "diff-atlas" => cmd_diff_atlas(&args[2..]),

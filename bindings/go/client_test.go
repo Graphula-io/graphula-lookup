@@ -431,3 +431,36 @@ func TestM7BoxQueriesAndLivePolicyUpdates(t *testing.T) {
 		t.Fatalf("Cond3DSession.UpdateSpec failed: rep=%+v err=%v", up3, err)
 	}
 }
+
+func TestM8BatchEvalAndStdin(t *testing.T) {
+	c := NewClient("")
+	a1 := fixturePath("tiered-slo-atlas2d.json")
+	a2 := fixturePath("tiered-slo-v2-atlas2d.json")
+	s1 := fixturePath("fleet-3d-policy.json")
+	s2 := fixturePath("fleet-3d-v2-policy.json")
+
+	rows2 := []byte(`{"id":"r1","params":{"load_pct":"10","error_rate_bps":"10"}}
+{"id":"r2","params":{"load_pct":null,"error_rate_bps":"80"}}
+{"id":"r3","params":{"load_pct":"90","error_rate_bps":"10"},"uncertainty":{"load_pct":"5","error_rate_bps":"5"}}
+`)
+	rep2, err := c.BatchEval2D(a1, "", rows2, false)
+	if err != nil || rep2["kind"] != "batch_eval" || rep2["early_exit_count"] != float64(1) {
+		t.Fatalf("BatchEval2D failed: rep=%+v err=%v", rep2, err)
+	}
+	cmp2, err := c.BatchEval2D(a1, a2, rows2, true)
+	if err != nil || cmp2["kind"] != "batch_eval_compare" {
+		t.Fatalf("BatchEval2D compare failed: rep=%+v err=%v", cmp2, err)
+	}
+
+	rows3 := []byte(`{"id":"q1","params":{"error_rate":null,"latency":null,"queue_depth":"90"}}
+{"id":"q2","params":{"error_rate":"20","latency":"20","queue_depth":"10"},"uncertainty":{"error_rate":"5","latency":"5","queue_depth":"5"}}
+`)
+	rep3, err := c.BatchEval3D(s1, "", rows3, false)
+	if err != nil || rep3["kind"] != "batch_eval" || rep3["determined_count"] != float64(2) {
+		t.Fatalf("BatchEval3D failed: rep=%+v err=%v", rep3, err)
+	}
+	cmp3, err := c.BatchEval3D(s1, s2, rows3, false)
+	if err != nil || cmp3["kind"] != "batch_eval_compare" {
+		t.Fatalf("BatchEval3D compare failed: rep=%+v err=%v", cmp3, err)
+	}
+}

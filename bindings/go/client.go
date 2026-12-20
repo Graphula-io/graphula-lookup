@@ -1255,3 +1255,47 @@ func (s *Cond3DSession) Close() error {
 	}
 	return nil
 }
+
+func (c *Client) runBatchEvalStdin(args []string, rowsJSONL []byte) (map[string]any, error) {
+	cmd := exec.Command(c.Bin, args...)
+	cmd.Stdin = bytes.NewReader(rowsJSONL)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("graphula-lookup batch-eval failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		return nil, fmt.Errorf("decode batch-eval json: %w", err)
+	}
+	return out, nil
+}
+
+// BatchEval2D pipes nested {id, circumstances?, params, uncertainty?} JSONL feature rows
+// via stdin to `graphula-lookup batch-eval --atlas ... --input - --json`.
+func (c *Client) BatchEval2D(atlasPath, comparePath string, rowsJSONL []byte, driftedOnly bool) (map[string]any, error) {
+	args := []string{"batch-eval", "--atlas", atlasPath, "--input", "-"}
+	if comparePath != "" {
+		args = append(args, "--compare", comparePath)
+	}
+	if driftedOnly {
+		args = append(args, "--drifted-only")
+	}
+	args = append(args, "--json")
+	return c.runBatchEvalStdin(args, rowsJSONL)
+}
+
+// BatchEval3D pipes nested {id, circumstances?, params, uncertainty?} JSONL feature rows
+// via stdin to `graphula-lookup batch-eval --spec ... --input - --json`.
+func (c *Client) BatchEval3D(specPath, comparePath string, rowsJSONL []byte, driftedOnly bool) (map[string]any, error) {
+	args := []string{"batch-eval", "--spec", specPath, "--input", "-"}
+	if comparePath != "" {
+		args = append(args, "--compare", comparePath)
+	}
+	if driftedOnly {
+		args = append(args, "--drifted-only")
+	}
+	args = append(args, "--json")
+	return c.runBatchEvalStdin(args, rowsJSONL)
+}

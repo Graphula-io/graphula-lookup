@@ -370,6 +370,38 @@ class TestGraphulaLookupPython(unittest.TestCase):
             self.assertEqual(up3_n["kind"], "cond3d_policy_update")
             self.assertEqual(up3_n["records_flipped"], 5)
 
+    def test_m8_batch_eval_and_2d_named_axes(self) -> None:
+        fixtures = ROOT / "fixtures"
+        a1 = fixtures / "tiered-slo-atlas2d.json"
+        a2 = fixtures / "tiered-slo-v2-atlas2d.json"
+        s1 = fixtures / "fleet-3d-policy.json"
+        s2 = fixtures / "fleet-3d-v2-policy.json"
+
+        rows2 = (
+            b'{"id":"r1","params":{"load_pct":"10","error_rate_bps":"10"}}\n'
+            b'{"id":"r2","params":{"load_pct":null,"error_rate_bps":"80"}}\n'
+            b'{"id":"r3","params":{"load_pct":"90","error_rate_bps":"10"},"uncertainty":{"load_pct":"5","error_rate_bps":"5"}}\n'
+        )
+        rep2 = self.client.batch_eval_2d(a1, rows2)
+        self.assertEqual(rep2["kind"], "batch_eval")
+        self.assertEqual(rep2["early_exit_count"], 1)
+        cmp2 = self.client.batch_eval_2d(a1, rows2, compare=a2, drifted_only=True)
+        self.assertEqual(cmp2["kind"], "batch_eval_compare")
+
+        nrep2 = NativeRegimeIndex.batch_eval_2d(a1.read_bytes(), rows2)
+        self.assertEqual(nrep2["determined_count"], rep2["determined_count"])
+        with self.assertRaises(RuntimeError):
+            NativeRegimeIndex.batch_eval_2d(a1.read_bytes(), b'{"id":"bad","params":{"load_pct":1.2}}\n')
+
+        rows3 = (
+            b'{"id":"q1","params":{"error_rate":null,"latency":null,"queue_depth":"90"}}\n'
+            b'{"id":"q2","params":{"error_rate":"20","latency":"20","queue_depth":"10"},"uncertainty":{"error_rate":"5","latency":"5","queue_depth":"5"}}\n'
+        )
+        rep3 = self.client.batch_eval_3d(s1, rows3)
+        self.assertEqual(rep3["determined_count"], 2)
+        ncmp3 = NativeCond3DIndex.batch_eval_3d(s1.read_bytes(), rows3, compare_spec_bytes=s2.read_bytes())
+        self.assertEqual(ncmp3["kind"], "batch_eval_compare")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -515,6 +515,28 @@ def _load_ffi_cdll(lib_path: Optional[str | Path] = None) -> ctypes.CDLL:
     ]
     lib.gl_cond3d_counterfactual_json.restype = ctypes.c_void_p
 
+    lib.gl_atlas_batch_eval_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+    ]
+    lib.gl_atlas_batch_eval_json.restype = ctypes.c_void_p
+
+    lib.gl_cond3d_batch_eval_json.argtypes = [
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        u8_p,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+    ]
+    lib.gl_cond3d_batch_eval_json.restype = ctypes.c_void_p
+
     _FFI_LIB_CACHE[resolved] = lib
     return lib
 
@@ -766,6 +788,24 @@ class NativeRegimeIndex:
         h = self._require_handle()
         return self._take_json(self._lib.gl_index_stats_json(h))
 
+    @classmethod
+    def batch_eval_2d(
+        cls,
+        atlas_bytes: bytes,
+        rows_bytes: bytes,
+        compare_atlas_bytes: Optional[bytes] = None,
+        drifted_only: bool = False,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        ab, al = _bytes_view(atlas_bytes)
+        cb, cl = _bytes_view(compare_atlas_bytes or b"")
+        rb, rl = _bytes_view(rows_bytes)
+        return cls._take_json_static(
+            lib,
+            lib.gl_atlas_batch_eval_json(ab, al, cb, cl, rb, rl, 1 if drifted_only else 0),
+        )
+
     def update_atlas(self, atlas_bytes: bytes) -> Dict[str, Any]:
         h = self._require_handle()
         ab, al = _bytes_view(atlas_bytes)
@@ -958,6 +998,24 @@ class NativeCond3DIndex:
         if rc != 0:
             raise RuntimeError(NativeRegimeIndex._read_last_error(self._lib))
         return verdict_buf, cnt_buf, nbr_buf
+
+    @classmethod
+    def batch_eval_3d(
+        cls,
+        spec_bytes: bytes,
+        rows_bytes: bytes,
+        compare_spec_bytes: Optional[bytes] = None,
+        drifted_only: bool = False,
+        lib_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = _load_ffi_cdll(lib_path)
+        sb, sl = _bytes_view(spec_bytes)
+        cb, cl = _bytes_view(compare_spec_bytes or b"")
+        rb, rl = _bytes_view(rows_bytes)
+        return NativeRegimeIndex._take_json_static(
+            lib,
+            lib.gl_cond3d_batch_eval_json(sb, sl, cb, cl, rb, rl, 1 if drifted_only else 0),
+        )
 
     @classmethod
     def cond3d_diff_bytes(
@@ -1403,6 +1461,54 @@ class GraphulaLookupClient:
                 "--json",
             ]
         )
+
+    def batch_eval_2d(
+        self,
+        atlas: str | Path,
+        rows_jsonl: bytes,
+        compare: Optional[str | Path] = None,
+        drifted_only: bool = False,
+    ) -> Dict[str, Any]:
+        args = ["batch-eval", "--atlas", str(atlas), "--input", "-"]
+        if compare is not None:
+            args.extend(["--compare", str(compare)])
+        if drifted_only:
+            args.append("--drifted-only")
+        args.append("--json")
+        proc = subprocess.run(
+            [self.binary, *args],
+            input=rows_jsonl,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    def batch_eval_3d(
+        self,
+        spec: str | Path,
+        rows_jsonl: bytes,
+        compare: Optional[str | Path] = None,
+        drifted_only: bool = False,
+    ) -> Dict[str, Any]:
+        args = ["batch-eval", "--spec", str(spec), "--input", "-"]
+        if compare is not None:
+            args.extend(["--compare", str(compare)])
+        if drifted_only:
+            args.append("--drifted-only")
+        args.append("--json")
+        proc = subprocess.run(
+            [self.binary, *args],
+            input=rows_jsonl,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
 
     def bench(
         self,

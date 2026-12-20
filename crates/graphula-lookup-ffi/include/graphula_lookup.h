@@ -424,6 +424,34 @@ char *gl_cond3d_counterfactual_json(
     size_t k
 );
 
+/**
+ * Batch-evaluate nested {id, circumstances?, params, uncertainty?} JSONL feature rows
+ * against a 2D graphula/v1 atlas (and optional compare atlas). Free return with gl_string_free.
+ */
+char *gl_atlas_batch_eval_json(
+    const uint8_t *atlas_ptr,
+    size_t atlas_len,
+    const uint8_t *compare_ptr,
+    size_t compare_len,
+    const uint8_t *rows_ptr,
+    size_t rows_len,
+    uint8_t drifted_only
+);
+
+/**
+ * Batch-evaluate nested {id, circumstances?, params, uncertainty?} JSONL feature rows
+ * against a conditional 3D spec (and optional compare spec). Free return with gl_string_free.
+ */
+char *gl_cond3d_batch_eval_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *compare_ptr,
+    size_t compare_len,
+    const uint8_t *rows_ptr,
+    size_t rows_len,
+    uint8_t drifted_only
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,9 +10,11 @@ use std::ptr;
 use std::slice;
 
 use graphula_lookup_core::{
-    diff_atlases, diff_cond3d_coords, diff_cond3d_jsonl, mine_boundary, parse_records_3d_jsonl,
-    parse_records_jsonl, rat_to_string, Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis,
-    Rat, RegimeIndex, RuleSpec2D, LOOKUP_SCHEMA_V1,
+    compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases, diff_cond3d_coords,
+    diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, mine_boundary,
+    parse_feature_rows_jsonl, parse_records_3d_jsonl, parse_records_jsonl_for_atlas, rat_to_string,
+    Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
+    LOOKUP_SCHEMA_V1,
 };
 
 const ALLOC_ALIGN: usize = 8;
@@ -258,7 +260,7 @@ pub unsafe extern "C" fn gl_index_new(
             Vec::new()
         } else {
             let rec_str = utf8_from_raw(records_ptr, records_len, "records")?;
-            parse_records_jsonl(rec_str).map_err(|e| e.to_string())?
+            parse_records_jsonl_for_atlas(rec_str, &atlas).map_err(|e| e.to_string())?
         };
         let idx = RegimeIndex::build(atlas, &records);
         Ok(Box::into_raw(Box::new(GlIndex { inner: idx })))
@@ -685,7 +687,7 @@ pub unsafe extern "C" fn gl_diff_atlases_json(
         let records = if records_len == 0 {
             Vec::new()
         } else {
-            parse_records_jsonl(rec_str).map_err(|e| e.to_string())?
+            parse_records_jsonl_for_atlas(rec_str, &old_atlas).map_err(|e| e.to_string())?
         };
         let eps = Rat::parse(eps_str).map_err(|e| e.to_string())?;
         let rep = diff_atlases(&old_atlas, &new_atlas, &records, eps, limit)
@@ -1354,6 +1356,88 @@ pub unsafe extern "C" fn gl_cond3d_counterfactual_json(
             .counterfactual3d(x, y, z, target, k)
             .map_err(|e| e.to_string())?;
         string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Batch-evaluate nested `{id, circumstances?, params, uncertainty?}` JSONL feature rows
+/// against a 2D `graphula/v1` atlas (and optional comparison atlas).
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_atlas_batch_eval_json(
+    atlas_ptr: *const u8,
+    atlas_len: usize,
+    compare_ptr: *const u8,
+    compare_len: usize,
+    rows_ptr: *const u8,
+    rows_len: usize,
+    drifted_only: u8,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if atlas_len == 0 {
+            return Err("atlas payload must be non-empty".to_string());
+        }
+        let atlas_str = utf8_from_raw(atlas_ptr, atlas_len, "atlas")?;
+        let atlas = Atlas2D::from_json_str(atlas_str).map_err(|e| e.to_string())?;
+        let rows_str = if rows_len == 0 {
+            ""
+        } else {
+            utf8_from_raw(rows_ptr, rows_len, "rows")?
+        };
+        let rows = parse_feature_rows_jsonl(rows_str).map_err(|e| e.to_string())?;
+        if compare_len > 0 {
+            let cmp_str = utf8_from_raw(compare_ptr, compare_len, "compare_atlas")?;
+            let cmp_atlas = Atlas2D::from_json_str(cmp_str).map_err(|e| e.to_string())?;
+            let rep = compare_feature_rows_2d(&atlas, &cmp_atlas, &rows, drifted_only != 0)
+                .map_err(|e| e.to_string())?;
+            string_to_c_char(rep.to_json().to_json_string())
+        } else {
+            let rep = eval_feature_rows_2d(&atlas, &rows).map_err(|e| e.to_string())?;
+            string_to_c_char(rep.to_json().to_json_string())
+        }
+    })
+}
+
+/// Batch-evaluate nested `{id, circumstances?, params, uncertainty?}` JSONL feature rows
+/// against a conditional 3D spec (and optional comparison spec).
+/// Caller must free non-null return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero length byte pointers must be valid UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_batch_eval_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    compare_ptr: *const u8,
+    compare_len: usize,
+    rows_ptr: *const u8,
+    rows_len: usize,
+    drifted_only: u8,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 {
+            return Err("cond3d spec payload must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let rows_str = if rows_len == 0 {
+            ""
+        } else {
+            utf8_from_raw(rows_ptr, rows_len, "rows")?
+        };
+        let rows = parse_feature_rows_jsonl(rows_str).map_err(|e| e.to_string())?;
+        if compare_len > 0 {
+            let cmp_str = utf8_from_raw(compare_ptr, compare_len, "compare_spec")?;
+            let cmp_spec = Cond3DSpec::from_json_str(cmp_str).map_err(|e| e.to_string())?;
+            let rep = compare_feature_rows_3d(&spec, &cmp_spec, &rows, drifted_only != 0)
+                .map_err(|e| e.to_string())?;
+            string_to_c_char(rep.to_json().to_json_string())
+        } else {
+            let rep = eval_feature_rows_3d(&spec, &rows).map_err(|e| e.to_string())?;
+            string_to_c_char(rep.to_json().to_json_string())
+        }
     })
 }
 
@@ -2055,6 +2139,89 @@ mod tests {
             ));
             assert!(loc3.contains("fleet-3d-slo-v2"));
             gl_cond3d_index_free(h3);
+        }
+    }
+
+    #[test]
+    fn ffi_m8_batch_eval_and_2d_named_axes() {
+        let a_v1 = fixture_bytes("tiered-slo-atlas2d.json");
+        let a_v2 = fixture_bytes("tiered-slo-v2-atlas2d.json");
+        let s_v1 = fixture_bytes("fleet-3d-policy.json");
+        let s_v2 = fixture_bytes("fleet-3d-v2-policy.json");
+        let named = br#"{"id":"n1","load_pct":"10","error_rate_bps":"20"}
+"#;
+        let rows2 = br#"{"id":"r1","params":{"load_pct":"10","error_rate_bps":"10"}}
+{"id":"r2","params":{"load_pct":null,"error_rate_bps":"80"}}
+{"id":"r3","params":{"load_pct":"90","error_rate_bps":"10"},"uncertainty":{"load_pct":"5","error_rate_bps":"5"}}
+"#;
+        let rows3 = br#"{"id":"q1","params":{"error_rate":null,"latency":null,"queue_depth":"90"}}
+{"id":"q2","params":{"error_rate":"20","latency":"20","queue_depth":"10"},"uncertainty":{"error_rate":"5","latency":"5","queue_depth":"5"}}
+"#;
+
+        unsafe {
+            let h2 = gl_index_new(a_v1.as_ptr(), a_v1.len(), named.as_ptr(), named.len());
+            assert!(!h2.is_null());
+            gl_index_free(h2);
+
+            let out2 = take_cstr(gl_atlas_batch_eval_json(
+                a_v1.as_ptr(),
+                a_v1.len(),
+                ptr::null(),
+                0,
+                rows2.as_ptr(),
+                rows2.len(),
+                0,
+            ));
+            assert!(out2.contains("\"kind\":\"batch_eval\""));
+            assert!(out2.contains("\"early_exit_count\":1"));
+
+            let cmp2 = take_cstr(gl_atlas_batch_eval_json(
+                a_v1.as_ptr(),
+                a_v1.len(),
+                a_v2.as_ptr(),
+                a_v2.len(),
+                rows2.as_ptr(),
+                rows2.len(),
+                1,
+            ));
+            assert!(cmp2.contains("\"kind\":\"batch_eval_compare\""));
+
+            let out3 = take_cstr(gl_cond3d_batch_eval_json(
+                s_v1.as_ptr(),
+                s_v1.len(),
+                ptr::null(),
+                0,
+                rows3.as_ptr(),
+                rows3.len(),
+                0,
+            ));
+            assert!(out3.contains("\"kind\":\"batch_eval\""));
+            assert!(out3.contains("\"determined_count\":2"));
+
+            let cmp3 = take_cstr(gl_cond3d_batch_eval_json(
+                s_v1.as_ptr(),
+                s_v1.len(),
+                s_v2.as_ptr(),
+                s_v2.len(),
+                rows3.as_ptr(),
+                rows3.len(),
+                0,
+            ));
+            assert!(cmp3.contains("\"kind\":\"batch_eval_compare\""));
+
+            let bad = br#"{"id":"bad","params":{"load_pct":1.25}}
+"#;
+            assert!(gl_atlas_batch_eval_json(
+                a_v1.as_ptr(),
+                a_v1.len(),
+                ptr::null(),
+                0,
+                bad.as_ptr(),
+                bad.len(),
+                0,
+            )
+            .is_null());
+            assert!(gl_last_error_len() > 0);
         }
     }
 }
