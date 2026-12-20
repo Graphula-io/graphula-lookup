@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M7-done
-updated: 2026-12-18
-updated_by: M7 rare-bucket flat SoA fast path and selectivity tag filtering, diff-guided live incremental policy updates, exact box-through-cliff uncertainty queries across Rust/CLI/FFI/WASM/Go/Python, and M7 benchmark gate
+current_phase: M8-done
+updated: 2026-12-20
+updated_by: M8 nested feature-row batch-eval routing point/partial/box/partial_box with compare drift filtering, stdin --records/-input support, 2D named-axis JSONL parsing, and WASM/C/Go/Python bindings
 
 phases:
   - id: M0
@@ -70,6 +70,14 @@ phases:
       - id: M7.1
         title: Rare-bucket flat SoA scan with selectivity-aware tag filtering, diff-guided incremental update_atlas/update_spec reusing untouched buckets, exact box_query/box_query3d across CLI/FFI/WASM/Go/Python, and M7 benchmark gate
         status: done
+  - id: M8
+    title: Feature-row batch-eval, stdin input, and 2D named-axis JSONL parsing
+    status: done
+    completed: 2026-12-20
+    subphases:
+      - id: M8.1
+        title: Nested {id, circumstances, params, uncertainty} batch-eval routing point/partial/box/partial_box with compare drift filtering, --records - / --input - stdin support, 2D named-axis JSONL parsing, and WASM/C/Go/Python bindings
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -84,3 +92,4 @@ phases:
 | `M5` | Zero-backend interactive WASM showcase and news/archive triage pack | `done` | `hack/acceptance/m5.sh` |
 | `M6` | Soundness hardening, anisotropic SoA 3D/2D CSR grids, streaming diff, and held-out benchmark gate | `done` | `hack/acceptance/m6.sh` |
 | `M7` | Rare-bucket fast path, live incremental policy updates, and box-through-cliff uncertainty | `done` | `hack/acceptance/m7.sh` |
+| `M8` | Feature-row batch-eval, stdin input, and 2D named-axis JSONL parsing | `done` | `hack/acceptance/m8.sh` |
