@@ -2,409 +2,681 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Graphula-Lookup — Zero-Backend WASM Policy Playground</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Graphula-Lookup — Exact Rule Lookup &amp; Cliff-Safe Search</title>
   <link rel="stylesheet" href="style.css" />
+  <script>
+    (function () {
+      var root = document.documentElement, key = "graphula-lookup-theme";
+      try {
+        var v = localStorage.getItem(key);
+        if (v === "light" || v === "dark") root.setAttribute("data-theme", v);
+      } catch (e) {}
+      function label() {
+        var l = document.getElementById("theme-label");
+        if (l) l.textContent = root.getAttribute("data-theme") || "system";
+      }
+      document.addEventListener("DOMContentLoaded", function () {
+        label();
+        var b = document.getElementById("theme-toggle");
+        if (!b) return;
+        b.addEventListener("click", function () {
+          var cur = root.getAttribute("data-theme");
+          var next = cur === "dark" ? "light" : cur === "light" ? null : "dark";
+          if (next) root.setAttribute("data-theme", next);
+          else root.removeAttribute("data-theme");
+          try { next ? localStorage.setItem(key, next) : localStorage.removeItem(key); } catch (e) {}
+          label();
+          window.dispatchEvent(new CustomEvent("graphula-theme-change"));
+        });
+      });
+    })();
+  </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-title">Graphula-Lookup <span class="tag-pill">Open Core · Apache-2.0</span></div>
-      <div class="brand-sub">Exact rational 2D &amp; Conditional 3D regime lookup, partial early-exit, cliff-band queues &amp; certified counterfactuals running live in WebAssembly.</div>
+<header>
+  <div class="strip">
+    <div class="wrap">
+      <span>Graphula-Lookup &middot; Apache-2.0 Open Core</span>
+      <span class="sep"></span>
+      <span>Zero-dependency Rust &middot; Exact Rational Math &middot; Offline WebAssembly</span>
+      <div class="right">
+        <span id="wasm-badge" class="badge badge-warn">Loading WASM…</span>
+        <span id="perf-badge" class="badge badge-muted">0 host imports</span>
+        <a href="#interactive-lab">lab</a>
+        <a href="#benchmarks">benchmarks</a>
+        <a href="#quickstart">quick start</a>
+      </div>
     </div>
-    <div class="status-group">
-      <span id="wasm-badge" class="badge badge-warn">Loading WASM…</span>
-      <span id="perf-badge" class="badge badge-muted">0 host imports</span>
+  </div>
+  <div class="site">
+    <div class="wrap nav">
+      <a class="mark" href="#top" aria-label="Graphula-Lookup home">
+        <span class="tile" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 46 256 164" width="28" height="18">
+            <defs>
+              <linearGradient id="bat-l1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0284C7"/></linearGradient>
+              <linearGradient id="bat-l2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1D4ED8"/><stop offset="100%" stop-color="#1E3A8A"/></linearGradient>
+              <linearGradient id="bat-l3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#172554"/><stop offset="100%" stop-color="#090D16"/></linearGradient>
+              <linearGradient id="bat-r1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#0369A1"/></linearGradient>
+              <linearGradient id="bat-r2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1E40AF"/><stop offset="100%" stop-color="#172554"/></linearGradient>
+              <linearGradient id="bat-r3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#090D16"/></linearGradient>
+            </defs>
+            <polygon points="22,134 62,68 102,118 62,168" fill="url(#bat-l1)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="62,168 102,118 100,158" fill="url(#bat-l2)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="102,118 128,190 100,158" fill="url(#bat-l3)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="234,134 194,68 154,118 194,168" fill="url(#bat-r1)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="194,168 154,118 156,158" fill="url(#bat-r2)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="154,118 128,190 156,158" fill="url(#bat-r3)" stroke="#060B16" stroke-width="3" stroke-linejoin="round"/>
+            <polygon points="102,118 112,72 128,102 128,190" fill="#1E293B" stroke="#060B16" stroke-width="2.6" stroke-linejoin="round"/>
+            <polygon points="128,102 144,72 154,118 128,190" fill="#0F172A" stroke="#060B16" stroke-width="2.6" stroke-linejoin="round"/>
+            <polyline points="22,134 62,68 102,118 112,72 128,102 144,72 154,118 194,68 234,134" fill="none" stroke="#F0F9FF" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="22" cy="134" r="7.5" fill="#0B1120" stroke="#38BDF8" stroke-width="3.8"/>
+            <circle cx="62" cy="68" r="9" fill="#0B1120" stroke="#38BDF8" stroke-width="4"/>
+            <circle cx="194" cy="68" r="9" fill="#0B1120" stroke="#22D3EE" stroke-width="4"/>
+            <circle cx="234" cy="134" r="7.5" fill="#0B1120" stroke="#22D3EE" stroke-width="3.8"/>
+            <circle cx="128" cy="102" r="5.5" fill="#F0F9FF" stroke="#060B16" stroke-width="2.5"/>
+            <circle cx="128" cy="190" r="7.5" fill="#0B1120" stroke="#38BDF8" stroke-width="3.8"/>
+          </svg>
+        </span>
+        <span>
+          <span class="word">GRAPHULA-LOOKUP</span>
+          <span class="tag">exact rule lookup &middot; cliff-safe k-NN</span>
+        </span>
+      </a>
+      <ul class="menu" aria-label="Page sections">
+        <li><a href="#interactive-lab">Interactive Lab</a></li>
+        <li><a href="#capabilities">Capabilities</a></li>
+        <li><a href="#benchmarks">581k Benchmarks</a></li>
+        <li><a href="#quickstart">Quick Start</a></li>
+      </ul>
+      <div class="tools">
+        <button class="ibtn" id="theme-toggle" type="button" aria-label="Toggle color theme">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.5" />
+            <path d="M8 2.5v11" />
+            <path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor" stroke="none" />
+          </svg>
+          <span class="n" id="theme-label">system</span>
+        </button>
+        <a class="btn" href="#interactive-lab">Try Live Lab &darr;</a>
+      </div>
     </div>
-  </header>
+  </div>
+</header>
 
-  <nav class="mode-tabs" aria-label="Showcase modes">
-    <button class="tab-btn active" data-mode="news3d" type="button">1. News &amp; Archive Triage (3D)</button>
-    <button class="tab-btn" data-mode="csv2d" type="button">2. Live Rules &amp; Oblique Convex Hull (2D)</button>
-    <button class="tab-btn" data-mode="covtype3d" type="button">3. USFS Forest Covertype (581k Scorecard)</button>
-    <button class="tab-btn" data-mode="llm_batch" type="button">4. Agent &amp; Pipeline Tools (M8–M10)</button>
-  </nav>
-
-  <section id="scenario-bar" class="scenario-bar" aria-label="Preset engine scenarios">
-    <div class="scenario-header">
-      <strong>Preset Engine Scenarios</strong>
-      <span class="muted small">Inspect exact coordinates, cliffs, uncertainty hulls, and rollout diffs directly in Rust WASM (no pretend chat input).</span>
-    </div>
-    <div id="scenario-chips" class="chip-row"></div>
-    <div id="engine-summary" class="engine-summary">
-      <div id="summary-headline" class="summary-headline">Engine ready — select a scenario above or click anywhere on the policy plane.</div>
-      <div id="summary-body" class="summary-body"></div>
+<main id="top">
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero-inner">
+        <div class="badges">
+          <span class="pill good"><span class="dot"></span>Open Core &middot; Apache-2.0</span>
+          <span class="pill accent">Exact Rational Math &middot; 0 Host Imports</span>
+        </div>
+        <h1>Search inside exact rules.<br />Never cross a policy cliff.</h1>
+        <p class="lede">Graphula-Lookup is a zero-dependency Rust engine running live in WebAssembly. Find closest past cases strictly on the same side of your rules, skip expensive AI calls when missing data or uncertainty cannot flip the verdict, and preview every record changed by a policy edit before you ship it.</p>
+        <div class="ctas">
+          <a class="btn" href="#interactive-lab">Open Live Lab &darr;</a>
+          <a class="btn quiet" href="#benchmarks">581k Benchmarks</a>
+          <a class="btn quiet" href="#quickstart">5-Command Quick Start</a>
+        </div>
+      </div>
     </div>
   </section>
 
-  <main class="workspace" id="main-workspace">
-    <section class="canvas-pane">
-      <div class="canvas-toolbar">
-        <div id="slice-controls" class="slice-controls">
-          <label class="slider-label" for="z-slider">
-            <span id="z-label">age_hours (z):</span>
-            <strong id="z-value">12</strong>
-          </label>
-          <input id="z-slider" type="range" min="0" max="72" step="1" value="12" />
-          <div id="crit-z-chips" class="chip-row" title="Exact 3x3 Cramer critical z breakpoints"></div>
-        </div>
-        <div class="legend" id="legend-bar"></div>
-      </div>
-
-      <div class="svg-wrap">
-        <svg id="policy-svg" viewBox="0 0 760 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive policy regime map"></svg>
-        <div id="canvas-hint" class="canvas-hint">Click anywhere on the plane (or any record dot) to run cliff-safe k=5 NN vs. naive Euclidean k=5 NN and compute a certified counterfactual.</div>
-      </div>
-
-      <div id="callout-strip" class="callout-strip">
-        <div class="stat-box">
-          <div class="stat-k">Clicked Point Verdict</div>
-          <div id="stat-verdict" class="stat-v">—</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">Cliff-Safe k=5 Violations</div>
-          <div id="stat-safe-v" class="stat-v good">0 / 5 (0%)</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">Naive Euclidean k=5 Violations</div>
-          <div id="stat-naive-v" class="stat-v bad">—</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">Certified Counterfactual</div>
-          <div id="stat-cf" class="stat-v cyan">—</div>
+  <section id="interactive-lab" class="alt">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="l">
+          <span class="eyebrow">interactive lab &middot; live rust webassembly</span>
+          <h2>Click the policy plane. Compare exact lookup against naive search.</h2>
+          <p>Switch views directly inside the lab. Green solid lines are border-safe precedents from Rust WASM; red dashed lines show naive nearest-neighbor search jumping across a rule wall into the wrong verdict.</p>
         </div>
       </div>
 
-      <section id="scorecard-panel" class="scorecard-panel hidden">
-        <h2>Real-World UCI Forest Covertype (581,012 Total / 579,012 Indexed, 2,000 Held-Out)</h2>
-        <p class="muted">Exact integers: Elevation [1859, 3858], Slope [0, 66], Fire Distance [0, 7173]. All engines matched bit-for-bit on 161,137 v1-&gt;v2 rollout flips and 450,816 2D cliff-band hits. Honest breakdown: DuckDB wins cold ingest (6.11 ms) and SQL flip-count scans (2.39 ms); global &amp; standardized cKDTree leak cliffs (20.35–63.80% / 3.80–52.40%); graphula-lookup beats 4x Per-Verdict cKDTree on build (47.23 vs 99.68 ms) and cliff-safe k=5 NN (0.836 vs 1.54 us/q uni; 1.024 vs 1.40 us/q near-cliff) plus oblique cliff-band ranking (72.73 us/q).</p>
+      <div class="lab-panel" aria-label="Interactive Graphula-Lookup WebAssembly workbench">
+        <div class="lab-bar">
+          <div class="mode-tabs" role="tablist" aria-label="Showcase views">
+            <button class="tab-btn active" data-mode="news3d" type="button" role="tab">1 &middot; News Triage (3D)</button>
+            <button class="tab-btn" data-mode="csv2d" type="button" role="tab">2 &middot; Rules &amp; Hulls (2D)</button>
+            <button class="tab-btn" data-mode="covtype3d" type="button" role="tab">3 &middot; Forest 581k (3D)</button>
+            <button class="tab-btn" data-mode="llm_batch" type="button" role="tab">4 &middot; Batch &amp; Text Pipeline</button>
+          </div>
+          <div id="scenario-bar" class="scenario-bar" aria-label="Preset engine scenarios">
+            <span class="scenario-k">Presets</span>
+            <div id="scenario-chips" class="chip-row"></div>
+          </div>
+        </div>
+
+        <div class="lab-subbar">
+          <div id="engine-summary" class="engine-summary">
+            <div id="summary-headline" class="summary-headline">Engine ready &mdash; pick a preset above or click anywhere on the policy plane.</div>
+            <div id="summary-body" class="summary-body"></div>
+          </div>
+          <div class="legend" id="legend-bar"></div>
+        </div>
+
+        <div id="main-workspace">
+          <div class="lab-stage">
+            <div id="slice-controls" class="slice-controls">
+              <label class="slider-label" for="z-slider">
+                <span id="z-label">age_hours (z):</span>
+                <strong id="z-value">12</strong>
+              </label>
+              <input id="z-slider" type="range" min="0" max="72" step="1" value="12" />
+              <div id="crit-z-chips" class="chip-row" title="Exact 3x3 critical z breakpoints"></div>
+            </div>
+
+            <div class="svg-frame">
+              <svg id="policy-svg" viewBox="0 0 760 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive policy regime map"></svg>
+              <div id="canvas-hint" class="canvas-hint">Click anywhere on the plane (or any record dot) to run cliff-safe k=5 search, naive Euclidean comparison, and counterfactual targeting.</div>
+            </div>
+
+            <div id="callout-strip" class="callout-strip">
+              <div class="stat-box">
+                <div class="stat-k">Point Verdict</div>
+                <div id="stat-verdict" class="stat-v">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Cliff-Safe k=5</div>
+                <div id="stat-safe-v" class="stat-v good">0 / 5 (0%)</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Naive Euclidean k=5</div>
+                <div id="stat-naive-v" class="stat-v bad">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Certified Counterfactual</div>
+                <div id="stat-cf" class="stat-v cyan">&mdash;</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="scorecard-panel" class="covtype-banner hidden">
+            <span><strong>UCI Forest Covertype (581,012 records):</strong> Live 3D slice using 400 sampled terrain points against the full 579,012-row verified scorecard (0.00% cliff violations vs. 20.35%&ndash;63.80% for naive cKDTree).</span>
+            <a href="#benchmarks">Jump to full scorecard &darr;</a>
+          </div>
+
+          <div class="lab-ribbon">
+            <div class="ribbon-col" id="box-card">
+              <span class="ribbon-kicker">01 &middot; Uncertainty &amp; LLM Gate</span>
+              <h3>Grow error bars around the point</h3>
+              <div class="control-row hidden" id="convex-shape-row">
+                <label class="small muted" for="convex-shape-select">Region shape:</label>
+                <select id="convex-shape-select">
+                  <option value="box">Box (l_inf)</option>
+                  <option value="diamond">Diamond (l_1)</option>
+                  <option value="hull">Calibrated Hull (8-gon)</option>
+                </select>
+              </div>
+              <div class="box-sliders">
+                <label class="box-slider-row" for="box-dx">
+                  <span id="lbl-box-dx">&plusmn;dx:</span>
+                  <input id="box-dx" type="range" min="0" max="20" step="1" value="0" />
+                  <strong id="box-dx-val">0</strong>
+                </label>
+                <label class="box-slider-row" for="box-dy">
+                  <span id="lbl-box-dy">&plusmn;dy:</span>
+                  <input id="box-dy" type="range" min="0" max="20" step="1" value="0" />
+                  <strong id="box-dy-val">0</strong>
+                </label>
+                <label class="box-slider-row" id="box-dz-row" for="box-dz">
+                  <span id="lbl-box-dz">&plusmn;dz:</span>
+                  <input id="box-dz" type="range" min="0" max="15" step="1" value="0" />
+                  <strong id="box-dz-val">0</strong>
+                </label>
+              </div>
+              <div class="preset-btns">
+                <button id="btn-box-exact" class="btn-small" type="button">&plusmn;0 Exact</button>
+                <button id="btn-box-4pct" class="btn-small" type="button">&plusmn;4%</button>
+                <button id="btn-box-conf90" class="btn-small" type="button">Conformal 90%</button>
+                <button id="btn-box-12pct" class="btn-small" type="button">&plusmn;12% Wide</button>
+              </div>
+              <div id="box-banner" class="partial-banner">Exact point mode &mdash; drag &plusmn; sliders to test an uncertainty region.</div>
+              <details class="raw-drawer">
+                <summary>Inspect WASM JSON receipt</summary>
+                <pre id="box-receipt" class="receipt">Box query output appears here when any &plusmn; radius is &gt; 0.</pre>
+              </details>
+            </div>
+
+            <div class="ribbon-col" id="partial-card">
+              <span class="ribbon-kicker">02 &middot; Early Exit &amp; Counterfactual</span>
+              <h3>Skip missing fields with zero guessing</h3>
+              <div class="control-row" id="counterfactual-card">
+                <label class="small muted" for="target-select">Target verdict:</label>
+                <select id="target-select"></select>
+              </div>
+              <div id="partial-checks" class="partial-checks">
+                <label><input type="checkbox" id="chk-x" /> <span id="lbl-chk-x">source_trust (x)</span></label>
+                <label><input type="checkbox" id="chk-y" checked /> <span id="lbl-chk-y">velocity (y)</span></label>
+                <label><input type="checkbox" id="chk-z" checked /> <span id="lbl-chk-z">age_hours (z)</span></label>
+              </div>
+              <div class="preset-btns">
+                <button id="btn-early-demo-1" class="btn-small" type="button">Demo: x=15 (skip AI)</button>
+                <button id="btn-early-demo-2" class="btn-small" type="button">Demo: x=70, z=64</button>
+              </div>
+              <div id="partial-banner" class="partial-banner">&mdash;</div>
+              <details class="raw-drawer">
+                <summary>Inspect locate &amp; partial receipts</summary>
+                <div class="drawer-body">
+                  <pre id="locate-receipt" class="receipt">Click inside the canvas to inspect WASM output.</pre>
+                  <pre id="partial-receipt" class="receipt"></pre>
+                </div>
+              </details>
+            </div>
+
+            <div class="ribbon-col">
+              <span class="ribbon-kicker">03 &middot; Rule Edits &amp; Borderline Queue</span>
+              <div id="diff-card">
+                <h3>Live policy edit &amp; rollout diff</h3>
+                <div id="live-update-controls" class="live-update-controls" style="margin-top:8px;">
+                  <label class="slider-label" for="live-thresh-slider">
+                    <span id="live-thresh-label">Live threshold:</span>
+                    <strong id="live-thresh-val">175</strong>
+                  </label>
+                  <div class="control-row">
+                    <input id="live-thresh-slider" type="range" min="155" max="210" step="1" value="175" />
+                    <button id="btn-reset-live-policy" class="btn-small" type="button">Reset v1</button>
+                  </div>
+                  <div id="live-update-banner" class="partial-banner">Move slider to update the WASM index in place.</div>
+                </div>
+                <div class="control-row" style="margin-top:8px;">
+                  <button id="btn-run-diff" class="btn-primary" type="button">Run v1 &rarr; v2 Diff</button>
+                </div>
+                <details class="raw-drawer" style="margin-top:8px;">
+                  <summary>Inspect rollout diff receipt</summary>
+                  <pre id="diff-receipt" class="receipt">Press "Run v1 -&gt; v2 Diff" to audit flips across archived records.</pre>
+                </details>
+              </div>
+
+              <div id="csv-editor-card" class="hidden">
+                <h3>Live CSV rules compiler</h3>
+                <textarea id="csv-editor" rows="6" spellcheck="false" style="margin-top:8px;"></textarea>
+                <div class="control-row" style="margin-top:8px;">
+                  <button id="btn-compile-csv" class="btn-primary" type="button">Compile in WASM</button>
+                  <button id="btn-invalid-csv" class="btn-small" type="button">Test Non-Linear Guard</button>
+                </div>
+                <div id="csv-status" class="partial-banner" style="margin-top:8px;">Ready</div>
+              </div>
+
+              <details class="raw-drawer" id="cliff-card">
+                <summary>Borderline queue &amp; band radius</summary>
+                <div class="drawer-body">
+                  <div class="control-row">
+                    <label class="small muted" for="eps-slider">Band radius eps: <strong id="eps-value">8</strong></label>
+                    <input id="eps-slider" type="range" min="1" max="25" step="1" value="8" style="flex:1; accent-color:var(--accent);" />
+                  </div>
+                  <div id="cliff-summary" class="muted small">&mdash;</div>
+                  <div id="cliff-list" class="mini-list"></div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <div id="llm-batch-panel" class="lab-pipeline hidden" aria-label="Batch and text pipeline tools">
+          <div class="subtab-row" role="tablist" aria-label="Pipeline tool mode">
+            <button class="subtab-btn active" data-subtab="batch" type="button">Batch JSONL Gate</button>
+            <button class="subtab-btn" data-subtab="tiers" type="button">Coarse-to-Fine Tiers</button>
+            <button class="subtab-btn" data-subtab="extract" type="button">Deterministic Text Extractor</button>
+          </div>
+
+          <div id="subtab-batch">
+            <div class="pipe-head">
+              <div>
+                <h3>Stage-1 Extractor &rarr; Exact Lookup Gate</h3>
+                <p>Pipe noisy extracted rows (with missing <code>null</code> fields and uncertainty boxes) through WASM <code>batch-eval</code>. Skip the expensive LLM whenever the box stays inside one verdict; escalate only border-straddling or out-of-scope items.</p>
+              </div>
+              <div class="llm-controls">
+                <label class="small muted" for="llm-cal-preset">Calibration:
+                  <select id="llm-cal-preset">
+                    <option value="exact">Exact (&plusmn;0)</option>
+                    <option value="heuristic">Heuristic (1.0x)</option>
+                    <option value="conformal90" selected>Conformal 90% (1.6x)</option>
+                    <option value="conformal95">Conformal 95% (2.3x)</option>
+                    <option value="wide">Wide Conservative (3.2x)</option>
+                  </select>
+                </label>
+                <label class="llm-check"><input id="llm-compare-v2" type="checkbox" checked /> Compare v1 &rarr; v2 drift</label>
+                <label class="llm-check"><input id="llm-drifted-only" type="checkbox" /> Drifted only</label>
+                <button id="btn-run-llm-batch" class="btn-primary" type="button">Run batch-eval</button>
+              </div>
+            </div>
+
+            <div class="callout-strip" style="margin:14px 0;">
+              <div class="stat-box">
+                <div class="stat-k">LLM Calls Skipped</div>
+                <div id="llm-stat-skip" class="stat-v good">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Escalated to LLM</div>
+                <div id="llm-stat-escalate" class="stat-v cyan">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">WASM Batch Latency</div>
+                <div id="llm-stat-latency" class="stat-v">&mdash;</div>
+              </div>
+              <div class="stat-box">
+                <div class="stat-k">Safety / Drift</div>
+                <div id="llm-stat-safety" class="stat-v good">&mdash;</div>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table id="llm-batch-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Headline</th>
+                    <th>Extracted Params (&plusmn; Box)</th>
+                    <th>Mode</th>
+                    <th>Gate Decision</th>
+                    <th>Verdict / Shares</th>
+                    <th class="num">Entropy</th>
+                    <th id="llm-th-drift">v1 &rarr; v2 Drift</th>
+                  </tr>
+                </thead>
+                <tbody id="llm-batch-tbody"></tbody>
+              </table>
+            </div>
+            <p class="muted small" style="margin-top:8px;">Click any row to jump back to Tab 1 centered on that item with its uncertainty box drawn on the policy plane.</p>
+
+            <details class="raw-drawer" style="margin-top:10px;">
+              <summary>Inspect raw JSONL input &amp; WASM batch-eval receipt</summary>
+              <pre id="llm-batch-receipt" class="receipt">Run batch-eval to inspect raw JSON output.</pre>
+            </details>
+          </div>
+
+          <div id="tier-panel" class="hidden">
+            <div class="pipe-head">
+              <div>
+                <h3>Coarse-to-Fine Discrete Tiers</h3>
+                <p>Resolve named coarse buckets first before ever computing exact numbers. Clear cases exit at Level 0 with zero false certainty; borderline buckets tell you which exact axis to fetch next.</p>
+              </div>
+            </div>
+            <div class="tier-controls" style="margin:12px 0;">
+              <label class="muted">source_trust
+                <select id="tier-x">
+                  <option value="">null (missing)</option>
+                  <option value="untrusted">untrusted [0..20]</option>
+                  <option value="standard" selected>standard [20..70]</option>
+                  <option value="authoritative">authoritative [70..100]</option>
+                </select>
+              </label>
+              <label class="muted">velocity
+                <select id="tier-y">
+                  <option value="" selected>null (missing)</option>
+                  <option value="quiet">quiet [0..30]</option>
+                  <option value="steady">steady [30..70]</option>
+                  <option value="viral">viral [70..100]</option>
+                </select>
+              </label>
+              <label class="muted">age_hours
+                <select id="tier-z">
+                  <option value="">null (missing)</option>
+                  <option value="breaking" selected>breaking [0..12]</option>
+                  <option value="recent">recent [12..60]</option>
+                  <option value="stale">stale [60..72]</option>
+                </select>
+              </label>
+              <button id="btn-run-tier" class="btn-primary" type="button">Evaluate Tier</button>
+            </div>
+            <div id="tier-banner" class="partial-banner">Select tiers above to test coarse-to-fine early exit.</div>
+            <details class="raw-drawer" style="margin-top:10px;">
+              <summary>Inspect raw tier-eval JSON receipt</summary>
+              <pre id="tier-receipt" class="receipt"></pre>
+            </details>
+          </div>
+
+          <div id="extract-panel" class="hidden">
+            <div class="pipe-head">
+              <div>
+                <h3>Deterministic Text Facet Extractor</h3>
+                <p>Zero-dependency Rust parser for Markdown tables and key-value text. Verifies every quote by exact byte offset, keeps missing fields as <code>null</code>, widens conflicting mentions into intervals, and pipes straight into <code>batch-eval</code>.</p>
+              </div>
+              <div class="preset-btns">
+                <button id="btn-ext-clean" class="btn-small" type="button">Clean Table</button>
+                <button id="btn-ext-missing" class="btn-small" type="button">Missing-Field Exit</button>
+                <button id="btn-ext-conflict" class="btn-small" type="button">Conflict Interval</button>
+              </div>
+            </div>
+            <textarea id="extract-input" rows="5" spellcheck="false" style="margin:12px 0 8px;"></textarea>
+            <div class="control-row" style="margin-bottom:10px;">
+              <button id="btn-run-extract" class="btn-primary" type="button">Extract &amp; Gate in WASM</button>
+            </div>
+            <div id="extract-banner" class="partial-banner">Paste structured text or pick a sample bulletin above.</div>
+            <details class="raw-drawer" style="margin-top:10px;">
+              <summary>Inspect raw extractor JSON receipt</summary>
+              <pre id="extract-receipt" class="receipt"></pre>
+            </details>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="capabilities">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="l">
+          <span class="eyebrow">what it actually does</span>
+          <h2>Four jobs standard search trees and SQL scans aren't built for.</h2>
+        </div>
+      </div>
+      <div class="grid-4">
+        <div class="card">
+          <span class="k">01 &middot; Border-Safe Precedent Search</span>
+          <h3>Never pull a neighbor from the wrong rule bucket</h3>
+          <p>Global and standardized <code>cKDTree</code> leak across policy walls on 20%&ndash;64% of near-cliff queries. Graphula-Lookup partitions records strictly by exact regime, returning <code>0.00%</code> wrong-verdict neighbors in under 1 &micro;s.</p>
+        </div>
+        <div class="card">
+          <span class="k">02 &middot; Skip Expensive AI Calls Safely</span>
+          <h3>Prove when missing fields or noise cannot flip the answer</h3>
+          <p>Exact partial-axis exit and calibrated conformal convex hulls prove whether an answer is already locked. Ambiguous border-straddling cases escalate to an LLM or human with zero silent guessing.</p>
+        </div>
+        <div class="card">
+          <span class="k">03 &middot; Preview Policy Rollouts</span>
+          <h3>Audit every record that flips before shipping v2</h3>
+          <p>Edit a threshold and update the index incrementally without rebuilding everything. Run <code>batch-eval --compare v2 --drifted-only</code> to see the exact blast radius and counterfactual distance for each case.</p>
+        </div>
+        <div class="card">
+          <span class="k">04 &middot; Zero-Dependency &amp; Portable</span>
+          <h3>Same exact rational core in Rust, Go, Python, and WASM</h3>
+          <p>Zero external crates, zero floats, zero host imports in WebAssembly, and a <code>CGO_ENABLED=0</code> Go SDK. Embed it in a browser workbench, CLI pipeline, or air-gapped binary with zero cloud account.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="benchmarks" class="alt">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="l">
+          <span class="eyebrow">verified benchmarks &middot; honest comparison</span>
+          <h2>Real-world UCI Forest Covertype (581,012 records).</h2>
+          <p>579,012 indexed records, 2,000 held-out queries. Every engine matched bit-for-bit on 161,137 <code>v1 &rarr; v2</code> rollout flips and 450,816 2D cliff-band hits. DuckDB wins cold ingest and SQL batch scans; Graphula-Lookup wins sub-microsecond border-safe <code>k=5</code> search and oblique cliff-band ranking.</p>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table aria-label="UCI Forest Covertype benchmark comparison">
+          <thead>
+            <tr>
+              <th>Engine</th>
+              <th class="num">3D Build (ms)</th>
+              <th class="num">k=5 Uni (&micro;s/q)</th>
+              <th class="num">k=5 Near (&micro;s/q)</th>
+              <th class="num">Cliff Violations</th>
+              <th class="num">Rollout Diff (ms)</th>
+              <th class="num">Cliff-Band 50 (&micro;s/q)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hi">
+              <td>graphula-lookup (1t Rust/FFI)</td>
+              <td class="num">47.23</td>
+              <td class="num">0.836</td>
+              <td class="num">1.024</td>
+              <td class="num">0.00% / 0.00%</td>
+              <td class="num">206.04 / 276.26</td>
+              <td class="num">72.73</td>
+            </tr>
+            <tr>
+              <td>4&times; Per-Verdict cKDTree (1t)</td>
+              <td class="num">99.68</td>
+              <td class="num">1.54</td>
+              <td class="num">1.40</td>
+              <td class="num">0.00% / 0.00%</td>
+              <td class="num">&mdash;</td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>Standardized cKDTree (1t)</td>
+              <td class="num">130.01</td>
+              <td class="num">1.76</td>
+              <td class="num">1.69</td>
+              <td class="num">3.80% / 52.40%</td>
+              <td class="num">&mdash;</td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>scipy.cKDTree (global 1t)</td>
+              <td class="num">113.21</td>
+              <td class="num">1.85</td>
+              <td class="num">1.53</td>
+              <td class="num">20.35% / 63.80%</td>
+              <td class="num">&mdash;</td>
+              <td class="num">&mdash;</td>
+            </tr>
+            <tr>
+              <td>DuckDB 2.0.1 (16 threads)</td>
+              <td class="num">6.11</td>
+              <td class="num">1,211.82</td>
+              <td class="num">&mdash;</td>
+              <td class="num">0.00% (SQL)</td>
+              <td class="num">2.39</td>
+              <td class="num">12,022.56</td>
+            </tr>
+            <tr>
+              <td>DuckDB 2.0.1 (1 thread)</td>
+              <td class="num">6.11</td>
+              <td class="num">2,112.59</td>
+              <td class="num">&mdash;</td>
+              <td class="num">0.00% (SQL)</td>
+              <td class="num">7.48</td>
+              <td class="num">30,726.14</td>
+            </tr>
+            <tr>
+              <td>sqlite3 (indexed v1,x,y,z)</td>
+              <td class="num">564.44</td>
+              <td class="num">5,463.73 / 12,877.68</td>
+              <td class="num">&mdash;</td>
+              <td class="num">0.00% (SQL)</td>
+              <td class="num">95.03</td>
+              <td class="num">459,260.86</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="val">12.43&times;</span>
+          <span class="lbl">Faster incremental policy updates</span>
+          <span class="sub">5.31 ms vs. 66.04 ms full rebuild (67.14% cells locked, 0 mismatches, N=100k).</span>
+        </div>
+        <div class="kpi-card">
+          <span class="val">6.89&times;</span>
+          <span class="lbl">Tighter conformal hull vs. box</span>
+          <span class="sub">56.2% LLM skip rate vs. 2.8% box on oblique risk cliffs (&alpha;=0.10, 0 false invariance).</span>
+        </div>
+        <div class="kpi-card">
+          <span class="val">75.0%</span>
+          <span class="lbl">Level-0 coarse tier early exits</span>
+          <span class="sub">Resolved named buckets before touching exact numbers (0 false certainty).</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="l">
+          <span class="eyebrow">build &amp; run &middot; cli</span>
+          <h2>From source to verified receipts in five commands.</h2>
+        </div>
+      </div>
+      <div class="two">
+        <pre class="term"><span class="c"># 1. Build zero-dependency release CLI</span>
+<span class="c">$</span> cargo build --release -p graphula-lookup-cli
+
+<span class="c"># 2. Compile CSV rules into an exact 2D atlas</span>
+<span class="c">$</span> ./target/release/graphula-lookup compile-rules \
+    --csv fixtures/tiered-slo-rules.csv --json
+
+<span class="c"># 3. Stream noisy rows &amp; preview v1 -&gt; v2 drift</span>
+<span class="c">$</span> ./target/release/graphula-lookup batch-eval \
+    --spec fixtures/news-triage-3d-v1.json \
+    --compare fixtures/news-triage-3d-v2.json \
+    --input - --drifted-only --json
+
+<span class="c"># 4. Calibrate a tight conformal hull (box vs. 8-gon)</span>
+<span class="c">$</span> ./target/release/graphula-lookup calibrate \
+    --pairs cal_pairs.jsonl --axis-x signal_a --axis-y signal_b \
+    --alpha 0.10 --shape hull --json
+
+<span class="c"># 5. Verify full gate (Rust + Go + Python + WASM M0-M10)</span>
+<span class="c">$</span> sh hack/ci.sh
+<span class="g">=== ALL GATES GREEN ===</span></pre>
+
         <div class="table-scroll">
-          <table>
+          <table aria-label="Tool selection guide">
             <thead>
               <tr>
-                <th>Engine</th>
-                <th>3D Build (ms)</th>
-                <th>3D k=5 Uni (us/q)</th>
-                <th>3D k=5 Near (us/q)</th>
-                <th>Cliff Violations (Uni / Near)</th>
-                <th>3D Rollout Diff (ms)</th>
-                <th>2D Cliff-Band 50 (us/q)</th>
+                <th>Workload</th>
+                <th>Best Tool</th>
               </tr>
             </thead>
             <tbody>
-              <tr class="highlight-row">
-                <td><strong>graphula-lookup (1t Rust/FFI)</strong></td>
-                <td>47.23</td>
-                <td><strong>0.836</strong></td>
-                <td><strong>1.024</strong></td>
-                <td><strong>0.00% / 0.00%</strong></td>
-                <td>206.04 (FFI array) / 276.26 (FFI JSONL)</td>
-                <td><strong>72.73</strong></td>
+              <tr class="hi">
+                <td>Border-safe k-NN, uncertainty gating, rollout diffs, counterfactuals</td>
+                <td>graphula-lookup</td>
               </tr>
               <tr>
-                <td>4x Per-Verdict cKDTree (1t)</td>
-                <td>99.68</td>
-                <td>1.54</td>
-                <td>1.40</td>
-                <td><strong>0.00% / 0.00%</strong></td>
-                <td>—</td>
-                <td>—</td>
+                <td>Analytical SQL scans, cold bulk ingest, aggregations</td>
+                <td>DuckDB</td>
               </tr>
               <tr>
-                <td>Standardized cKDTree (1t)</td>
-                <td>130.01</td>
-                <td>1.76</td>
-                <td>1.69</td>
-                <td>3.80% / 52.40%</td>
-                <td>—</td>
-                <td>—</td>
+                <td>Full-text keyword search, raw blob &amp; document storage</td>
+                <td>SQLite FTS5 / Postgres</td>
               </tr>
               <tr>
-                <td>scipy.cKDTree (global 1t)</td>
-                <td>113.21</td>
-                <td>1.85</td>
-                <td>1.53</td>
-                <td>20.35% / 63.80%</td>
-                <td>—</td>
-                <td>—</td>
-              </tr>
-              <tr>
-                <td>DuckDB 2.0.1 (16 threads)</td>
-                <td><strong>6.11</strong></td>
-                <td>1,211.82</td>
-                <td>—</td>
-                <td>0.00% (SQL WHERE)</td>
-                <td><strong>2.39</strong> (SQL table)</td>
-                <td>12,022.56</td>
-              </tr>
-              <tr>
-                <td>DuckDB 2.0.1 (1 thread)</td>
-                <td>6.11</td>
-                <td>2,112.59</td>
-                <td>—</td>
-                <td>0.00% (SQL WHERE)</td>
-                <td>7.48 (SQL table)</td>
-                <td>30,726.14</td>
-              </tr>
-              <tr>
-                <td>sqlite3 (indexed v1,x,y,z)</td>
-                <td>564.44</td>
-                <td>5,463.73 (box) / 12,877.68 (exact)</td>
-                <td>—</td>
-                <td>0.00% (SQL WHERE)</td>
-                <td>95.03 (SQL table)</td>
-                <td>459,260.86</td>
+                <td>1,536-dim semantic embedding similarity</td>
+                <td>Vector index / HNSW</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div class="m7-strip">
-          <strong>M7 Verified Benchmarks (`scripts/bench_m7.py`, N=100,000, 2,000 queries):</strong>
-          <span>Incremental `update_spec`: <strong>5.31 ms</strong> vs. 66.04 ms full build (<strong>12.43x</strong>, 67.14% cells locked, 2/4 buckets reused, 0 mismatches)</span>
-          <span>Rare bucket (0.08%, 80 recs) k=5 NN: <strong>1.017 us/q</strong> (0 violations)</span>
-          <span>Box uncertainty skip: <strong>93.05%</strong> (±1%), <strong>80.25%</strong> (±3%), <strong>67.50%</strong> (±5%) with <strong>0 false invariance</strong></span>
-        </div>
-      </section>
-    </section>
-
-    <aside class="inspector-pane">
-      <section class="card" id="counterfactual-card">
-        <h3>1. Query &amp; Counterfactual Receipt</h3>
-        <div class="control-row">
-          <label for="target-select">Target verdict:</label>
-          <select id="target-select"></select>
-        </div>
-        <pre id="locate-receipt" class="receipt">Click inside the canvas to inspect WASM output.</pre>
-      </section>
-
-      <section class="card" id="partial-card">
-        <h3>2. Partial-Axis Early Exit (Skip LLM / Enrichment)</h3>
-        <p class="muted small">Check which coordinates have already arrived. Prove whether missing signals can be skipped with 0 false certainties.</p>
-        <div id="partial-checks" class="partial-checks">
-          <label><input type="checkbox" id="chk-x" /> <span id="lbl-chk-x">source_trust (x)</span></label>
-          <label><input type="checkbox" id="chk-y" checked /> <span id="lbl-chk-y">velocity (y)</span></label>
-          <label><input type="checkbox" id="chk-z" checked /> <span id="lbl-chk-z">age_hours (z)</span></label>
-        </div>
-        <div class="preset-btns">
-          <button id="btn-early-demo-1" class="btn-small" type="button">Demo: x=15 (skip LLM)</button>
-          <button id="btn-early-demo-2" class="btn-small" type="button">Demo: x=70, z=64</button>
-        </div>
-        <div id="partial-banner" class="partial-banner">—</div>
-        <pre id="partial-receipt" class="receipt"></pre>
-      </section>
-
-      <section class="card" id="cliff-card">
-        <h3>3. Borderline Queue (Current Slice)</h3>
-        <div class="control-row">
-          <label for="eps-slider">Band radius eps: <strong id="eps-value">8</strong></label>
-          <input id="eps-slider" type="range" min="1" max="25" step="1" value="8" />
-        </div>
-        <div id="cliff-summary" class="muted small">—</div>
-        <div id="cliff-list" class="mini-list"></div>
-      </section>
-
-      <section class="card" id="box-card">
-        <h3>5. Uncertainty Region (`box-query` / `convex-query`)</h3>
-        <p class="muted small">Grow exact error bars around the query point. In 2D mode, compare axis-aligned boxes vs. calibrated `l_1` diamonds and oriented 8-gon hulls.</p>
-        <div class="control-row hidden" id="convex-shape-row">
-          <label class="small muted" for="convex-shape-select">2D region shape:</label>
-          <select id="convex-shape-select">
-            <option value="box">Box (l_inf)</option>
-            <option value="diamond">Diamond (l_1)</option>
-            <option value="hull">Calibrated Hull (8-gon)</option>
-          </select>
-        </div>
-        <div class="box-sliders">
-          <label class="box-slider-row" for="box-dx">
-            <span id="lbl-box-dx">±dx:</span>
-            <input id="box-dx" type="range" min="0" max="20" step="1" value="0" />
-            <strong id="box-dx-val">0</strong>
-          </label>
-          <label class="box-slider-row" for="box-dy">
-            <span id="lbl-box-dy">±dy:</span>
-            <input id="box-dy" type="range" min="0" max="20" step="1" value="0" />
-            <strong id="box-dy-val">0</strong>
-          </label>
-          <label class="box-slider-row" id="box-dz-row" for="box-dz">
-            <span id="lbl-box-dz">±dz:</span>
-            <input id="box-dz" type="range" min="0" max="15" step="1" value="0" />
-            <strong id="box-dz-val">0</strong>
-          </label>
-        </div>
-        <div class="preset-btns">
-          <button id="btn-box-exact" class="btn-small" type="button">±0 Exact</button>
-          <button id="btn-box-4pct" class="btn-small" type="button">±4%</button>
-          <button id="btn-box-conf90" class="btn-small" type="button">Conformal 90%</button>
-          <button id="btn-box-12pct" class="btn-small" type="button">±12% Wide</button>
-        </div>
-        <div id="box-banner" class="partial-banner">Exact point mode — drag ± sliders to test an uncertainty box.</div>
-        <pre id="box-receipt" class="receipt">Box query output appears here when any ± radius is &gt; 0.</pre>
-      </section>
-
-      <section class="card" id="diff-card">
-        <h3>4. Live Policy Edit (`update_spec`) &amp; Rollout Diff</h3>
-        <div id="live-update-controls" class="live-update-controls">
-          <label class="slider-label" for="live-thresh-slider">
-            <span id="live-thresh-label">Live breaking_publish threshold:</span>
-            <strong id="live-thresh-val">175</strong>
-          </label>
-          <div class="control-row">
-            <input id="live-thresh-slider" type="range" min="155" max="210" step="1" value="175" />
-            <button id="btn-reset-live-policy" class="btn-small" type="button">Reset v1</button>
-          </div>
-          <div id="live-update-banner" class="partial-banner">Move slider to run incremental WASM `update_spec` in place.</div>
-        </div>
-        <div class="control-row">
-          <button id="btn-run-diff" class="btn-primary" type="button">Run WASM v1 -&gt; v2 Diff</button>
-        </div>
-        <pre id="diff-receipt" class="receipt">Press "Run WASM v1 -&gt; v2 Diff" to audit flips across archived records.</pre>
-      </section>
-
-      <section class="card hidden" id="csv-editor-card">
-        <h3>Live CSV Rule Compiler (`gl_compile_rules_json`)</h3>
-        <p class="muted small">Edit priority-ordered linear CSV rules or try non-linear text (`x * y >= 10`) to see exact fail-closed validation.</p>
-        <textarea id="csv-editor" rows="10" spellcheck="false"></textarea>
-        <div class="control-row">
-          <button id="btn-compile-csv" class="btn-primary" type="button">Compile in WASM</button>
-          <button id="btn-invalid-csv" class="btn-small" type="button">Test Non-Linear Fail-Closed</button>
-        </div>
-        <div id="csv-status" class="partial-banner">Ready</div>
-      </section>
-    </aside>
-  </main>
-
-  <section id="llm-batch-panel" class="llm-batch-panel hidden" aria-label="Agent and pipeline tools">
-    <div class="subtab-row" role="tablist" aria-label="Pipeline tool mode">
-      <button class="subtab-btn active" data-subtab="batch" type="button">Batch JSONL Gate (M8/M9)</button>
-      <button class="subtab-btn" data-subtab="tiers" type="button">Coarse-to-Fine Tiers (M10)</button>
-      <button class="subtab-btn" data-subtab="extract" type="button">Deterministic Text Extractor (M10)</button>
-    </div>
-
-    <div id="subtab-batch">
-      <div class="llm-header">
-        <div>
-          <h2>Stage-1 Extractor -&gt; Exact Lookup Gate (`gl_cond3d_batch_eval_json`)</h2>
-          <p class="muted small">Pipe noisy extracted `{params, uncertainty}` rows (including `null` missing signals) through WASM `batch-eval`. Skip the expensive LLM whenever the box stays inside one regime or a missing-axis early exit locks the verdict; escalate only cliff-straddling, unresolved, or out-of-scope items.</p>
-        </div>
-        <div class="llm-controls">
-          <label class="small muted" for="llm-cal-preset">Calibration:</label>
-          <select id="llm-cal-preset">
-            <option value="exact">Exact (±0)</option>
-            <option value="heuristic">Heuristic (1.0x)</option>
-            <option value="conformal90" selected>Conformal 90% (1.6x)</option>
-            <option value="conformal95">Conformal 95% (2.3x)</option>
-            <option value="wide">Wide Conservative (3.2x)</option>
-          </select>
-          <label class="llm-check"><input id="llm-compare-v2" type="checkbox" checked /> Compare v1 -&gt; v2 drift</label>
-          <label class="llm-check"><input id="llm-drifted-only" type="checkbox" /> Drifted only</label>
-          <button id="btn-run-llm-batch" class="btn-primary" type="button">Run WASM batch-eval</button>
-        </div>
       </div>
-
-      <div class="callout-strip llm-kpis">
-        <div class="stat-box">
-          <div class="stat-k">LLM Calls Skipped</div>
-          <div id="llm-stat-skip" class="stat-v good">—</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">Escalated to LLM</div>
-          <div id="llm-stat-escalate" class="stat-v cyan">—</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">WASM Batch Latency</div>
-          <div id="llm-stat-latency" class="stat-v">—</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">Safety / Drift</div>
-          <div id="llm-stat-safety" class="stat-v good">—</div>
-        </div>
-      </div>
-
-      <div class="table-scroll llm-table-wrap">
-        <table id="llm-batch-table">
-          <thead>
-            <tr>
-              <th>ID</th>
-              <th>Headline</th>
-              <th>Extracted Params (± Box)</th>
-              <th>Mode</th>
-              <th>Gate Decision</th>
-              <th>Verdict / Shares</th>
-              <th>Entropy</th>
-              <th id="llm-th-drift">v1 -&gt; v2 Drift</th>
-            </tr>
-          </thead>
-          <tbody id="llm-batch-tbody"></tbody>
-        </table>
-      </div>
-      <p class="muted small">Tip: Click any row to jump to Tab 1 (`news3d`) centered on that item with its exact uncertainty box drawn on the policy plane.</p>
-
-      <details class="llm-details">
-        <summary>Inspect raw JSONL input &amp; WASM batch-eval JSON receipt</summary>
-        <pre id="llm-batch-receipt" class="receipt">Run WASM batch-eval to inspect raw JSON output.</pre>
-      </details>
-    </div>
-
-    <div id="tier-panel" class="hidden">
-      <div class="llm-header">
-        <div>
-          <h2>Coarse-to-Fine Discrete Tiers (`gl_cond3d_tier_eval_json`)</h2>
-          <p class="muted small">Resolve coarse named buckets (`untrusted / standard / authoritative`, `quiet / steady / viral`, `breaking / recent / stale`) before ever querying exact numbers. Level-0 early exits settle clear cases instantly and report which axes need finer resolution.</p>
-        </div>
-      </div>
-      <div class="tier-controls">
-        <label class="small muted">source_trust:
-          <select id="tier-x">
-            <option value="">null (missing)</option>
-            <option value="untrusted">untrusted [0..20]</option>
-            <option value="standard" selected>standard [20..70]</option>
-            <option value="authoritative">authoritative [70..100]</option>
-          </select>
-        </label>
-        <label class="small muted">velocity:
-          <select id="tier-y">
-            <option value="" selected>null (missing)</option>
-            <option value="quiet">quiet [0..30]</option>
-            <option value="steady">steady [30..70]</option>
-            <option value="viral">viral [70..100]</option>
-          </select>
-        </label>
-        <label class="small muted">age_hours:
-          <select id="tier-z">
-            <option value="">null (missing)</option>
-            <option value="breaking" selected>breaking [0..12]</option>
-            <option value="recent">recent [12..60]</option>
-            <option value="stale">stale [60..72]</option>
-          </select>
-        </label>
-        <button id="btn-run-tier" class="btn-primary" type="button">Evaluate Tier in WASM</button>
-      </div>
-      <div id="tier-banner" class="partial-banner">Select tiers above to test coarse-to-fine early exit.</div>
-      <pre id="tier-receipt" class="receipt"></pre>
-    </div>
-
-    <div id="extract-panel" class="hidden">
-      <div class="llm-header">
-        <div>
-          <h2>Deterministic Text Facet Extractor (`gl_extract_facets_json`)</h2>
-          <p class="muted small">Zero-dependency Rust parser for Markdown tables and key-value text. Verifies every quote by exact byte offset, keeps missing fields as `null`, widens multi-mention conflicts into intervals, and pipes straight into `gl_cond3d_batch_eval_json` at $0 AI cost.</p>
-        </div>
-        <div class="preset-btns">
-          <button id="btn-ext-clean" class="btn-small" type="button">Clean Table</button>
-          <button id="btn-ext-missing" class="btn-small" type="button">Missing-Field Early Exit</button>
-          <button id="btn-ext-conflict" class="btn-small" type="button">Conflict Interval</button>
-        </div>
-      </div>
-      <textarea id="extract-input" rows="5" spellcheck="false"></textarea>
-      <div class="control-row">
-        <button id="btn-run-extract" class="btn-primary" type="button">Extract &amp; Gate in WASM</button>
-      </div>
-      <div id="extract-banner" class="partial-banner">Paste structured text or pick a sample bulletin above.</div>
-      <pre id="extract-receipt" class="receipt"></pre>
     </div>
   </section>
+</main>
 
-  <script id="showcase-presets" type="application/json">{}</script>
-  <script src="app.js"></script>
+<footer class="band">
+  <div class="wrap">
+    <strong>Graphula-Lookup</strong>
+    <span>&middot; Apache-2.0 Open Core</span>
+    <div class="right">
+      <span>Zero external crates</span>
+      <span>Zero ML weights</span>
+      <span>0 WASM host imports</span>
+    </div>
+  </div>
+</footer>
+
+<script id="showcase-presets" type="application/json">{}</script>
+<script src="app.js"></script>
 </body>
 </html>

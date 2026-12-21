@@ -1,26 +1,58 @@
 (function () {
   "use strict";
 
-  const VERDICT_PALETTE = {
-    auto_publish: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
-    healthy: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
-    low: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
-    editor_review: { fill: "rgba(56, 189, 248, 0.22)", stroke: "#38bdf8", dot: "#38bdf8" },
-    throttle: { fill: "rgba(56, 189, 248, 0.22)", stroke: "#38bdf8", dot: "#38bdf8" },
-    moderate: { fill: "rgba(56, 189, 248, 0.22)", stroke: "#38bdf8", dot: "#38bdf8" },
-    archive_only: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
-    escalate: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
-    elevated: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
-    suppress: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
-    shed: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
-    critical: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
-    clear: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
-    review: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
-    alert: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
+  function isDarkTheme() {
+    const attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "dark") return true;
+    if (attr === "light") return false;
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
+  function cssVar(name, fallback) {
+    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+  }
+
+  function paletteForTheme() {
+    if (isDarkTheme()) {
+      return {
+        green: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
+        blue: { fill: "rgba(56, 189, 248, 0.22)", stroke: "#38bdf8", dot: "#38bdf8" },
+        amber: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
+        red: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
+        fallback: { fill: "rgba(148, 163, 184, 0.2)", stroke: "#94a3b8", dot: "#cbd5e1" },
+      };
+    }
+    return {
+      green: { fill: "rgba(22, 163, 74, 0.20)", stroke: "#15803d", dot: "#15803d" },
+      blue: { fill: "rgba(2, 132, 199, 0.18)", stroke: "#0284c7", dot: "#0284c7" },
+      amber: { fill: "rgba(217, 119, 6, 0.20)", stroke: "#b45309", dot: "#b45309" },
+      red: { fill: "rgba(220, 38, 38, 0.18)", stroke: "#b91c1c", dot: "#b91c1c" },
+      fallback: { fill: "rgba(100, 116, 139, 0.18)", stroke: "#64748b", dot: "#475569" },
+    };
+  }
+
+  const VERDICT_TONE = {
+    auto_publish: "green",
+    healthy: "green",
+    low: "green",
+    clear: "green",
+    editor_review: "blue",
+    throttle: "blue",
+    moderate: "blue",
+    archive_only: "amber",
+    escalate: "amber",
+    elevated: "amber",
+    review: "amber",
+    suppress: "red",
+    shed: "red",
+    critical: "red",
+    alert: "red",
   };
 
   function styleFor(verdict) {
-    return VERDICT_PALETTE[verdict] || { fill: "rgba(148,163,184,0.2)", stroke: "#94a3b8", dot: "#cbd5e1" };
+    const pal = paletteForTheme();
+    return pal[VERDICT_TONE[verdict]] || pal.fallback;
   }
 
   // Exact BigInt rational parser & arithmetic for cliff-exact naive baseline comparisons
@@ -775,7 +807,13 @@
         btn.type = "button";
         btn.className = "z-chip";
         btn.textContent = sc.label;
-        btn.addEventListener("click", sc.run);
+        btn.addEventListener("click", () => {
+          for (const sibling of els.scenarioChips.querySelectorAll(".z-chip")) {
+            sibling.classList.remove("active");
+          }
+          btn.classList.add("active");
+          sc.run();
+        });
         els.scenarioChips.appendChild(btn);
       }
     }
@@ -809,6 +847,7 @@
       lastLocRes: null,
       lastCfRes: null,
       lastNaiveNbrs: [],
+      lastRenderArgs: null,
       criticalZ: [],
       records: [],
       exactVerdictsByIdx: [],
@@ -843,10 +882,11 @@
         item.appendChild(document.createTextNode(v));
         els.legendBar.appendChild(item);
       }
+      const pal = paletteForTheme();
       for (const [label, color] of [
-        ["Safe k=5", "#34d399"],
-        ["Naive cross-cliff", "#f87171"],
-        ["Counterfactual", "#38bdf8"],
+        ["Safe k=5", pal.green.stroke],
+        ["Naive cross-cliff", pal.red.stroke],
+        ["Counterfactual", pal.blue.stroke],
       ]) {
         const item = document.createElement("span");
         item.className = "legend-item";
@@ -860,11 +900,19 @@
     }
 
     function renderCanvas(locRes, cfRes, naiveNbrs) {
+      state.lastRenderArgs = [locRes, cfRes, naiveNbrs];
       const svg = els.svg;
       clearEl(svg);
       const b = state.axBounds;
       const atlas = state.mode === "csv2d" ? state.atlas2d : state.sliceAtlas;
       if (!atlas) return;
+      const pal = paletteForTheme();
+      const plotBg = cssVar("--plot-bg", "#0d141d");
+      const plotBorder = cssVar("--plot-border", "#253346");
+      const plotCliff = cssVar("--plot-cliff", "#f8fafc");
+      const plotDotStroke = cssVar("--plot-dot-stroke", "#071019");
+      const plotAxis = cssVar("--plot-axis", "#93a4b8");
+      const plotTitle = cssVar("--plot-title", "#cbd5e1");
 
       // Subtle background plot frame
       svg.appendChild(
@@ -873,8 +921,8 @@
           y: PAD.t,
           width: W - PAD.l - PAD.r,
           height: H - PAD.t - PAD.b,
-          fill: "#0d141d",
-          stroke: "#253346",
+          fill: plotBg,
+          stroke: plotBorder,
         })
       );
 
@@ -903,7 +951,7 @@
         if (regimeVerdict[adj.left_regime] === regimeVerdict[adj.right_regime]) continue;
         const [x0, y0] = toPx(ratToNum(adj.edge[0].x), ratToNum(adj.edge[0].y));
         const [x1, y1] = toPx(ratToNum(adj.edge[1].x), ratToNum(adj.edge[1].y));
-        svg.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x1, y2: y1, stroke: "#f8fafc", "stroke-width": 1.8, "stroke-opacity": 0.65 }));
+        svg.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x1, y2: y1, stroke: plotCliff, "stroke-width": 1.8, "stroke-opacity": 0.65 }));
       }
 
       // Plotted records (highlight records near z slice in 3D modes)
@@ -919,7 +967,7 @@
           r: nearSlice ? 3.8 : 2.1,
           fill: styleFor(v).dot,
           "fill-opacity": nearSlice ? 0.92 : 0.25,
-          stroke: "#071019",
+          stroke: plotDotStroke,
           "stroke-width": nearSlice ? 0.8 : 0,
         });
         dot.style.cursor = "pointer";
@@ -953,7 +1001,7 @@
             y1: qyPx,
             x2: nxPx,
             y2: nyPx,
-            stroke: n.crosses ? "#f87171" : "rgba(148,163,184,0.35)",
+            stroke: n.crosses ? pal.red.stroke : "rgba(100,116,139,0.38)",
             "stroke-width": n.crosses ? 2.1 : 1.0,
             "stroke-dasharray": n.crosses ? "5 4" : "2 3",
           })
@@ -969,11 +1017,11 @@
             y1: qyPx,
             x2: nxPx,
             y2: nyPx,
-            stroke: "#34d399",
+            stroke: pal.green.stroke,
             "stroke-width": 2.0,
           })
         );
-        svg.appendChild(svgEl("circle", { cx: nxPx, cy: nyPx, r: 5.5, fill: "none", stroke: "#34d399", "stroke-width": 1.8 }));
+        svg.appendChild(svgEl("circle", { cx: nxPx, cy: nyPx, r: 5.5, fill: "none", stroke: pal.green.stroke, "stroke-width": 1.8 }));
       }
 
       // Counterfactual trajectory arrow (cyan dashed)
@@ -987,12 +1035,12 @@
             y1: qyPx,
             x2: txPx,
             y2: tyPx,
-            stroke: "#38bdf8",
+            stroke: pal.blue.stroke,
             "stroke-width": 2.4,
             "stroke-dasharray": "6 4",
           })
         );
-        svg.appendChild(svgEl("circle", { cx: txPx, cy: tyPx, r: 6.2, fill: "#38bdf8", stroke: "#ffffff", "stroke-width": 1.5 }));
+        svg.appendChild(svgEl("circle", { cx: txPx, cy: tyPx, r: 6.2, fill: pal.blue.stroke, stroke: plotDotStroke, "stroke-width": 1.5 }));
       }
 
       // Uncertainty region overlay (exact polygon hull in 2D convex mode or box rectangle)
@@ -1008,8 +1056,8 @@
         svg.appendChild(
           svgEl("polygon", {
             points: ptsAttr,
-            fill: isOut ? "rgba(248,113,113,0.18)" : (isInv ? "rgba(52,211,153,0.20)" : "rgba(251,191,36,0.18)"),
-            stroke: isOut ? "#f87171" : (isInv ? "#34d399" : "#f87171"),
+            fill: isOut ? pal.red.fill : (isInv ? pal.green.fill : pal.amber.fill),
+            stroke: isOut ? pal.red.stroke : (isInv ? pal.green.stroke : pal.red.stroke),
             "stroke-width": 2.4,
             "stroke-dasharray": isInv ? "" : "6 3",
           })
@@ -1023,8 +1071,8 @@
         const [rx1, ry0] = toPx(bx1, by1);
         const isInv = Boolean(state.lastBoxRes && state.lastBoxRes.invariant && !state.lastBoxRes.partially_outside_domain);
         const isOut = Boolean(state.lastBoxRes && state.lastBoxRes.status === "outsideScope");
-        const boxFill = isOut ? "rgba(248,113,113,0.18)" : (isInv ? "rgba(52,211,153,0.16)" : "rgba(251,191,36,0.16)");
-        const boxStroke = isOut ? "#f87171" : (isInv ? "#34d399" : "#f87171");
+        const boxFill = isOut ? pal.red.fill : (isInv ? pal.green.fill : pal.amber.fill);
+        const boxStroke = isOut ? pal.red.stroke : (isInv ? pal.green.stroke : pal.red.stroke);
         svg.appendChild(
           svgEl("rect", {
             x: Math.min(rx0, rx1),
@@ -1040,26 +1088,26 @@
       }
 
       // Clicked query marker
-      svg.appendChild(svgEl("circle", { cx: qxPx, cy: qyPx, r: 6.5, fill: "#ffffff", stroke: "#0c1118", "stroke-width": 2 }));
+      svg.appendChild(svgEl("circle", { cx: qxPx, cy: qyPx, r: 6.5, fill: isDarkTheme() ? "#ffffff" : "#0f172a", stroke: isDarkTheme() ? "#0c1118" : "#ffffff", "stroke-width": 2 }));
 
       // Axis labels & ticks
       for (let t = 0; t <= 4; t++) {
         const xv = Math.round(b.xMin + (t / 4) * (b.xMax - b.xMin));
         const [txPx] = toPx(xv, b.yMin);
-        const xl = svgEl("text", { x: txPx, y: H - 22, fill: "#93a4b8", "font-size": 11, "text-anchor": "middle" });
+        const xl = svgEl("text", { x: txPx, y: H - 22, fill: plotAxis, "font-size": 11, "text-anchor": "middle" });
         xl.textContent = String(xv);
         svg.appendChild(xl);
 
         const yv = Math.round(b.yMin + (t / 4) * (b.yMax - b.yMin));
         const [, tyPx] = toPx(b.xMin, yv);
-        const yl = svgEl("text", { x: PAD.l - 8, y: tyPx + 4, fill: "#93a4b8", "font-size": 11, "text-anchor": "end" });
+        const yl = svgEl("text", { x: PAD.l - 8, y: tyPx + 4, fill: plotAxis, "font-size": 11, "text-anchor": "end" });
         yl.textContent = String(yv);
         svg.appendChild(yl);
       }
-      const xTitle = svgEl("text", { x: W / 2, y: H - 5, fill: "#cbd5e1", "font-size": 12, "text-anchor": "middle" });
+      const xTitle = svgEl("text", { x: W / 2, y: H - 5, fill: plotTitle, "font-size": 12, "text-anchor": "middle" });
       xTitle.textContent = `${b.xName} (x)`;
       svg.appendChild(xTitle);
-      const yTitle = svgEl("text", { x: 16, y: H / 2, fill: "#cbd5e1", "font-size": 12, "text-anchor": "middle", transform: `rotate(-90 16 ${H / 2})` });
+      const yTitle = svgEl("text", { x: 16, y: H / 2, fill: plotTitle, "font-size": 12, "text-anchor": "middle", transform: `rotate(-90 16 ${H / 2})` });
       yTitle.textContent = `${b.yName} (y)`;
       svg.appendChild(yTitle);
     }
@@ -2138,6 +2186,12 @@
       const pt = fromPx(px, py);
       state.query = { x: pt.x, y: pt.y, xStr: String(pt.x), yStr: String(pt.y) };
       runPointInspection();
+    });
+
+    window.addEventListener("graphula-theme-change", () => {
+      if (state.lastRenderArgs && state.mode !== "llm_batch") {
+        renderCanvas(state.lastRenderArgs[0], state.lastRenderArgs[1], state.lastRenderArgs[2]);
+      }
     });
 
     WasmEngine.init()
