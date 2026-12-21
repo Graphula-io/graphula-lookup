@@ -40,7 +40,7 @@ GOFMT_BIN="$(dirname "$GO_BIN")/gofmt"
 
 if command -v shellcheck >/dev/null 2>&1; then
   echo "[gate] shellcheck -s sh on gate scripts..."
-  shellcheck -s sh hack/ci.sh hack/acceptance/m0.sh hack/acceptance/m1.sh hack/acceptance/m2.sh hack/acceptance/m3.sh hack/acceptance/m4.sh hack/acceptance/m5.sh hack/acceptance/m6.sh hack/acceptance/m7.sh hack/acceptance/m8.sh
+  shellcheck -s sh hack/ci.sh hack/acceptance/m0.sh hack/acceptance/m1.sh hack/acceptance/m2.sh hack/acceptance/m3.sh hack/acceptance/m4.sh hack/acceptance/m5.sh hack/acceptance/m6.sh hack/acceptance/m7.sh hack/acceptance/m8.sh hack/acceptance/m9.sh
 fi
 
 echo "[gate] Rust fmt, clippy, tests, release build..."
@@ -73,6 +73,7 @@ for rel in (
     "scripts/bench_m7.py",
     "scripts/bench_realworld.py",
     "scripts/build_showcase.py",
+    "scripts/demo_llm_escalation.py",
 ):
     src = (root / rel).read_text(encoding="utf-8")
     ast.parse(src, filename=rel)

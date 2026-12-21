@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M8-done
+current_phase: M9-done
 updated: 2026-12-20
-updated_by: M8 nested feature-row batch-eval routing point/partial/box/partial_box with compare drift filtering, stdin --records/-input support, 2D named-axis JSONL parsing, and WASM/C/Go/Python bindings
+updated_by: M9 zero-backend WASM showcase upgrade wiring box-query, live incremental update_spec/update_atlas, batch-eval Tab 4, and clean-room split-conformal LLM escalation demo
 
 phases:
   - id: M0
@@ -78,6 +78,14 @@ phases:
       - id: M8.1
         title: Nested {id, circumstances, params, uncertainty} batch-eval routing point/partial/box/partial_box with compare drift filtering, --records - / --input - stdin support, 2D named-axis JSONL parsing, and WASM/C/Go/Python bindings
         status: done
+  - id: M9
+    title: Upgraded WASM showcase and conformal LLM escalation demo
+    status: done
+    completed: 2026-12-20
+    subphases:
+      - id: M9.1
+        title: Interactive uncertainty box overlay, live update_spec/update_atlas threshold slider, Tab 4 batch-eval LLM escalation simulator, and stdlib split-conformal demo script
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -93,3 +101,4 @@ phases:
 | `M6` | Soundness hardening, anisotropic SoA 3D/2D CSR grids, streaming diff, and held-out benchmark gate | `done` | `hack/acceptance/m6.sh` |
 | `M7` | Rare-bucket fast path, live incremental policy updates, and box-through-cliff uncertainty | `done` | `hack/acceptance/m7.sh` |
 | `M8` | Feature-row batch-eval, stdin input, and 2D named-axis JSONL parsing | `done` | `hack/acceptance/m8.sh` |
+| `M9` | Upgraded WASM showcase and conformal LLM escalation demo | `done` | `hack/acceptance/m9.sh` |
