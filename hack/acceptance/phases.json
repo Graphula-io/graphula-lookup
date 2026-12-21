@@ -49,6 +49,11 @@
       "id": "M9",
       "status": "done",
       "gate": "hack/acceptance/m9.sh"
+    },
+    {
+      "id": "M10",
+      "status": "done",
+      "gate": "hack/acceptance/m10.sh"
     }
   ]
 }

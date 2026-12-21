@@ -1,9 +1,9 @@
 ---
 repo: graphula-lookup
 schema: phases/v1
-current_phase: M9-done
+current_phase: M10-done
 updated: 2026-12-20
-updated_by: M9 zero-backend WASM showcase upgrade wiring box-query, live incremental update_spec/update_atlas, batch-eval Tab 4, and clean-room split-conformal LLM escalation demo
+updated_by: M10 zero-dep convex-query, split-conformal calibrate (box/diamond/hull 8-gon), coarse-to-fine tier-eval, deterministic text facet extractor with provenance, and showcase NL-bar cleanup
 
 phases:
   - id: M0
@@ -86,6 +86,14 @@ phases:
       - id: M9.1
         title: Interactive uncertainty box overlay, live update_spec/update_atlas threshold slider, Tab 4 batch-eval LLM escalation simulator, and stdlib split-conformal demo script
         status: done
+  - id: M10
+    title: Zero-dep convex-query, conformal calibrate, tiers, and extract
+    status: done
+    completed: 2026-12-20
+    subphases:
+      - id: M10.1
+        title: Exact convex polygon queries, split-conformal box/diamond/8-gon hull calibration, coarse-to-fine discrete tiers, deterministic text facet extractor with byte-offset provenance, and showcase scenario-bar cleanup
+        status: done
 ---
 
 # Graphula-Lookup Delivery Ledger
@@ -102,3 +110,4 @@ phases:
 | `M7` | Rare-bucket fast path, live incremental policy updates, and box-through-cliff uncertainty | `done` | `hack/acceptance/m7.sh` |
 | `M8` | Feature-row batch-eval, stdin input, and 2D named-axis JSONL parsing | `done` | `hack/acceptance/m8.sh` |
 | `M9` | Upgraded WASM showcase and conformal LLM escalation demo | `done` | `hack/acceptance/m9.sh` |
+| `M10` | Zero-dep convex-query, conformal calibrate, tiers, and extract | `done` | `hack/acceptance/m10.sh` |
