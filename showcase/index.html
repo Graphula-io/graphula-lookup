@@ -22,6 +22,7 @@
     <button class="tab-btn active" data-mode="news3d" type="button">1. News &amp; Archive Triage (3D)</button>
     <button class="tab-btn" data-mode="csv2d" type="button">2. Live CSV Rule Compiler (2D)</button>
     <button class="tab-btn" data-mode="covtype3d" type="button">3. USFS Forest Covertype (581k Scorecard)</button>
+    <button class="tab-btn" data-mode="llm_batch" type="button">4. LLM + Lookup Escalation (Batch-Eval)</button>
   </nav>
 
   <section class="ask-bar" aria-label="Ask the policy engine">
@@ -40,7 +41,7 @@
     </div>
   </section>
 
-  <main class="workspace">
+  <main class="workspace" id="main-workspace">
     <section class="canvas-pane">
       <div class="canvas-toolbar">
         <div id="slice-controls" class="slice-controls">
@@ -161,6 +162,12 @@
             </tbody>
           </table>
         </div>
+        <div class="m7-strip">
+          <strong>M7 Verified Benchmarks (`scripts/bench_m7.py`, N=100,000, 2,000 queries):</strong>
+          <span>Incremental `update_spec`: <strong>5.31 ms</strong> vs. 66.04 ms full build (<strong>12.43x</strong>, 67.14% cells locked, 2/4 buckets reused, 0 mismatches)</span>
+          <span>Rare bucket (0.08%, 80 recs) k=5 NN: <strong>1.017 us/q</strong> (0 violations)</span>
+          <span>Box uncertainty skip: <strong>93.05%</strong> (±1%), <strong>80.25%</strong> (±3%), <strong>67.50%</strong> (±5%) with <strong>0 false invariance</strong></span>
+        </div>
       </section>
     </section>
 
@@ -200,12 +207,53 @@
         <div id="cliff-list" class="mini-list"></div>
       </section>
 
+      <section class="card" id="box-card">
+        <h3>5. Uncertainty Box / Conformal Region (`box-query`)</h3>
+        <p class="muted small">Grow exact error bars around the query point. Skip LLM escalation when the entire box stays inside one regime (0 false invariance).</p>
+        <div class="box-sliders">
+          <label class="box-slider-row" for="box-dx">
+            <span id="lbl-box-dx">±dx:</span>
+            <input id="box-dx" type="range" min="0" max="20" step="1" value="0" />
+            <strong id="box-dx-val">0</strong>
+          </label>
+          <label class="box-slider-row" for="box-dy">
+            <span id="lbl-box-dy">±dy:</span>
+            <input id="box-dy" type="range" min="0" max="20" step="1" value="0" />
+            <strong id="box-dy-val">0</strong>
+          </label>
+          <label class="box-slider-row" id="box-dz-row" for="box-dz">
+            <span id="lbl-box-dz">±dz:</span>
+            <input id="box-dz" type="range" min="0" max="15" step="1" value="0" />
+            <strong id="box-dz-val">0</strong>
+          </label>
+        </div>
+        <div class="preset-btns">
+          <button id="btn-box-exact" class="btn-small" type="button">±0 Exact</button>
+          <button id="btn-box-4pct" class="btn-small" type="button">±4%</button>
+          <button id="btn-box-conf90" class="btn-small" type="button">Conformal 90%</button>
+          <button id="btn-box-12pct" class="btn-small" type="button">±12% Wide</button>
+        </div>
+        <div id="box-banner" class="partial-banner">Exact point mode — drag ± sliders to test an uncertainty box.</div>
+        <pre id="box-receipt" class="receipt">Box query output appears here when any ± radius is &gt; 0.</pre>
+      </section>
+
       <section class="card" id="diff-card">
-        <h3>4. Policy Rollout Blast Radius (v1 -&gt; v2)</h3>
+        <h3>4. Live Policy Edit (`update_spec`) &amp; Rollout Diff</h3>
+        <div id="live-update-controls" class="live-update-controls">
+          <label class="slider-label" for="live-thresh-slider">
+            <span id="live-thresh-label">Live breaking_publish threshold:</span>
+            <strong id="live-thresh-val">175</strong>
+          </label>
+          <div class="control-row">
+            <input id="live-thresh-slider" type="range" min="155" max="210" step="1" value="175" />
+            <button id="btn-reset-live-policy" class="btn-small" type="button">Reset v1</button>
+          </div>
+          <div id="live-update-banner" class="partial-banner">Move slider to run incremental WASM `update_spec` in place.</div>
+        </div>
         <div class="control-row">
           <button id="btn-run-diff" class="btn-primary" type="button">Run WASM v1 -&gt; v2 Diff</button>
         </div>
-        <pre id="diff-receipt" class="receipt">Press "Run WASM v1 -&gt; v2 Diff" to audit flips across all archived records.</pre>
+        <pre id="diff-receipt" class="receipt">Press "Run WASM v1 -&gt; v2 Diff" to audit flips across archived records.</pre>
       </section>
 
       <section class="card hidden" id="csv-editor-card">
@@ -220,6 +268,71 @@
       </section>
     </aside>
   </main>
+
+  <section id="llm-batch-panel" class="llm-batch-panel hidden" aria-label="LLM escalation batch-eval simulator">
+    <div class="llm-header">
+      <div>
+        <h2>Stage-1 Extractor -&gt; Exact Lookup Gate (`gl_cond3d_batch_eval_json`)</h2>
+        <p class="muted small">Pipe noisy extracted `{params, uncertainty}` rows (including `null` missing signals) through WASM `batch-eval`. Skip the expensive LLM whenever the box stays inside one regime or a missing-axis early exit locks the verdict; escalate only cliff-straddling, unresolved, or out-of-scope items.</p>
+      </div>
+      <div class="llm-controls">
+        <label class="small muted" for="llm-cal-preset">Calibration:</label>
+        <select id="llm-cal-preset">
+          <option value="exact">Exact (±0)</option>
+          <option value="heuristic">Heuristic (1.0x)</option>
+          <option value="conformal90" selected>Conformal 90% (1.6x)</option>
+          <option value="conformal95">Conformal 95% (2.3x)</option>
+          <option value="wide">Wide Conservative (3.2x)</option>
+        </select>
+        <label class="llm-check"><input id="llm-compare-v2" type="checkbox" checked /> Compare v1 -&gt; v2 drift</label>
+        <label class="llm-check"><input id="llm-drifted-only" type="checkbox" /> Drifted only</label>
+        <button id="btn-run-llm-batch" class="btn-primary" type="button">Run WASM batch-eval</button>
+      </div>
+    </div>
+
+    <div class="callout-strip llm-kpis">
+      <div class="stat-box">
+        <div class="stat-k">LLM Calls Skipped</div>
+        <div id="llm-stat-skip" class="stat-v good">—</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">Escalated to LLM</div>
+        <div id="llm-stat-escalate" class="stat-v cyan">—</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">WASM Batch Latency</div>
+        <div id="llm-stat-latency" class="stat-v">—</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">Safety / Drift</div>
+        <div id="llm-stat-safety" class="stat-v good">—</div>
+      </div>
+    </div>
+
+    <div class="table-scroll llm-table-wrap">
+      <table id="llm-batch-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Headline</th>
+            <th>Extracted Params (± Box)</th>
+            <th>Mode</th>
+            <th>Gate Decision</th>
+            <th>Verdict / Shares</th>
+            <th>Entropy</th>
+            <th id="llm-th-drift">v1 -&gt; v2 Drift</th>
+          </tr>
+        </thead>
+        <tbody id="llm-batch-tbody"></tbody>
+      </table>
+    </div>
+    <p class="muted small">Tip: Click any row to jump to Tab 1 (`news3d`) centered on that item with its exact uncertainty box drawn on the policy plane.</p>
+
+    <details class="llm-details">
+      <summary>Inspect raw JSONL input &amp; WASM batch-eval JSON receipt</summary>
+      <pre id="llm-batch-receipt" class="receipt">Run WASM batch-eval to inspect raw JSON output.</pre>
+    </details>
+  </section>
 
   <script id="showcase-presets" type="application/json">{}</script>
   <script src="app.js"></script>

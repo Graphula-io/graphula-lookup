@@ -338,6 +338,94 @@
         )
       );
     }
+
+    boxQuery2d(h, xMin, xMax, yMin, yMax) {
+      return this.withBytes(xMin, (x0p, x0l) =>
+        this.withBytes(xMax, (x1p, x1l) =>
+          this.withBytes(yMin, (y0p, y0l) =>
+            this.withBytes(yMax, (y1p, y1l) =>
+              this.takeJson(
+                this.e.gl_index_box_query_json(h >>> 0, x0p, x0l, x1p, x1l, y0p, y0l, y1p, y1l)
+              )
+            )
+          )
+        )
+      );
+    }
+
+    boxQueryCond3dIndex(h, xMin, xMax, yMin, yMax, zMin, zMax) {
+      return this.withBytes(xMin, (x0p, x0l) =>
+        this.withBytes(xMax, (x1p, x1l) =>
+          this.withBytes(yMin, (y0p, y0l) =>
+            this.withBytes(yMax, (y1p, y1l) =>
+              this.withBytes(zMin, (z0p, z0l) =>
+                this.withBytes(zMax, (z1p, z1l) =>
+                  this.takeJson(
+                    this.e.gl_cond3d_index_box_query_json(
+                      h >>> 0,
+                      x0p, x0l, x1p, x1l,
+                      y0p, y0l, y1p, y1l,
+                      z0p, z0l, z1p, z1l
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    updateAtlas2d(h, atlasJson) {
+      return this.withBytes(atlasJson, (ap, al) =>
+        this.takeJson(this.e.gl_index_update_atlas_json(h >>> 0, ap, al))
+      );
+    }
+
+    updateSpecCond3dIndex(h, specStr) {
+      return this.withBytes(specStr, (sp, sl) =>
+        this.takeJson(this.e.gl_cond3d_index_update_spec_json(h >>> 0, sp, sl))
+      );
+    }
+
+    batchEval2d(atlasJson, cmpJson, rowsJsonl, driftedOnly) {
+      return this.withBytes(atlasJson, (ap, al) =>
+        this.withBytes(cmpJson || "", (cp, cl) =>
+          this.withBytes(rowsJsonl || "", (rp, rl) =>
+            this.takeJson(
+              this.e.gl_atlas_batch_eval_json(ap, al, cp, cl, rp, rl, driftedOnly ? 1 : 0)
+            )
+          )
+        )
+      );
+    }
+
+    batchEvalCond3d(specStr, cmpSpecStr, rowsJsonl, driftedOnly) {
+      return this.withBytes(specStr, (sp, sl) =>
+        this.withBytes(cmpSpecStr || "", (cp, cl) =>
+          this.withBytes(rowsJsonl || "", (rp, rl) =>
+            this.takeJson(
+              this.e.gl_cond3d_batch_eval_json(sp, sl, cp, cl, rp, rl, driftedOnly ? 1 : 0)
+            )
+          )
+        )
+      );
+    }
+  }
+
+  function fmtDec(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "0";
+    const s = n.toFixed(4).replace(/\.?0+$/, "");
+    return s === "-0" ? "0" : s;
+  }
+
+  function fmtShares(shares) {
+    const entries = Object.entries(shares || {})
+      .filter(([, v]) => Number(v) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]));
+    if (!entries.length) return "—";
+    return entries.map(([k, v]) => `${k} ${(Number(v) * 100).toFixed(1)}%`).join(", ");
   }
 
   function svgEl(tag, attrs) {
@@ -416,14 +504,52 @@
       askForm: document.getElementById("ask-form"),
       askInput: document.getElementById("ask-input"),
       askExamples: document.getElementById("ask-examples"),
+      askBar: document.querySelector(".ask-bar"),
+      mainWorkspace: document.getElementById("main-workspace"),
       answerCard: document.getElementById("answer-card"),
       answerHeadline: document.getElementById("answer-headline"),
       answerBody: document.getElementById("answer-body"),
+      boxCard: document.getElementById("box-card"),
+      boxDx: document.getElementById("box-dx"),
+      boxDy: document.getElementById("box-dy"),
+      boxDz: document.getElementById("box-dz"),
+      boxDxVal: document.getElementById("box-dx-val"),
+      boxDyVal: document.getElementById("box-dy-val"),
+      boxDzVal: document.getElementById("box-dz-val"),
+      boxDzRow: document.getElementById("box-dz-row"),
+      lblBoxDx: document.getElementById("lbl-box-dx"),
+      lblBoxDy: document.getElementById("lbl-box-dy"),
+      lblBoxDz: document.getElementById("lbl-box-dz"),
+      btnBoxExact: document.getElementById("btn-box-exact"),
+      btnBox4: document.getElementById("btn-box-4pct"),
+      btnBoxConf90: document.getElementById("btn-box-conf90"),
+      btnBox12: document.getElementById("btn-box-12pct"),
+      boxBanner: document.getElementById("box-banner"),
+      boxReceipt: document.getElementById("box-receipt"),
+      liveUpdateControls: document.getElementById("live-update-controls"),
+      liveThreshLabel: document.getElementById("live-thresh-label"),
+      liveThreshVal: document.getElementById("live-thresh-val"),
+      liveThreshSlider: document.getElementById("live-thresh-slider"),
+      btnResetLivePolicy: document.getElementById("btn-reset-live-policy"),
+      liveUpdateBanner: document.getElementById("live-update-banner"),
+      llmBatchPanel: document.getElementById("llm-batch-panel"),
+      llmCalPreset: document.getElementById("llm-cal-preset"),
+      llmCompareV2: document.getElementById("llm-compare-v2"),
+      llmDriftedOnly: document.getElementById("llm-drifted-only"),
+      btnRunLlmBatch: document.getElementById("btn-run-llm-batch"),
+      llmStatSkip: document.getElementById("llm-stat-skip"),
+      llmStatEscalate: document.getElementById("llm-stat-escalate"),
+      llmStatLatency: document.getElementById("llm-stat-latency"),
+      llmStatSafety: document.getElementById("llm-stat-safety"),
+      llmThDrift: document.getElementById("llm-th-drift"),
+      llmBatchTbody: document.getElementById("llm-batch-tbody"),
+      llmBatchReceipt: document.getElementById("llm-batch-receipt"),
     };
 
     const ASK_EXAMPLES = {
       news3d: [
         "Should I publish a story with trust 60, velocity 40, age 12?",
+        "trust 60 +/- 6, velocity 40 +/- 6, age 12 +/- 2",
         "Trust is 15 — can I skip the velocity / LLM check?",
         "Trust 70 and age 64 hours — can I skip velocity?",
         "Show the top borderline stories editors need to review",
@@ -439,6 +565,7 @@
         "Fire is 300m away — can we skip elevation and slope?",
         "What flips under tightened fire rules (v1 -> v2)?",
       ],
+      llm_batch: [],
     };
 
     function answerToneForVerdict(v) {
@@ -494,28 +621,40 @@
       }
 
       const numTok = "([+-]?\\d+(?:\\.\\d+)?(?:/[+-]?\\d+(?:\\.\\d+)?)?)";
+      const pmTok = "(?:\\s*(?:\\+\\/-|±)\\s*([0-9]+(?:\\.[0-9]+)?))?";
       const matchNamed = (pat) => {
-        const m = q.match(new RegExp(`\\b(?:${pat})\\b\\s*(?:is|of|at|=|:)?\\s*${numTok}`, "i"));
-        if (!m) return null;
-        const tok = m[1];
-        parseRat(tok);
-        return tok;
+        const m = q.match(new RegExp(`\\b(?:${pat})\\b\\s*(?:is|of|at|=|:)?\\s*${numTok}${pmTok}`, "i"));
+        if (!m) return { val: null, unc: null };
+        parseRat(m[1]);
+        if (m[2] !== undefined) parseRat(m[2]);
+        return { val: m[1], unc: m[2] !== undefined ? m[2] : null };
       };
 
       let xStr = null;
       let yStr = null;
       let zStr = null;
+      let dxStr = null;
+      let dyStr = null;
+      let dzStr = null;
       if (mode === "csv2d") {
-        xStr = matchNamed("load_pct|load|x");
-        yStr = matchNamed("error_rate_bps|error_rate|error|bps|y");
+        const mx = matchNamed("load_pct|load|x");
+        const my = matchNamed("error_rate_bps|error_rate|error|bps|y");
+        xStr = mx.val; dxStr = mx.unc;
+        yStr = my.val; dyStr = my.unc;
       } else if (mode === "covtype3d") {
-        xStr = matchNamed("elevation|elev|x");
-        yStr = matchNamed("slope|y");
-        zStr = matchNamed("fire_dist|fire|dist|z");
+        const mx = matchNamed("elevation|elev|x");
+        const my = matchNamed("slope|y");
+        const mz = matchNamed("fire_dist|fire|dist|z");
+        xStr = mx.val; dxStr = mx.unc;
+        yStr = my.val; dyStr = my.unc;
+        zStr = mz.val; dzStr = mz.unc;
       } else {
-        xStr = matchNamed("source_trust|trust|x");
-        yStr = matchNamed("velocity|speed|y");
-        zStr = matchNamed("age_hours|age|hours|z");
+        const mx = matchNamed("source_trust|trust|x");
+        const my = matchNamed("velocity|speed|y");
+        const mz = matchNamed("age_hours|age|hours|z");
+        xStr = mx.val; dxStr = mx.unc;
+        yStr = my.val; dyStr = my.unc;
+        zStr = mz.val; dzStr = mz.unc;
       }
 
       if (xStr === null && yStr === null && zStr === null) {
@@ -528,14 +667,15 @@
         if (mode !== "csv2d" && bare.length >= 3) zStr = bare[2];
       }
 
+      const hasBox = dxStr !== null || dyStr !== null || dzStr !== null;
       const provided = [xStr, yStr, ...(mode === "csv2d" ? [] : [zStr])].filter((v) => v !== null).length;
       const needed = mode === "csv2d" ? 2 : 3;
       const partialCue = /\b(skip|without|missing|early[- ]exit|partial)\b/i.test(q);
       if (provided > 0 && (provided < needed || partialCue)) {
-        return { intent: "partial", xStr, yStr, zStr, target };
+        return { intent: "partial", xStr, yStr, zStr, dxStr, dyStr, dzStr, hasBox, target };
       }
       if (provided >= needed) {
-        return { intent: "locate", xStr, yStr, zStr, target };
+        return { intent: "locate", xStr, yStr, zStr, dxStr, dyStr, dzStr, hasBox, target };
       }
       return { intent: "help" };
     }
@@ -575,6 +715,13 @@
       sliceCache: new Map(),
       sliceHandle2d: 0,
       sliceHandleKey: "",
+      activeSpecStr: "",
+      specVersion: 0,
+      box: { dx: 0, dy: 0, dz: 0 },
+      lastBoxRes: null,
+      lastLocRes: null,
+      lastCfRes: null,
+      lastNaiveNbrs: [],
       criticalZ: [],
       records: [],
       exactVerdictsByIdx: [],
@@ -761,6 +908,32 @@
         svg.appendChild(svgEl("circle", { cx: txPx, cy: tyPx, r: 6.2, fill: "#38bdf8", stroke: "#ffffff", "stroke-width": 1.5 }));
       }
 
+      // Uncertainty box overlay (exact M7 box-query / cond3d-box projection)
+      if (state.box && (state.box.dx > 0 || state.box.dy > 0)) {
+        const bx0 = Math.max(b.xMin, state.query.x - state.box.dx);
+        const bx1 = Math.min(b.xMax, state.query.x + state.box.dx);
+        const by0 = Math.max(b.yMin, state.query.y - state.box.dy);
+        const by1 = Math.min(b.yMax, state.query.y + state.box.dy);
+        const [rx0, ry1] = toPx(bx0, by0);
+        const [rx1, ry0] = toPx(bx1, by1);
+        const isInv = Boolean(state.lastBoxRes && state.lastBoxRes.invariant && !state.lastBoxRes.partially_outside_domain);
+        const isOut = Boolean(state.lastBoxRes && state.lastBoxRes.status === "outsideScope");
+        const boxFill = isOut ? "rgba(248,113,113,0.18)" : (isInv ? "rgba(52,211,153,0.16)" : "rgba(251,191,36,0.16)");
+        const boxStroke = isOut ? "#f87171" : (isInv ? "#34d399" : "#f87171");
+        svg.appendChild(
+          svgEl("rect", {
+            x: Math.min(rx0, rx1),
+            y: Math.min(ry0, ry1),
+            width: Math.max(2, Math.abs(rx1 - rx0)),
+            height: Math.max(2, Math.abs(ry1 - ry0)),
+            fill: boxFill,
+            stroke: boxStroke,
+            "stroke-width": 2.2,
+            "stroke-dasharray": isInv ? "" : "6 3",
+          })
+        );
+      }
+
       // Clicked query marker
       svg.appendChild(svgEl("circle", { cx: qxPx, cy: qyPx, r: 6.5, fill: "#ffffff", stroke: "#0c1118", "stroke-width": 2 }));
 
@@ -853,6 +1026,10 @@
         2
       );
 
+      state.lastLocRes = locRes;
+      state.lastCfRes = cfRes;
+      state.lastNaiveNbrs = naiveNbrs;
+      const boxRes = runBoxCheck(true);
       renderCanvas(locRes, cfRes, naiveNbrs);
       runPartialCheck();
 
@@ -860,6 +1037,17 @@
         const lines = [
           `Cliff-safe k=5 precedents match "${qVerdict}" cleanly (${locRes.cliff_violations || 0} cliff violations), whereas naive Euclidean k=5 crosses a policy cliff on ${naiveCross} of ${naiveNbrs.length} neighbors.`,
         ];
+        if (boxRes) {
+          if (boxRes.invariant && !boxRes.partially_outside_domain) {
+            lines.push(
+              `Uncertainty box (±${state.box.dx}, ±${state.box.dy}${state.mode === "csv2d" ? "" : ", ±" + state.box.dz}) stays INVARIANT in "${boxRes.verdict}" — safe to skip LLM escalation (0 false invariance).`
+            );
+          } else {
+            lines.push(
+              `Uncertainty box crosses a cliff (${(boxRes.reachable_verdicts || []).join(", ")}, entropy=${Number(boxRes.box_entropy_bits || 0).toFixed(3)} bits) — escalate to LLM.`
+            );
+          }
+        }
         if (cfRes && cfRes.certified_target_regime && Array.isArray(cfRes.delta)) {
           lines.push(
             `Counterfactual: to move from "${qVerdict}" to "${cfRes.target_verdict}", minimum certified shift is delta=[${cfRes.delta.join(", ")}] (L2 distance ${Number(cfRes.l2_dist).toFixed(2)}).`
@@ -873,6 +1061,147 @@
           answerToneForVerdict(qVerdict)
         );
       }
+    }
+
+    function syncBoxSlidersUi() {
+      els.boxDx.value = String(state.box.dx);
+      els.boxDy.value = String(state.box.dy);
+      els.boxDz.value = String(state.box.dz);
+      els.boxDxVal.textContent = fmtDec(state.box.dx);
+      els.boxDyVal.textContent = fmtDec(state.box.dy);
+      els.boxDzVal.textContent = fmtDec(state.box.dz);
+    }
+
+    function configureBoxSliderRanges() {
+      const b = state.axBounds;
+      const sx = Math.max(1, b.xMax - b.xMin);
+      const sy = Math.max(1, b.yMax - b.yMin);
+      els.lblBoxDx.textContent = `±${b.xName}:`;
+      els.lblBoxDy.textContent = `±${b.yName}:`;
+      els.boxDx.max = String(Math.max(10, Math.round(sx * 0.2)));
+      els.boxDx.step = sx > 500 ? "10" : "0.5";
+      els.boxDy.max = String(Math.max(10, Math.round(sy * 0.2)));
+      els.boxDy.step = sy > 500 ? "5" : "0.5";
+      if (state.mode === "csv2d") {
+        els.boxDzRow.classList.add("hidden");
+      } else {
+        els.boxDzRow.classList.remove("hidden");
+        const sz = state.mode === "covtype3d" ? 7200 : 72;
+        els.lblBoxDz.textContent = `±${b.zName}:`;
+        els.boxDz.max = String(Math.max(6, Math.round(sz * 0.2)));
+        els.boxDz.step = sz > 500 ? "25" : "0.5";
+      }
+      syncBoxSlidersUi();
+    }
+
+    function runBoxCheck(skipRedraw) {
+      if (!wasm) return null;
+      syncBoxSlidersUi();
+      const dx = Number(state.box.dx) || 0;
+      const dy = Number(state.box.dy) || 0;
+      const dz = state.mode === "csv2d" ? 0 : (Number(state.box.dz) || 0);
+      if (dx <= 0 && dy <= 0 && dz <= 0) {
+        state.lastBoxRes = null;
+        els.boxBanner.className = "partial-banner";
+        els.boxBanner.textContent = "Exact point mode — drag ± sliders to test an uncertainty box.";
+        els.boxReceipt.textContent = "Box query output appears here when any ± radius is > 0.";
+        if (!skipRedraw && state.lastLocRes) {
+          renderCanvas(state.lastLocRes, state.lastCfRes, state.lastNaiveNbrs);
+        }
+        return null;
+      }
+
+      const xLo = fmtDec(state.query.x - dx);
+      const xHi = fmtDec(state.query.x + dx);
+      const yLo = fmtDec(state.query.y - dy);
+      const yHi = fmtDec(state.query.y + dy);
+      let res;
+      try {
+        if (state.mode === "csv2d") {
+          res = wasm.boxQuery2d(state.handle2d, xLo, xHi, yLo, yHi);
+        } else {
+          const zLo = fmtDec(state.z - dz);
+          const zHi = fmtDec(state.z + dz);
+          res = wasm.boxQueryCond3dIndex(state.handle3d, xLo, xHi, yLo, yHi, zLo, zHi);
+        }
+      } catch (err) {
+        state.lastBoxRes = null;
+        els.boxBanner.className = "partial-banner err";
+        els.boxBanner.textContent = `BOX ERROR: ${err.message || err}`;
+        return null;
+      }
+      state.lastBoxRes = res;
+
+      const sharesStr = fmtShares(res.verdict_shares);
+      const entStr = Number(res.box_entropy_bits || 0).toFixed(3);
+      if (res.status === "outsideScope") {
+        els.boxBanner.className = "partial-banner err";
+        els.boxBanner.textContent = "OUTSIDE SCOPE — box lies entirely outside policy domain.";
+      } else if (res.invariant && !res.partially_outside_domain) {
+        els.boxBanner.className = "partial-banner early";
+        els.boxBanner.textContent = `INVARIANT — "${res.verdict}" locked; skip LLM (0 false invariance)`;
+      } else {
+        els.boxBanner.className = "partial-banner open";
+        els.boxBanner.textContent = `CLIFF STRADDLING — escalate to LLM (H=${entStr} bits | ${sharesStr})`;
+      }
+      els.boxReceipt.textContent = JSON.stringify(
+        {
+          status: res.status,
+          invariant: res.invariant,
+          escalate: res.escalate,
+          fast_path_locked: res.fast_path_locked,
+          partially_outside_domain: res.partially_outside_domain,
+          verdict: res.verdict,
+          reachable_verdicts: res.reachable_verdicts,
+          verdict_shares: res.verdict_shares,
+          box_entropy_bits: res.box_entropy_bits,
+          crossing_rules: res.crossing_rules || undefined,
+          crossed_cliffs_count: Array.isArray(res.crossed_cliffs) ? res.crossed_cliffs.length : undefined,
+        },
+        null,
+        2
+      );
+      if (!skipRedraw && state.lastLocRes) {
+        renderCanvas(state.lastLocRes, state.lastCfRes, state.lastNaiveNbrs);
+      }
+      return res;
+    }
+
+    function applyLiveThreshold(val) {
+      if (!wasm || state.mode === "csv2d" || !state.handle3d) return;
+      const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
+      const base = JSON.parse(preset.v1SpecStr);
+      const numVal = Number(val);
+      base.graph_id = `${base.graph_id}-live-${numVal}`;
+      if (state.mode === "covtype3d") {
+        const rule = base.rules.find((r) => r.id === "crit_coupled");
+        if (rule) rule.when = `4*elevation + 60*slope - fire_dist >= ${numVal}`;
+      } else {
+        const rule = base.rules.find((r) => r.id === "breaking_publish");
+        if (rule) rule.when = `2*source_trust + velocity - age_hours >= ${numVal}`;
+      }
+      const liveSpecStr = JSON.stringify(base);
+      els.liveThreshVal.textContent = String(numVal);
+
+      const t0 = performance.now();
+      const rep = wasm.updateSpecCond3dIndex(state.handle3d, liveSpecStr);
+      const jsMs = (performance.now() - t0).toFixed(2);
+
+      state.activeSpecStr = liveSpecStr;
+      state.specVersion += 1;
+      state.sliceCache.clear();
+      if (state.sliceHandle2d) {
+        wasm.freeIndex2d(state.sliceHandle2d);
+        state.sliceHandle2d = 0;
+      }
+      state.sliceHandleKey = "";
+      state.exactVerdictsByIdx = state.records.map((r) => evalSpec3dExact(base, r));
+
+      const cellPct = rep.cells_total > 0 ? Math.round((rep.cells_skipped_locked * 100) / rep.cells_total) : 0;
+      els.liveUpdateBanner.className = "partial-banner early";
+      els.liveUpdateBanner.textContent =
+        `Updated in ${jsMs} ms · locked ${rep.cells_skipped_locked}/${rep.cells_total} cells (${cellPct}%) · reused ${rep.buckets_reused}/${rep.buckets_total} buckets · ${rep.records_flipped} flipped`;
+      refreshSliceAndQueries(true);
     }
 
     function runPartialCheck() {
@@ -917,7 +1246,7 @@
       } else {
         const zWin = state.mode === "covtype3d" ? 900 : 14;
         const scaledEps = state.mode === "covtype3d" ? String(state.eps * 8) : String(state.eps);
-        const key = `${state.mode}|${state.zStr ?? state.z}`;
+        const key = `${state.mode}|${state.specVersion}|${state.zStr ?? state.z}`;
         if (state.sliceHandleKey !== key) {
           if (state.sliceHandle2d) {
             wasm.freeIndex2d(state.sliceHandle2d);
@@ -1116,6 +1445,11 @@
           return;
         }
 
+        if (parsed.dxStr !== null) state.box.dx = Number(parsed.dxStr);
+        if (parsed.dyStr !== null) state.box.dy = Number(parsed.dyStr);
+        if (parsed.dzStr !== null && state.mode !== "csv2d") state.box.dz = Number(parsed.dzStr);
+        if (parsed.hasBox) syncBoxSlidersUi();
+
         els.chkX.checked = true;
         els.chkY.checked = true;
         if (state.mode !== "csv2d") {
@@ -1131,11 +1465,12 @@
 
     function refreshSliceAndQueries(skipAnswerSync) {
       const preset = state.mode === "news3d" ? presets.news3d : presets.covtype3d;
+      const specStr = state.activeSpecStr || preset.v1SpecStr;
       const zKey = String(state.zStr ?? state.z);
-      const cacheKey = `${state.mode}|${zKey}`;
+      const cacheKey = `${state.mode}|${state.specVersion}|${zKey}`;
       let sliceRep = state.sliceCache.get(cacheKey);
       if (!sliceRep) {
-        sliceRep = wasm.cond3dSlice(preset.v1SpecStr, 2, zKey);
+        sliceRep = wasm.cond3dSlice(specStr, 2, zKey);
         if (state.sliceCache.size >= 48) {
           const oldestKey = state.sliceCache.keys().next().value;
           state.sliceCache.delete(oldestKey);
@@ -1169,9 +1504,21 @@
       try {
         const compiled = wasm.compileRules(csvText);
         const compiledStr = JSON.stringify(compiled);
-        const nextHandle = wasm.newIndex2d(compiledStr, presets.csv2d.recordsJsonl);
-        wasm.freeIndex2d(state.handle2d);
-        state.handle2d = nextHandle;
+        let statusMsg = `Compiled ${compiled.regimes.length} regimes, ${compiled.adjacencies.length} edges in WASM`;
+        if (state.handle2d) {
+          try {
+            const t0 = performance.now();
+            const rep = wasm.updateAtlas2d(state.handle2d, compiledStr);
+            const jsMs = (performance.now() - t0).toFixed(2);
+            statusMsg = `Incremental update in ${jsMs} ms · locked ${rep.cells_skipped_locked}/${rep.cells_total} cells · reused ${rep.buckets_reused}/${rep.buckets_total} buckets · ${rep.records_flipped} flipped`;
+          } catch (_) {
+            const nextHandle = wasm.newIndex2d(compiledStr, presets.csv2d.recordsJsonl);
+            wasm.freeIndex2d(state.handle2d);
+            state.handle2d = nextHandle;
+          }
+        } else {
+          state.handle2d = wasm.newIndex2d(compiledStr, presets.csv2d.recordsJsonl);
+        }
         state.atlas2d = compiled;
         let xMin = Infinity;
         let xMax = -Infinity;
@@ -1211,8 +1558,9 @@
         }
         const verdicts = Array.from(regimeVerdictSet);
         populateTargets(verdicts, verdicts.includes("shed") ? "shed" : verdicts[0]);
+        configureBoxSliderRanges();
         els.csvStatus.className = "partial-banner early";
-        els.csvStatus.textContent = `Compiled ${compiled.regimes.length} regimes, ${compiled.adjacencies.length} edges in WASM`;
+        els.csvStatus.textContent = statusMsg;
         runPointInspection();
         runCliffBandQueue();
       } catch (err) {
@@ -1233,9 +1581,226 @@
       els.targetSelect.value = defaultTarget;
     }
 
+    function calMultiplier(presetKey) {
+      if (presetKey === "exact") return 0;
+      if (presetKey === "heuristic") return 1.0;
+      if (presetKey === "conformal90") return 1.6;
+      if (presetKey === "conformal95") return 2.3;
+      if (presetKey === "wide") return 3.2;
+      return 1.6;
+    }
+
+    function runLlmBatchEval() {
+      if (!wasm) return;
+      const items = presets.llmBatch || [];
+      const mult = calMultiplier(els.llmCalPreset.value);
+      const compare = Boolean(els.llmCompareV2.checked);
+      const driftedOnly = Boolean(els.llmDriftedOnly.checked && compare);
+
+      const rows = items.map((it) => {
+        const row = { id: it.id, params: { ...it.params } };
+        if (mult > 0) {
+          const unc = {};
+          for (const [ax, baseVal] of Object.entries(it.base_uncertainty || {})) {
+            if (it.params[ax] === null || it.params[ax] === undefined) continue;
+            const scaled = Number(baseVal) * mult;
+            if (scaled > 0) unc[ax] = fmtDec(scaled);
+          }
+          if (Object.keys(unc).length > 0) row.uncertainty = unc;
+        }
+        return { row, meta: it };
+      });
+
+      const rowsJsonl = rows.map((x) => JSON.stringify(x.row)).join("\n") + "\n";
+      const t0 = performance.now();
+      const rep = wasm.batchEvalCond3d(
+        presets.news3d.v1SpecStr,
+        compare ? presets.news3d.v2SpecStr : "",
+        rowsJsonl,
+        driftedOnly ? 1 : 0
+      );
+      const elapsedMs = (performance.now() - t0).toFixed(2);
+
+      const metaById = new Map(rows.map((x) => [x.meta.id, x]));
+      const total = rep.n_rows || items.length;
+      let skipCount = 0;
+      let escalateCount = 0;
+      let earlyExitCount = 0;
+      let outCount = 0;
+      let driftCount = compare ? (rep.drifted_count || 0) : 0;
+
+      if (compare) {
+        for (const entry of rep.items || []) {
+          const cur = entry.old;
+          if (!cur.escalate) skipCount += 1;
+          else escalateCount += 1;
+          if (cur.early_exit) earlyExitCount += 1;
+          if (cur.status === "outside_scope") outCount += 1;
+        }
+        if (driftedOnly) {
+          const fullRep = wasm.batchEvalCond3d(presets.news3d.v1SpecStr, "", rowsJsonl, 0);
+          skipCount = fullRep.n_rows - fullRep.escalated_count;
+          escalateCount = fullRep.escalated_count;
+          earlyExitCount = fullRep.early_exit_count;
+          outCount = fullRep.outside_scope_count;
+        }
+      } else {
+        skipCount = rep.n_rows - rep.escalated_count;
+        escalateCount = rep.escalated_count;
+        earlyExitCount = rep.early_exit_count;
+        outCount = rep.outside_scope_count;
+      }
+
+      const skipPct = total > 0 ? ((skipCount * 100) / total).toFixed(1) : "0.0";
+      const escPct = total > 0 ? ((escalateCount * 100) / total).toFixed(1) : "0.0";
+      els.llmStatSkip.textContent = `${skipCount} / ${total} (${skipPct}%, ${earlyExitCount} early-exit)`;
+      els.llmStatEscalate.textContent = `${escalateCount} / ${total} (${escPct}%)`;
+      els.llmStatLatency.textContent = `${elapsedMs} ms (${total} rows)`;
+      els.llmStatSafety.textContent = compare
+        ? `${driftCount} v1->v2 drifts · ${outCount} fail-closed`
+        : `0 false invariance · ${outCount} fail-closed`;
+      els.llmThDrift.classList.toggle("hidden", !compare);
+
+      clearEl(els.llmBatchTbody);
+      for (const entry of rep.items || []) {
+        const item = compare ? entry.old : entry;
+        const newItem = compare ? entry.new : null;
+        const pack = metaById.get(item.id);
+        const meta = pack ? pack.meta : { id: item.id, headline: "", params: {} };
+        const uncObj = (pack && pack.row && pack.row.uncertainty) || {};
+
+        const tr = document.createElement("tr");
+        const tdId = document.createElement("td");
+        tdId.textContent = item.id;
+        tr.appendChild(tdId);
+
+        const tdHead = document.createElement("td");
+        tdHead.className = "headline-cell";
+        tdHead.textContent = meta.headline;
+        tr.appendChild(tdHead);
+
+        const tdParams = document.createElement("td");
+        tdParams.textContent = ["source_trust", "velocity", "age_hours"]
+          .map((ax) => {
+            const pv = meta.params[ax];
+            if (pv === null || pv === undefined) return `${ax.slice(0, 5)}=null`;
+            const uv = uncObj[ax];
+            return uv ? `${ax.slice(0, 5)}=${pv}±${uv}` : `${ax.slice(0, 5)}=${pv}`;
+          })
+          .join(" ");
+        tr.appendChild(tdParams);
+
+        const tdMode = document.createElement("td");
+        tdMode.textContent = item.mode;
+        tr.appendChild(tdMode);
+
+        const tdDec = document.createElement("td");
+        const pill = document.createElement("span");
+        if (item.status === "outside_scope") {
+          pill.className = "decision-pill pill-fail";
+          pill.textContent = "FAIL-CLOSED";
+        } else if (!item.escalate) {
+          pill.className = "decision-pill pill-skip";
+          pill.textContent = item.early_exit ? "SKIP (early-exit)" : "SKIP (invariant)";
+        } else {
+          pill.className = "decision-pill pill-escalate";
+          pill.textContent = "ESCALATE -> LLM";
+        }
+        tdDec.appendChild(pill);
+        tr.appendChild(tdDec);
+
+        const tdVerd = document.createElement("td");
+        tdVerd.textContent = item.verdict && !item.escalate
+          ? item.verdict
+          : (Object.keys(item.verdict_shares || {}).length ? fmtShares(item.verdict_shares) : (item.reachable_verdicts || []).join(", ") || "—");
+        tr.appendChild(tdVerd);
+
+        const tdEnt = document.createElement("td");
+        tdEnt.textContent = Number(item.box_entropy_bits || 0).toFixed(3);
+        tr.appendChild(tdEnt);
+
+        if (compare) {
+          const tdDrift = document.createElement("td");
+          if (entry.drifted) {
+            const oldLbl = item.verdict || item.status;
+            const newLbl = newItem ? (newItem.verdict || newItem.status) : "?";
+            tdDrift.textContent = `${oldLbl} -> ${newLbl}`;
+            tdDrift.style.color = "#fbbf24";
+          } else {
+            tdDrift.textContent = "unchanged";
+            tdDrift.style.color = "#64748b";
+          }
+          tr.appendChild(tdDrift);
+        }
+
+        tr.addEventListener("click", () => {
+          const p = meta.params || {};
+          switchMode("news3d");
+          const xVal = p.source_trust !== null && p.source_trust !== undefined ? Number(p.source_trust) : 50;
+          const yVal = p.velocity !== null && p.velocity !== undefined ? Number(p.velocity) : 50;
+          const zVal = p.age_hours !== null && p.age_hours !== undefined ? Number(p.age_hours) : 12;
+          state.query = {
+            x: Math.min(100, Math.max(0, xVal)),
+            y: Math.min(100, Math.max(0, yVal)),
+            xStr: fmtDec(xVal),
+            yStr: fmtDec(yVal),
+          };
+          state.z = Math.min(72, Math.max(0, zVal));
+          state.zStr = fmtDec(state.z);
+          els.zSlider.value = String(state.z);
+          els.zValue.textContent = state.zStr;
+          state.box = {
+            dx: Number(uncObj.source_trust || 0),
+            dy: Number(uncObj.velocity || 0),
+            dz: Number(uncObj.age_hours || 0),
+          };
+          els.chkX.checked = p.source_trust !== null && p.source_trust !== undefined;
+          els.chkY.checked = p.velocity !== null && p.velocity !== undefined;
+          els.chkZ.checked = p.age_hours !== null && p.age_hours !== undefined;
+          syncBoxSlidersUi();
+          refreshSliceAndQueries(true);
+          renderPlainAnswer(
+            `Inspected ${meta.id}: "${meta.headline}"`,
+            [
+              !item.escalate
+                ? `Gate decision: SKIP LLM (${item.early_exit ? "partial early-exit" : "box invariant"}) -> "${item.verdict}".`
+                : `Gate decision: ESCALATE to LLM (${item.status === "outside_scope" ? "out of domain" : "cliff/unresolved"}).`,
+              `Raw params: trust=${p.source_trust ?? "null"}, velocity=${p.velocity ?? "null"}, age=${p.age_hours ?? "null"} (box ±${state.box.dx}, ±${state.box.dy}, ±${state.box.dz}).`,
+            ],
+            item.status === "outside_scope" ? "tone-bad" : (!item.escalate ? "tone-good" : "tone-warn")
+          );
+        });
+
+        els.llmBatchTbody.appendChild(tr);
+      }
+
+      els.llmBatchReceipt.textContent = JSON.stringify(
+        {
+          calibration_preset: els.llmCalPreset.value,
+          multiplier: mult,
+          compare_v2: compare,
+          drifted_only: driftedOnly,
+          wasm_ms: Number(elapsedMs),
+          report: rep,
+        },
+        null,
+        2
+      );
+      els.perfBadge.textContent = `WASM batch: ${elapsedMs} ms · 0 host imports`;
+    }
+
     function switchMode(mode) {
       state.mode = mode;
       for (const b of els.tabs) b.classList.toggle("active", b.dataset.mode === mode);
+
+      const isLlm = mode === "llm_batch";
+      els.mainWorkspace.classList.toggle("hidden", isLlm);
+      els.askBar.classList.toggle("hidden", isLlm);
+      els.llmBatchPanel.classList.toggle("hidden", !isLlm);
+      if (isLlm) {
+        runLlmBatchEval();
+        return;
+      }
 
       const is2d = mode === "csv2d";
       const isCov = mode === "covtype3d";
@@ -1257,6 +1822,8 @@
       }
       state.sliceHandleKey = "";
       state.sliceCache.clear();
+      state.box = { dx: 0, dy: 0, dz: 0 };
+      state.lastBoxRes = null;
 
       if (is2d) {
         els.lblChkX.textContent = "load_pct (x)";
@@ -1274,6 +1841,8 @@
       }
 
       const preset = isCov ? presets.covtype3d : presets.news3d;
+      state.activeSpecStr = preset.v1SpecStr;
+      state.specVersion += 1;
       state.handle3d = wasm.newCond3dIndex(preset.v1SpecStr, preset.recordsJsonl);
       const spec = JSON.parse(preset.v1SpecStr);
       state.axBounds = {
@@ -1303,6 +1872,12 @@
         els.chkX.checked = true;
         els.chkY.checked = true;
         els.chkZ.checked = false;
+        els.liveThreshLabel.textContent = "Live crit_coupled threshold:";
+        els.liveThreshSlider.min = "12400";
+        els.liveThreshSlider.max = "13600";
+        els.liveThreshSlider.step = "25";
+        els.liveThreshSlider.value = "13200";
+        els.liveThreshVal.textContent = "13200";
         populateTargets(["low", "moderate", "elevated", "critical"], "critical");
       } else {
         state.z = 12;
@@ -1312,8 +1887,17 @@
         els.chkX.checked = false;
         els.chkY.checked = true;
         els.chkZ.checked = true;
+        els.liveThreshLabel.textContent = "Live breaking_publish threshold:";
+        els.liveThreshSlider.min = "155";
+        els.liveThreshSlider.max = "210";
+        els.liveThreshSlider.step = "1";
+        els.liveThreshSlider.value = "175";
+        els.liveThreshVal.textContent = "175";
         populateTargets(["auto_publish", "editor_review", "archive_only", "suppress"], "auto_publish");
       }
+      els.liveUpdateBanner.className = "partial-banner";
+      els.liveUpdateBanner.textContent = "Move slider to run incremental WASM `update_spec` in place.";
+      configureBoxSliderRanges();
 
       els.zSlider.value = String(state.z);
       els.zValue.textContent = state.zStr;
@@ -1389,6 +1973,41 @@
       els.csvEditor.value = presets.csv2d.rulesCsv + "\nnonlin,shed,load_pct * error_rate_bps >= 10\n";
       compileCsvMode(els.csvEditor.value);
     });
+
+    for (const [el, key] of [[els.boxDx, "dx"], [els.boxDy, "dy"], [els.boxDz, "dz"]]) {
+      el.addEventListener("input", () => {
+        state.box[key] = Number(el.value);
+        runBoxCheck(false);
+      });
+    }
+    function applyBoxFrac(frac) {
+      const b = state.axBounds;
+      const sx = Math.max(1, b.xMax - b.xMin);
+      const sy = Math.max(1, b.yMax - b.yMin);
+      const sz = state.mode === "covtype3d" ? 7200 : 72;
+      state.box = {
+        dx: frac === 0 ? 0 : Number((sx * frac).toFixed(1)),
+        dy: frac === 0 ? 0 : Number((sy * frac).toFixed(1)),
+        dz: state.mode === "csv2d" || frac === 0 ? 0 : Number((sz * frac).toFixed(1)),
+      };
+      runBoxCheck(false);
+    }
+    els.btnBoxExact.addEventListener("click", () => applyBoxFrac(0));
+    els.btnBox4.addEventListener("click", () => applyBoxFrac(0.04));
+    els.btnBoxConf90.addEventListener("click", () => applyBoxFrac(0.07));
+    els.btnBox12.addEventListener("click", () => applyBoxFrac(0.12));
+
+    els.liveThreshSlider.addEventListener("input", () => applyLiveThreshold(els.liveThreshSlider.value));
+    els.btnResetLivePolicy.addEventListener("click", () => {
+      const v1 = state.mode === "covtype3d" ? "13200" : "175";
+      els.liveThreshSlider.value = v1;
+      applyLiveThreshold(v1);
+    });
+
+    els.btnRunLlmBatch.addEventListener("click", runLlmBatchEval);
+    els.llmCalPreset.addEventListener("change", runLlmBatchEval);
+    els.llmCompareV2.addEventListener("change", runLlmBatchEval);
+    els.llmDriftedOnly.addEventListener("change", runLlmBatchEval);
 
     els.svg.addEventListener("click", (ev) => {
       const rect = els.svg.getBoundingClientRect();

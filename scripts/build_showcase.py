@@ -72,6 +72,107 @@ def _covtype_default_specs_and_records(sample_path: Path | None) -> Dict[str, st
     }
 
 
+def _llm_batch_preset() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": "wire_01",
+            "headline": "Grid operator publishes audited Q4 capacity filing",
+            "params": {"source_trust": "88", "velocity": "72", "age_hours": "6"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_02",
+            "headline": "Port authority updates berth outage schedule notice",
+            "params": {"source_trust": "82", "velocity": "64", "age_hours": "8"},
+            "base_uncertainty": {"source_trust": "4", "velocity": "4", "age_hours": "1"},
+        },
+        {
+            "id": "wire_03",
+            "headline": "Regional transit bulletin notes signal delay spike",
+            "params": {"source_trust": "62", "velocity": "58", "age_hours": "6"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_04",
+            "headline": "Anonymous rumor thread with unverified leak claim",
+            "params": {"source_trust": "14", "velocity": None, "age_hours": None},
+            "base_uncertainty": {"source_trust": "2", "velocity": "0", "age_hours": "0"},
+        },
+        {
+            "id": "wire_05",
+            "headline": "Archived municipal water report posted last week",
+            "params": {"source_trust": "72", "velocity": None, "age_hours": "65"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "0", "age_hours": "2"},
+        },
+        {
+            "id": "wire_06",
+            "headline": "Wire snippet awaiting velocity telemetry readout",
+            "params": {"source_trust": "60", "velocity": None, "age_hours": "12"},
+            "base_uncertainty": {"source_trust": "2", "velocity": "0", "age_hours": "1"},
+        },
+        {
+            "id": "wire_07",
+            "headline": "Unattributed spam repost mimicking weather alert",
+            "params": {"source_trust": "10", "velocity": "15", "age_hours": "24"},
+            "base_uncertainty": {"source_trust": "2", "velocity": "3", "age_hours": "2"},
+        },
+        {
+            "id": "wire_08",
+            "headline": "Small blog alleges freight bridge inspection pause",
+            "params": {"source_trust": "22", "velocity": "45", "age_hours": "10"},
+            "base_uncertainty": {"source_trust": "4", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_09",
+            "headline": "Local desk tracks downtown fiber conduit repair",
+            "params": {"source_trust": "50", "velocity": "68", "age_hours": "12"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_10",
+            "headline": "Two-day-old supply bulletin gaining late pickup",
+            "params": {"source_trust": "76", "velocity": "55", "age_hours": "58"},
+            "base_uncertainty": {"source_trust": "2", "velocity": "3", "age_hours": "3"},
+        },
+        {
+            "id": "wire_11",
+            "headline": "Low-signal press note summarizing routine merger",
+            "params": {"source_trust": "45", "velocity": "10", "age_hours": "30"},
+            "base_uncertainty": {"source_trust": "4", "velocity": "4", "age_hours": "2"},
+        },
+        {
+            "id": "wire_12",
+            "headline": "Emergency hydrology office issues levee status brief",
+            "params": {"source_trust": "85", "velocity": "85", "age_hours": "4"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_13",
+            "headline": "Historical rail timetable correction catalog entry",
+            "params": {"source_trust": "35", "velocity": "28", "age_hours": "68"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "2"},
+        },
+        {
+            "id": "wire_14",
+            "headline": "Trade wire reports sudden chip fab maintenance",
+            "params": {"source_trust": "64", "velocity": "48", "age_hours": "2"},
+            "base_uncertainty": {"source_trust": "3", "velocity": "3", "age_hours": "1"},
+        },
+        {
+            "id": "wire_15",
+            "headline": "Mid-tier digest recaps regional airport gate shift",
+            "params": {"source_trust": "40", "velocity": "30", "age_hours": "40"},
+            "base_uncertainty": {"source_trust": "4", "velocity": "4", "age_hours": "2"},
+        },
+        {
+            "id": "wire_16",
+            "headline": "Malformed sensor packet with out-of-range trust",
+            "params": {"source_trust": "110", "velocity": "50", "age_hours": "10"},
+            "base_uncertainty": {"source_trust": "2", "velocity": "2", "age_hours": "1"},
+        },
+    ]
+
+
 def build_presets(covtype_sample: Path | None) -> Dict[str, Any]:
     return {
         "news3d": {
@@ -84,6 +185,7 @@ def build_presets(covtype_sample: Path | None) -> Dict[str, Any]:
             "recordsJsonl": (ROOT / "fixtures" / "sample-records.jsonl").read_text(encoding="utf-8"),
         },
         "covtype3d": _covtype_default_specs_and_records(covtype_sample),
+        "llmBatch": _llm_batch_preset(),
     }
 
 
