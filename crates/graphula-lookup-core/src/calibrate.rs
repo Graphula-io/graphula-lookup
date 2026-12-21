@@ -562,35 +562,25 @@ pub fn calibrate_2d(
     }
 
     let area2 = polygon_area2_br(&poly);
-    let template_area = area2.to_rat().map(|r| r.to_f64() * 0.5).unwrap_or(0.0);
+    let template_area = if area2.is_zero() {
+        0.0
+    } else if let Ok(r) = area2.to_rat() {
+        r.to_f64() * 0.5
+    } else {
+        let sign = if area2.num.neg { -1.0 } else { 1.0 };
+        let shift_n = area2.num.mag.limbs.len().saturating_sub(1);
+        let shift_d = area2.den.limbs.len().saturating_sub(1);
+        let top_n = area2.num.mag.limbs.get(shift_n).copied().unwrap_or(0) as f64;
+        let top_d = area2.den.limbs.get(shift_d).copied().unwrap_or(1).max(1) as f64;
+        let exp_diff = (shift_n as i32 - shift_d as i32) * 64;
+        sign * (top_n / top_d) * 2.0f64.powi(exp_diff) * 0.5
+    };
 
-    // Convert vertices to exact Rat; quantize strictly conservatively outward only if i128 overflows.
+    // Fail closed if any calibrated polygon vertex overflows i128 exact rational representation.
     let mut template_vertices: Vec<[Rat; 2]> = Vec::with_capacity(poly.len());
     for pt in &poly {
-        let rx = match pt[0].to_rat() {
-            Ok(v) => v,
-            Err(_) => {
-                let xf = pt[0]
-                    .div_br(&BigRat::from_i128(1))
-                    .ok()
-                    .and_then(|v| v.to_rat().ok())
-                    .map(|v| v.to_f64())
-                    .unwrap_or(0.0);
-                quantize_rat_round(xf, NORMAL_DEN)?
-            }
-        };
-        let ry = match pt[1].to_rat() {
-            Ok(v) => v,
-            Err(_) => {
-                let yf = pt[1]
-                    .div_br(&BigRat::from_i128(1))
-                    .ok()
-                    .and_then(|v| v.to_rat().ok())
-                    .map(|v| v.to_f64())
-                    .unwrap_or(0.0);
-                quantize_rat_round(yf, NORMAL_DEN)?
-            }
-        };
+        let rx = pt[0].to_rat()?;
+        let ry = pt[1].to_rat()?;
         template_vertices.push([rx, ry]);
     }
 
