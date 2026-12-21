@@ -1510,6 +1510,104 @@ class GraphulaLookupClient:
             raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
         return json.loads(proc.stdout.decode("utf-8"))
 
+    def convex_query(self, atlas: str | Path, polygon_json: bytes | str) -> Dict[str, Any]:
+        payload = polygon_json.encode("utf-8") if isinstance(polygon_json, str) else polygon_json
+        proc = subprocess.run(
+            [self.binary, "convex-query", "--atlas", str(atlas), "--polygon-file", "-", "--json"],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    def calibrate_2d(
+        self,
+        axis_x: str,
+        axis_y: str,
+        pairs_jsonl: bytes,
+        alpha: str = "0.10",
+        shape: str = "hull",
+    ) -> Dict[str, Any]:
+        proc = subprocess.run(
+            [
+                self.binary,
+                "calibrate",
+                "--dim",
+                "2",
+                "--axis-x",
+                axis_x,
+                "--axis-y",
+                axis_y,
+                "--shape",
+                shape,
+                "--alpha",
+                str(alpha),
+                "--input",
+                "-",
+                "--json",
+            ],
+            input=pairs_jsonl,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    def tier_eval_3d(
+        self,
+        spec: str | Path,
+        tiers: str | Path,
+        rows_jsonl: bytes,
+    ) -> Dict[str, Any]:
+        proc = subprocess.run(
+            [
+                self.binary,
+                "tier-eval",
+                "--spec",
+                str(spec),
+                "--tiers",
+                str(tiers),
+                "--input",
+                "-",
+                "--json",
+            ],
+            input=rows_jsonl,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    def extract_facets(
+        self,
+        schema: str | Path,
+        text: bytes | str,
+        doc_id: str = "doc_1",
+        spec: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        payload = text.encode("utf-8") if isinstance(text, str) else text
+        args = ["extract", "--schema", str(schema), "--input", "-", "--id", doc_id]
+        if spec is not None:
+            args.extend(["--spec", str(spec)])
+        args.append("--json")
+        proc = subprocess.run(
+            [self.binary, *args],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
+        return json.loads(proc.stdout.decode("utf-8"))
+
     def bench(
         self,
         atlas: str | Path,

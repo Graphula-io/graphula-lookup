@@ -452,6 +452,58 @@ char *gl_cond3d_batch_eval_json(
     uint8_t drifted_only
 );
 
+/**
+ * Exact 2D convex-polygon-through-cliff uncertainty query on a live GlIndex.
+ * Rejects non-convex or degenerate polygons fail-closed. Free return with gl_string_free.
+ */
+char *gl_index_convex_query_json(
+    const GlIndex *handle,
+    const uint8_t *poly_ptr,
+    size_t poly_len
+);
+
+/**
+ * Split-conformal 2D uncertainty region calibration (shape_code: 0=box, 1=diamond, 2=hull).
+ * Free return with gl_string_free.
+ */
+char *gl_calibrate_2d_json(
+    const uint8_t *pairs_ptr,
+    size_t pairs_len,
+    const uint8_t *ax_ptr,
+    size_t ax_len,
+    const uint8_t *ay_ptr,
+    size_t ay_len,
+    const uint8_t *alpha_ptr,
+    size_t alpha_len,
+    uint8_t shape_code
+);
+
+/**
+ * Coarse-to-fine discrete tier evaluation over a conditional 3D spec.
+ * Free return with gl_string_free.
+ */
+char *gl_cond3d_tier_eval_json(
+    const uint8_t *spec_ptr,
+    size_t spec_len,
+    const uint8_t *tiers_ptr,
+    size_t tiers_len,
+    const uint8_t *rows_ptr,
+    size_t rows_len
+);
+
+/**
+ * Deterministic text facet extraction with byte-offset provenance verification.
+ * Free return with gl_string_free.
+ */
+char *gl_extract_facets_json(
+    const uint8_t *schema_ptr,
+    size_t schema_len,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const uint8_t *id_ptr,
+    size_t id_len
+);
+
 #ifdef __cplusplus
 }
 #endif

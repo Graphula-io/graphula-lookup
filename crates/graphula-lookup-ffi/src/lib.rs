@@ -10,11 +10,13 @@ use std::ptr;
 use std::slice;
 
 use graphula_lookup_core::{
-    compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases, diff_cond3d_coords,
-    diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, mine_boundary,
-    parse_feature_rows_jsonl, parse_records_3d_jsonl, parse_records_jsonl_for_atlas, rat_to_string,
-    Atlas2D, Cond3DIndex, Cond3DSpec, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
-    LOOKUP_SCHEMA_V1,
+    calibrate_2d, compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases,
+    diff_cond3d_coords, diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d,
+    eval_tier_rows_3d, extract_facets_from_text, mine_boundary, parse_cal_pairs_jsonl,
+    parse_feature_rows_jsonl, parse_polygon_json, parse_records_3d_jsonl,
+    parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, Atlas2D, CalShape,
+    Cond3DIndex, Cond3DSpec, ExtractSchema, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
+    TierCodebook, LOOKUP_SCHEMA_V1,
 };
 
 const ALLOC_ALIGN: usize = 8;
@@ -1441,6 +1443,144 @@ pub unsafe extern "C" fn gl_cond3d_batch_eval_json(
     })
 }
 
+/// Exact 2D convex-polygon-through-cliff uncertainty query on a live `GlIndex`.
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// `handle` must be valid or null; non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_index_convex_query_json(
+    handle: *const GlIndex,
+    poly_ptr: *const u8,
+    poly_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        let idx = index_ref(handle)?;
+        if poly_len == 0 {
+            return Err("polygon payload must be non-empty".to_string());
+        }
+        let poly_str = utf8_from_raw(poly_ptr, poly_len, "polygon")?;
+        let verts = parse_polygon_json(poly_str).map_err(|e| e.to_string())?;
+        let rep = idx.convex_query(&verts).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Split-conformal 2D uncertainty region calibration (`shape_code`: `0=box, 1=diamond, 2=hull`).
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn gl_calibrate_2d_json(
+    pairs_ptr: *const u8,
+    pairs_len: usize,
+    ax_ptr: *const u8,
+    ax_len: usize,
+    ay_ptr: *const u8,
+    ay_len: usize,
+    alpha_ptr: *const u8,
+    alpha_len: usize,
+    shape_code: u8,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if pairs_len == 0 || ax_len == 0 || ay_len == 0 || alpha_len == 0 {
+            return Err("pairs, axes, and alpha must be non-empty".to_string());
+        }
+        let pairs_str = utf8_from_raw(pairs_ptr, pairs_len, "pairs")?;
+        let ax = utf8_from_raw(ax_ptr, ax_len, "axis_x")?;
+        let ay = utf8_from_raw(ay_ptr, ay_len, "axis_y")?;
+        let alpha_str = utf8_from_raw(alpha_ptr, alpha_len, "alpha")?;
+        let alpha = alpha_str
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("invalid alpha '{}'", alpha_str))?;
+        let shape = match shape_code {
+            0 => CalShape::Box,
+            1 => CalShape::Diamond,
+            2 => CalShape::Hull,
+            other => {
+                return Err(format!(
+                    "invalid shape_code {} (expected 0=box, 1=diamond, 2=hull)",
+                    other
+                ))
+            }
+        };
+        let pairs = parse_cal_pairs_jsonl(pairs_str).map_err(|e| e.to_string())?;
+        let rep = calibrate_2d(&pairs, ax, ay, alpha, shape).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Coarse-to-fine discrete tier evaluation over a conditional 3D spec.
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_cond3d_tier_eval_json(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    tiers_ptr: *const u8,
+    tiers_len: usize,
+    rows_ptr: *const u8,
+    rows_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if spec_len == 0 || tiers_len == 0 {
+            return Err("spec and tiers payloads must be non-empty".to_string());
+        }
+        let spec_str = utf8_from_raw(spec_ptr, spec_len, "spec")?;
+        let tiers_str = utf8_from_raw(tiers_ptr, tiers_len, "tiers")?;
+        let rows_str = if rows_len == 0 {
+            ""
+        } else {
+            utf8_from_raw(rows_ptr, rows_len, "rows")?
+        };
+        let spec = Cond3DSpec::from_json_str(spec_str).map_err(|e| e.to_string())?;
+        let cb = TierCodebook::from_json_str(tiers_str).map_err(|e| e.to_string())?;
+        let rows = parse_tier_rows_jsonl(rows_str).map_err(|e| e.to_string())?;
+        let rep = eval_tier_rows_3d(&spec, &cb, &rows).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
+/// Deterministic text facet extraction with verbatim byte-offset provenance verification.
+/// Caller frees return with `gl_string_free`.
+///
+/// # Safety
+/// Non-zero byte slices must be valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn gl_extract_facets_json(
+    schema_ptr: *const u8,
+    schema_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    id_ptr: *const u8,
+    id_len: usize,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if schema_len == 0 {
+            return Err("extract schema payload must be non-empty".to_string());
+        }
+        let schema_str = utf8_from_raw(schema_ptr, schema_len, "schema")?;
+        let text_str = if text_len == 0 {
+            ""
+        } else {
+            utf8_from_raw(text_ptr, text_len, "text")?
+        };
+        let doc_id = if id_len == 0 {
+            "doc_1"
+        } else {
+            utf8_from_raw(id_ptr, id_len, "id")?
+        };
+        let schema = ExtractSchema::from_json_str(schema_str).map_err(|e| e.to_string())?;
+        let rep = extract_facets_from_text(doc_id, text_str, &schema).map_err(|e| e.to_string())?;
+        string_to_c_char(rep.to_json().to_json_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2222,6 +2362,80 @@ mod tests {
             )
             .is_null());
             assert!(gl_last_error_len() > 0);
+        }
+    }
+
+    #[test]
+    fn ffi_m10_convex_calibrate_tiers_and_extract() {
+        let ob = fixture_bytes("oblique-risk-atlas2d.json");
+        let n1 = fixture_bytes("news-triage-3d-v1.json");
+        let tiers = fixture_bytes("news-triage-3d-tiers.json");
+        let schema = fixture_bytes("news-triage-extract-schema.json");
+        let empty = b"";
+
+        unsafe {
+            let h = gl_index_new(ob.as_ptr(), ob.len(), empty.as_ptr(), 0);
+            assert!(!h.is_null());
+            let poly = br#"[["40","15"],["44","19"],["20","41"],["16","37"]]"#;
+            let cq = take_cstr(gl_index_convex_query_json(h, poly.as_ptr(), poly.len()));
+            assert!(cq.contains("\"invariant\":true"));
+            assert!(cq.contains("\"verdict\":\"clear\""));
+            let bad_poly = br#"[["0","0"],["10","0"],["5","3"],["10","10"],["0","10"]]"#;
+            assert!(gl_index_convex_query_json(h, bad_poly.as_ptr(), bad_poly.len()).is_null());
+            assert!(gl_last_error_len() > 0);
+            gl_index_free(h);
+
+            let mut pairs = String::new();
+            for i in 0..24 {
+                let t = (i % 12) - 6;
+                let n = (i % 3) - 1;
+                pairs.push_str(&format!(
+                    r#"{{"id":"c{}","actual":{{"signal_a":"{}","signal_b":"{}"}},"predicted":{{"signal_a":"0","signal_b":"0"}}}}"#,
+                    i,
+                    t * 2,
+                    -t * 2 + n
+                ));
+                pairs.push('\n');
+            }
+            let pb = pairs.as_bytes();
+            let cal = take_cstr(gl_calibrate_2d_json(
+                pb.as_ptr(),
+                pb.len(),
+                b"signal_a".as_ptr(),
+                8,
+                b"signal_b".as_ptr(),
+                8,
+                b"0.10".as_ptr(),
+                4,
+                2,
+            ));
+            assert!(cal.contains("\"kind\":\"calibrate_2d\""));
+            assert!(cal.contains("\"shape\":\"hull\""));
+
+            let trows = br#"{"id":"e1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}
+"#;
+            let te = take_cstr(gl_cond3d_tier_eval_json(
+                n1.as_ptr(),
+                n1.len(),
+                tiers.as_ptr(),
+                tiers.len(),
+                trows.as_ptr(),
+                trows.len(),
+            ));
+            assert!(te.contains("\"coarse_early_exit_count\":1"));
+
+            let doc = b"trust: 75 pts, velocity: n/a, age: 12h\n";
+            let ex = take_cstr(gl_extract_facets_json(
+                schema.as_ptr(),
+                schema.len(),
+                doc.as_ptr(),
+                doc.len(),
+                b"d1".as_ptr(),
+                2,
+            ));
+            assert!(ex.contains("\"kind\":\"extract\""));
+            assert!(ex.contains("\"extracted_count\":2"));
+            assert!(ex.contains("\"missing_count\":1"));
         }
     }
 }

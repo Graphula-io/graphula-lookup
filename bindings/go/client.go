@@ -1299,3 +1299,48 @@ func (c *Client) BatchEval3D(specPath, comparePath string, rowsJSONL []byte, dri
 	args = append(args, "--json")
 	return c.runBatchEvalStdin(args, rowsJSONL)
 }
+
+func (c *Client) runJSONStdin(args []string, stdinData []byte) (map[string]any, error) {
+	cmd := exec.Command(c.Bin, args...)
+	if stdinData != nil {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("graphula-lookup %v failed: %w (%s)", args, err, strings.TrimSpace(stderr.String()))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		return nil, fmt.Errorf("decode json: %w", err)
+	}
+	return out, nil
+}
+
+// ConvexQuery evaluates an exact 2D convex polygon against an atlas.
+func (c *Client) ConvexQuery(atlasPath string, polygonJSON []byte) (map[string]any, error) {
+	return c.runJSONStdin([]string{"convex-query", "--atlas", atlasPath, "--polygon-file", "-", "--json"}, polygonJSON)
+}
+
+// Calibrate2D computes a split-conformal 2D uncertainty region (box, diamond, or hull).
+func (c *Client) Calibrate2D(axisX, axisY, alpha, shape string, pairsJSONL []byte) (map[string]any, error) {
+	args := []string{"calibrate", "--dim", "2", "--axis-x", axisX, "--axis-y", axisY, "--alpha", alpha, "--shape", shape, "--input", "-", "--json"}
+	return c.runJSONStdin(args, pairsJSONL)
+}
+
+// TierEval3D evaluates coarse-to-fine discrete tier rows against a conditional 3D spec.
+func (c *Client) TierEval3D(specPath, tiersPath string, rowsJSONL []byte) (map[string]any, error) {
+	args := []string{"tier-eval", "--spec", specPath, "--tiers", tiersPath, "--input", "-", "--json"}
+	return c.runJSONStdin(args, rowsJSONL)
+}
+
+// ExtractFacets deterministically extracts schema facets with quote provenance from text.
+func (c *Client) ExtractFacets(schemaPath, docID, specPath string, docText []byte) (map[string]any, error) {
+	args := []string{"extract", "--schema", schemaPath, "--input", "-", "--id", docID}
+	if specPath != "" {
+		args = append(args, "--spec", specPath)
+	}
+	args = append(args, "--json")
+	return c.runJSONStdin(args, docText)
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "graphula-lookup.extract/v1",
+  "fields": [
+    {
+      "name": "source_trust",
+      "aliases": ["source_trust", "trust", "credibility"],
+      "units": ["%", "pts"]
+    },
+    {
+      "name": "velocity",
+      "aliases": ["velocity", "share_velocity", "momentum"],
+      "units": ["%", "/hr"]
+    },
+    {
+      "name": "age_hours",
+      "aliases": ["age_hours", "age", "hours"],
+      "units": ["hours", "hrs", "hr", "h"]
+    }
+  ]
+}

@@ -6,13 +6,15 @@ use std::path::Path;
 use std::process::{self, Command};
 
 use graphula_lookup_core::{
-    compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases, diff_cond3d_jsonl,
-    eval_feature_rows_2d, eval_feature_rows_3d, export_cond3d_html, export_diff_html,
-    export_explorer_html, mine_boundary, parse_feature_rows_jsonl, parse_json,
-    parse_multi_records_jsonl, parse_records_3d_jsonl, parse_records_jsonl_for_atlas,
-    rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CombineMode, Cond3DIndex,
-    Cond3DSpec, ExplorerOptions, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex,
-    RuleSpec2D, SliceSpec, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    calibrate_2d, calibrate_3d, compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases,
+    diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, eval_tier_rows_2d,
+    eval_tier_rows_3d, export_cond3d_html, export_diff_html, export_explorer_html,
+    extract_facets_from_text, mine_boundary, parse_cal_pairs_jsonl, parse_feature_rows_jsonl,
+    parse_json, parse_multi_records_jsonl, parse_polygon_json, parse_records_3d_jsonl,
+    parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, run_benchmark,
+    run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
+    ExtractSchema, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
+    SliceSpec, TierCodebook, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -34,6 +36,10 @@ fn usage() {
            graphula-lookup locate --atlas <atlas.json> [--records <records.jsonl|->] --x <q> --y <q> [--k N] [--tag T] [--json]\n\
            graphula-lookup partial --atlas <atlas.json> [--records <records.jsonl|->] (--x <q> | --y <q>) [--json]\n\
            graphula-lookup box-query --atlas <atlas.json> ((--x-min <q> --x-max <q> --y-min <q> --y-max <q>) | (--x <q> --dx <q> --y <q> --dy <q>)) [--json]\n\
+           graphula-lookup convex-query --atlas <atlas.json> (--polygon '<json>' | --polygon-file <path|->) [--json]\n\
+           graphula-lookup calibrate (--dim 2 --axis-x <x> --axis-y <y> [--shape box|diamond|hull] | --dim 3 --axis-x <x> --axis-y <y> --axis-z <z>) --input <cal.jsonl|-> --alpha <q> [--json]\n\
+           graphula-lookup tier-eval (--atlas <atlas.json> | --spec <cond3d.json>) --tiers <tiers.json> --input <rows.jsonl|-> [--json]\n\
+           graphula-lookup extract --schema <schema.json> --input <doc.txt|-> [--id <id>] [--atlas <atlas.json> | --spec <cond3d.json>] [--json]\n\
            graphula-lookup batch-eval (--atlas <atlas.json> | --spec <cond3d.json>) [--compare <v2.json>] --input <rows.jsonl|-> [--drifted-only] [--json]\n\
            graphula-lookup cliff-band --atlas <atlas.json> --records <records.jsonl|-> --eps <q> [--limit N] [--json]\n\
            graphula-lookup counterfactual --atlas <atlas.json> [--records <records.jsonl|->] --x <q> --y <q> --target <verdict> [--k N] [--json]\n\
@@ -2259,6 +2265,245 @@ fn cmd_batch_eval(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_convex_query(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut polygon_inline: Option<String> = None;
+    let mut polygon_file: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--polygon" => polygon_inline = Some(next_arg(args, &mut i, "--polygon")?.to_string()),
+            "--polygon-file" => {
+                polygon_file = Some(next_arg(args, &mut i, "--polygon-file")?.to_string())
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}' for convex-query", other)),
+        }
+        i += 1;
+    }
+    let ap = atlas_path.ok_or("convex-query requires --atlas")?;
+    let raw_poly = match (polygon_inline, polygon_file) {
+        (Some(p), None) => p,
+        (None, Some(pf)) => read_text_or_stdin(&pf, "polygon")?,
+        _ => {
+            return Err(
+                "convex-query requires exactly one of --polygon or --polygon-file".to_string(),
+            )
+        }
+    };
+    let atlas = load_atlas(&ap)?;
+    let verts = parse_polygon_json(&raw_poly).map_err(|e| e.to_string())?;
+    let rep = atlas.convex_query(&verts).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "convex-query {}: status={} invariant={} escalate={} verdict={:?} entropy={:.4}",
+            rep.graph_id,
+            rep.status,
+            rep.invariant,
+            rep.escalate,
+            rep.verdict,
+            rep.convex_entropy_bits
+        );
+    }
+    Ok(())
+}
+
+fn cmd_calibrate(args: &[String]) -> Result<(), String> {
+    let mut dim: Option<usize> = None;
+    let mut axis_x: Option<String> = None;
+    let mut axis_y: Option<String> = None;
+    let mut axis_z: Option<String> = None;
+    let mut shape_s = "hull".to_string();
+    let mut input_path: Option<String> = None;
+    let mut alpha_s: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dim" => {
+                dim = Some(
+                    next_arg(args, &mut i, "--dim")?
+                        .parse::<usize>()
+                        .map_err(|_| "--dim must be 2 or 3".to_string())?,
+                )
+            }
+            "--axis-x" => axis_x = Some(next_arg(args, &mut i, "--axis-x")?.to_string()),
+            "--axis-y" => axis_y = Some(next_arg(args, &mut i, "--axis-y")?.to_string()),
+            "--axis-z" => axis_z = Some(next_arg(args, &mut i, "--axis-z")?.to_string()),
+            "--shape" => shape_s = next_arg(args, &mut i, "--shape")?.to_string(),
+            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--alpha" => alpha_s = Some(next_arg(args, &mut i, "--alpha")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}' for calibrate", other)),
+        }
+        i += 1;
+    }
+    let d = dim.ok_or("calibrate requires --dim 2 or --dim 3")?;
+    let ax = axis_x.ok_or("calibrate requires --axis-x")?;
+    let ay = axis_y.ok_or("calibrate requires --axis-y")?;
+    let inp = input_path.ok_or("calibrate requires --input")?;
+    let a_str = alpha_s.ok_or("calibrate requires --alpha")?;
+    let alpha = a_str
+        .parse::<f64>()
+        .map_err(|_| format!("invalid --alpha '{}'", a_str))?;
+    let raw = read_text_or_stdin(&inp, "calibration pairs")?;
+    let pairs = parse_cal_pairs_jsonl(&raw).map_err(|e| e.to_string())?;
+    match d {
+        2 => {
+            let shape = CalShape::parse(&shape_s).map_err(|e| e.to_string())?;
+            let rep = calibrate_2d(&pairs, &ax, &ay, alpha, shape).map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                println!(
+                    "calibrate 2d ({}): n_fit={} n_cal={} q_hat={} area={:.4} cal_cov={:.4}",
+                    rep.shape.as_str(),
+                    rep.n_fit,
+                    rep.n_cal,
+                    rat_to_string(rep.q_hat),
+                    rep.template_area,
+                    rep.empirical_cal_coverage
+                );
+            }
+        }
+        3 => {
+            let az = axis_z.ok_or("calibrate --dim 3 requires --axis-z")?;
+            let rep = calibrate_3d(&pairs, &ax, &ay, &az, alpha).map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                println!(
+                    "calibrate 3d: n_fit={} n_cal={} q_hat={} cal_cov={:.4}",
+                    rep.n_fit,
+                    rep.n_cal,
+                    rat_to_string(rep.q_hat),
+                    rep.empirical_cal_coverage
+                );
+            }
+        }
+        _ => return Err("calibrate --dim must be 2 or 3".to_string()),
+    }
+    Ok(())
+}
+
+fn cmd_tier_eval(args: &[String]) -> Result<(), String> {
+    let mut atlas_path: Option<String> = None;
+    let mut spec_path: Option<String> = None;
+    let mut tiers_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--tiers" => tiers_path = Some(next_arg(args, &mut i, "--tiers")?.to_string()),
+            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}' for tier-eval", other)),
+        }
+        i += 1;
+    }
+    if atlas_path.is_some() == spec_path.is_some() {
+        return Err("tier-eval requires exactly one of --atlas or --spec".to_string());
+    }
+    let tp = tiers_path.ok_or("tier-eval requires --tiers")?;
+    let inp = input_path.ok_or("tier-eval requires --input")?;
+    let raw_tiers =
+        fs::read_to_string(&tp).map_err(|e| format!("failed to read tiers '{}': {}", tp, e))?;
+    let cb = TierCodebook::from_json_str(&raw_tiers).map_err(|e| e.to_string())?;
+    let raw_rows = read_text_or_stdin(&inp, "tier rows")?;
+    let rows = parse_tier_rows_jsonl(&raw_rows).map_err(|e| e.to_string())?;
+
+    let rep = if let Some(ap) = atlas_path {
+        let atlas = load_atlas(&ap)?;
+        eval_tier_rows_2d(&atlas, &cb, &rows).map_err(|e| e.to_string())?
+    } else {
+        let spec = load_cond3d_spec(&spec_path.unwrap())?;
+        eval_tier_rows_3d(&spec, &cb, &rows).map_err(|e| e.to_string())?
+    };
+    if as_json {
+        println!("{}", rep.to_json().to_json_string());
+    } else {
+        println!(
+            "tier-eval {}: rows={} resolved={} coarse_early_exit={} needs_refinement={}",
+            rep.graph_id,
+            rep.n_rows,
+            rep.resolved_count,
+            rep.coarse_early_exit_count,
+            rep.needs_refinement_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_extract(args: &[String]) -> Result<(), String> {
+    let mut schema_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut doc_id = "doc_1".to_string();
+    let mut atlas_path: Option<String> = None;
+    let mut spec_path: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => schema_path = Some(next_arg(args, &mut i, "--schema")?.to_string()),
+            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--id" => doc_id = next_arg(args, &mut i, "--id")?.to_string(),
+            "--atlas" => atlas_path = Some(next_arg(args, &mut i, "--atlas")?.to_string()),
+            "--spec" => spec_path = Some(next_arg(args, &mut i, "--spec")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}' for extract", other)),
+        }
+        i += 1;
+    }
+    if atlas_path.is_some() && spec_path.is_some() {
+        return Err("extract accepts at most one of --atlas or --spec".to_string());
+    }
+    let scp = schema_path.ok_or("extract requires --schema")?;
+    let inp = input_path.ok_or("extract requires --input")?;
+    let raw_schema = fs::read_to_string(&scp)
+        .map_err(|e| format!("failed to read extract schema '{}': {}", scp, e))?;
+    let schema = ExtractSchema::from_json_str(&raw_schema).map_err(|e| e.to_string())?;
+    let text = read_text_or_stdin(&inp, "document")?;
+    let rep = extract_facets_from_text(&doc_id, &text, &schema).map_err(|e| e.to_string())?;
+
+    let mut out_json = rep.to_json();
+    if let Some(ap) = atlas_path {
+        let atlas = load_atlas(&ap)?;
+        let ev = eval_feature_rows_2d(&atlas, std::slice::from_ref(&rep.feature_row))
+            .map_err(|e| e.to_string())?;
+        if let JsonValue::Object(ref mut m) = out_json {
+            m.insert("eval".to_string(), ev.to_json());
+        }
+    } else if let Some(sp) = spec_path {
+        let spec = load_cond3d_spec(&sp)?;
+        let ev = eval_feature_rows_3d(&spec, std::slice::from_ref(&rep.feature_row))
+            .map_err(|e| e.to_string())?;
+        if let JsonValue::Object(ref mut m) = out_json {
+            m.insert("eval".to_string(), ev.to_json());
+        }
+    }
+
+    if as_json {
+        println!("{}", out_json.to_json_string());
+    } else {
+        println!(
+            "extract {}: extracted={} missing={} conflicts={} spans={}",
+            rep.id,
+            rep.extracted_count,
+            rep.missing_count,
+            rep.conflicts.len(),
+            rep.provenance.len()
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2279,6 +2524,10 @@ fn main() {
         "locate" => cmd_locate(&args[2..]),
         "partial" => cmd_partial(&args[2..]),
         "box-query" => cmd_box_query(&args[2..]),
+        "convex-query" => cmd_convex_query(&args[2..]),
+        "calibrate" => cmd_calibrate(&args[2..]),
+        "tier-eval" => cmd_tier_eval(&args[2..]),
+        "extract" => cmd_extract(&args[2..]),
         "batch-eval" => cmd_batch_eval(&args[2..]),
         "cliff-band" => cmd_cliff_band(&args[2..]),
         "counterfactual" => cmd_counterfactual(&args[2..]),

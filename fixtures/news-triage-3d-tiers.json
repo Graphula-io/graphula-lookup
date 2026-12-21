@@ -1,0 +1,20 @@
+{
+  "schema": "graphula-lookup.tiers/v1",
+  "axes": {
+    "source_trust": [
+      { "name": "untrusted", "min": "0", "max": "20" },
+      { "name": "standard", "min": "20", "max": "70" },
+      { "name": "authoritative", "min": "70", "max": "100" }
+    ],
+    "velocity": [
+      { "name": "quiet", "min": "0", "max": "30" },
+      { "name": "steady", "min": "30", "max": "70" },
+      { "name": "viral", "min": "70", "max": "100" }
+    ],
+    "age_hours": [
+      { "name": "breaking", "min": "0", "max": "12" },
+      { "name": "recent", "min": "12", "max": "60" },
+      { "name": "stale", "min": "60", "max": "72" }
+    ]
+  }
+}

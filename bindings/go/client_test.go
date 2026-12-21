@@ -464,3 +464,63 @@ func TestM8BatchEvalAndStdin(t *testing.T) {
 		t.Fatalf("BatchEval3D compare failed: rep=%+v err=%v", cmp3, err)
 	}
 }
+
+func TestM10ConvexCalibrateTiersExtract(t *testing.T) {
+	c := NewClient("")
+	ob := fixturePath("oblique-risk-atlas2d.json")
+	n1 := fixturePath("news-triage-3d-v1.json")
+	tiers := fixturePath("news-triage-3d-tiers.json")
+	schema := fixturePath("news-triage-extract-schema.json")
+
+	cq, err := c.ConvexQuery(ob, []byte(`[["40","15"],["44","19"],["20","41"],["16","37"]]`))
+	if err != nil || cq["invariant"] != true || cq["verdict"] != "clear" {
+		t.Fatalf("ConvexQuery failed: rep=%+v err=%v", cq, err)
+	}
+	if _, err := c.ConvexQuery(ob, []byte(`[["0","0"],["10","0"],["5","3"],["10","10"],["0","10"]]`)); err == nil {
+		t.Fatalf("expected non-convex polygon to fail closed")
+	}
+
+	var buf []byte
+	for i := 0; i < 24; i++ {
+		tv := (i % 12) - 6
+		nv := (i % 3) - 1
+		row := `{"id":"c` + string(rune('a'+(i%24))) + `","actual":{"signal_a":"` + itoaSimple(tv*2) + `","signal_b":"` + itoaSimple(-tv*2+nv) + `"},"predicted":{"signal_a":"0","signal_b":"0"}}` + "\n"
+		buf = append(buf, row...)
+	}
+	cal, err := c.Calibrate2D("signal_a", "signal_b", "0.10", "hull", buf)
+	if err != nil || cal["shape"] != "hull" {
+		t.Fatalf("Calibrate2D failed: rep=%+v err=%v", cal, err)
+	}
+
+	te, err := c.TierEval3D(n1, tiers, []byte(`{"id":"t1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}`+"\n"))
+	if err != nil || te["coarse_early_exit_count"] != float64(1) {
+		t.Fatalf("TierEval3D failed: rep=%+v err=%v", te, err)
+	}
+
+	ex, err := c.ExtractFacets(schema, "b1", n1, []byte("trust: 15 pts, velocity: n/a, age: 4h\n"))
+	if err != nil || ex["extracted_count"] != float64(2) {
+		t.Fatalf("ExtractFacets failed: rep=%+v err=%v", ex, err)
+	}
+}
+
+func itoaSimple(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var digits [20]byte
+	i := len(digits)
+	for v > 0 {
+		i--
+		digits[i] = byte('0' + (v % 10))
+		v /= 10
+	}
+	if neg {
+		i--
+		digits[i] = '-'
+	}
+	return string(digits[i:])
+}

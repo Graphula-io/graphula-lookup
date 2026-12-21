@@ -402,6 +402,36 @@ class TestGraphulaLookupPython(unittest.TestCase):
         ncmp3 = NativeCond3DIndex.batch_eval_3d(s1.read_bytes(), rows3, compare_spec_bytes=s2.read_bytes())
         self.assertEqual(ncmp3["kind"], "batch_eval_compare")
 
+    def test_m10_convex_calibrate_tiers_and_extract(self) -> None:
+        fixtures = ROOT / "fixtures"
+        ob = fixtures / "oblique-risk-atlas2d.json"
+        n1 = fixtures / "news-triage-3d-v1.json"
+        tiers = fixtures / "news-triage-3d-tiers.json"
+        schema = fixtures / "news-triage-extract-schema.json"
+
+        hull = '[["40","15"],["44","19"],["20","41"],["16","37"]]'
+        cq = self.client.convex_query(ob, hull)
+        self.assertTrue(cq["invariant"])
+        self.assertEqual(cq["verdict"], "clear")
+        with self.assertRaises(RuntimeError):
+            self.client.convex_query(ob, '[["0","0"],["10","0"],["5","3"],["10","10"],["0","10"]]')
+
+        pairs = "\n".join(
+            f'{{"id":"c{i}","actual":{{"signal_a":"{((i % 12) - 6) * 2}","signal_b":"{-((i % 12) - 6) * 2 + ((i % 3) - 1)}"}},"predicted":{{"signal_a":"0","signal_b":"0"}}}}'
+            for i in range(24)
+        ).encode("utf-8")
+        cal = self.client.calibrate_2d("signal_a", "signal_b", pairs, alpha="0.10", shape="hull")
+        self.assertEqual(cal["shape"], "hull")
+        self.assertGreaterEqual(cal["empirical_cal_coverage"], 0.85)
+
+        trows = b'{"id":"t1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}\n'
+        te = self.client.tier_eval_3d(n1, tiers, trows)
+        self.assertEqual(te["coarse_early_exit_count"], 1)
+
+        ex = self.client.extract_facets(schema, "trust: 15 pts, velocity: n/a, age: 4h\n", doc_id="b1", spec=n1)
+        self.assertEqual(ex["extracted_count"], 2)
+        self.assertEqual(ex["eval"]["early_exit_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
