@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use crate::atlas::{Atlas2D, BoxQueryReport, PartialAxis, RegimePolygon};
+use crate::atlas::{Atlas2D, BoxQueryReport, ConvexQueryReport, PartialAxis, RegimePolygon};
 use crate::error::LookupError;
 use crate::json::{parse_json, write_escaped_str, JsonValue};
 use crate::rational::{rat_to_string, Rat};
@@ -1186,6 +1186,11 @@ impl RegimeIndex {
         y_hi: Rat,
     ) -> Result<BoxQueryReport, LookupError> {
         self.atlas.box_query(x_lo, x_hi, y_lo, y_hi)
+    }
+
+    /// Exact convex-polygon-through-cliff uncertainty query over a convex polygon.
+    pub fn convex_query(&self, vertices: &[[Rat; 2]]) -> Result<ConvexQueryReport, LookupError> {
+        self.atlas.convex_query(vertices)
     }
 
     /// Zero-allocation exact regime classification + same-regime `k`-NN into caller-owned `out`

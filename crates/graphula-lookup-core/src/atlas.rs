@@ -491,6 +491,258 @@ impl BoxQueryReport {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ConvexQueryReport {
+    pub graph_id: String,
+    pub status: String,
+    pub invariant: bool,
+    pub escalate: bool,
+    pub fast_path_locked: bool,
+    pub partially_outside_domain: bool,
+    pub vertices: Vec<[String; 2]>,
+    pub polygon_area: f64,
+    pub verdict: Option<String>,
+    pub centroid_verdict: Option<String>,
+    pub reachable_verdicts: Vec<String>,
+    pub verdict_shares: BTreeMap<String, f64>,
+    pub convex_entropy_bits: f64,
+    pub crossed_cliffs: Vec<BoxCliffHit>,
+}
+
+impl ConvexQueryReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "schema".to_string(),
+            JsonValue::Str(LOOKUP_SCHEMA_V1.to_string()),
+        );
+        m.insert(
+            "kind".to_string(),
+            JsonValue::Str("convex_query".to_string()),
+        );
+        m.insert(
+            "graph_id".to_string(),
+            JsonValue::Str(self.graph_id.clone()),
+        );
+        m.insert("status".to_string(), JsonValue::Str(self.status.clone()));
+        m.insert("invariant".to_string(), JsonValue::Bool(self.invariant));
+        m.insert("escalate".to_string(), JsonValue::Bool(self.escalate));
+        m.insert(
+            "fast_path_locked".to_string(),
+            JsonValue::Bool(self.fast_path_locked),
+        );
+        m.insert(
+            "partially_outside_domain".to_string(),
+            JsonValue::Bool(self.partially_outside_domain),
+        );
+        m.insert(
+            "vertices".to_string(),
+            JsonValue::Array(
+                self.vertices
+                    .iter()
+                    .map(|p| {
+                        JsonValue::Array(vec![
+                            JsonValue::Str(p[0].clone()),
+                            JsonValue::Str(p[1].clone()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+        m.insert(
+            "polygon_area".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.polygon_area)),
+        );
+        m.insert(
+            "verdict".to_string(),
+            self.verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "centroid_verdict".to_string(),
+            self.centroid_verdict
+                .as_ref()
+                .map(|v| JsonValue::Str(v.clone()))
+                .unwrap_or(JsonValue::Null),
+        );
+        m.insert(
+            "reachable_verdicts".to_string(),
+            JsonValue::Array(
+                self.reachable_verdicts
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        );
+        let shares = self
+            .verdict_shares
+            .iter()
+            .map(|(k, &v)| (k.clone(), JsonValue::RawFloat(format!("{:.6}", v))))
+            .collect();
+        m.insert("verdict_shares".to_string(), JsonValue::Object(shares));
+        m.insert(
+            "convex_entropy_bits".to_string(),
+            JsonValue::RawFloat(format!("{:.6}", self.convex_entropy_bits)),
+        );
+        let j_cliffs = self
+            .crossed_cliffs
+            .iter()
+            .map(|c| {
+                let mut cm = BTreeMap::new();
+                cm.insert(
+                    "cliff_edge_index".to_string(),
+                    JsonValue::Int(c.cliff_edge_index as i128),
+                );
+                cm.insert(
+                    "left_verdict".to_string(),
+                    JsonValue::Str(c.left_verdict.clone()),
+                );
+                cm.insert(
+                    "right_verdict".to_string(),
+                    JsonValue::Str(c.right_verdict.clone()),
+                );
+                JsonValue::Object(cm)
+            })
+            .collect();
+        m.insert("crossed_cliffs".to_string(), JsonValue::Array(j_cliffs));
+        JsonValue::Object(m)
+    }
+}
+
+/// Parses a JSON polygon encoded as `[[x, y], ...]` or `[{"x": ..., "y": ...}, ...]`.
+/// Rejects raw IEEE-754 floats fail-closed.
+pub fn parse_polygon_json(raw: &str) -> Result<Vec<[Rat; 2]>, LookupError> {
+    let val = parse_json(raw)?;
+    let arr = val.as_arr()?;
+    if arr.len() < 3 {
+        return Err(LookupError(
+            "convex query polygon requires at least 3 vertices".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        match item {
+            JsonValue::Array(pair) => {
+                if pair.len() != 2 {
+                    return Err(LookupError(format!(
+                        "polygon vertex[{}] expected [x, y] pair",
+                        i
+                    )));
+                }
+                let x = pair[0]
+                    .as_exact_rat()
+                    .map_err(|e| LookupError(format!("polygon vertex[{}].x: {}", i, e)))?;
+                let y = pair[1]
+                    .as_exact_rat()
+                    .map_err(|e| LookupError(format!("polygon vertex[{}].y: {}", i, e)))?;
+                out.push([x, y]);
+            }
+            JsonValue::Object(obj) => {
+                let x = obj
+                    .get("x")
+                    .ok_or_else(|| LookupError(format!("polygon vertex[{}] missing 'x'", i)))?
+                    .as_exact_rat()
+                    .map_err(|e| LookupError(format!("polygon vertex[{}].x: {}", i, e)))?;
+                let y = obj
+                    .get("y")
+                    .ok_or_else(|| LookupError(format!("polygon vertex[{}] missing 'y'", i)))?
+                    .as_exact_rat()
+                    .map_err(|e| LookupError(format!("polygon vertex[{}].y: {}", i, e)))?;
+                out.push([x, y]);
+            }
+            _ => {
+                return Err(LookupError(format!(
+                    "polygon vertex[{}] expected [x, y] or {{\"x\", \"y\"}}",
+                    i
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Exact 1D rational Liang-Barsky test for segment `p0..p1` vs convex half-spaces `a*x + b*y <= c`.
+fn segment_intersects_convex_br(
+    p0: [Rat; 2],
+    p1: [Rat; 2],
+    halfspaces: &[(BigRat, BigRat, BigRat)],
+) -> bool {
+    let s0x = BigRat::from_rat(p0[0]);
+    let s0y = BigRat::from_rat(p0[1]);
+    let dx = BigRat::from_rat(p1[0]).sub_br(&s0x);
+    let dy = BigRat::from_rat(p1[1]).sub_br(&s0y);
+    let mut t0 = BigRat::from_i128(0);
+    let mut t1 = BigRat::from_i128(1);
+    for (a, b, c) in halfspaces {
+        let p = a.mul_br(&dx).add_br(&b.mul_br(&dy));
+        let q = c.sub_br(&a.mul_br(&s0x)).sub_br(&b.mul_br(&s0y));
+        if p.is_zero() {
+            if q.num.signum() < 0 {
+                return false;
+            }
+            continue;
+        }
+        let Ok(r) = q.div_br(&p) else {
+            return false;
+        };
+        if p.num.signum() < 0 {
+            if r.cmp_br(&t1) == Ordering::Greater {
+                return false;
+            }
+            if r.cmp_br(&t0) == Ordering::Greater {
+                t0 = r;
+            }
+        } else {
+            if r.cmp_br(&t0) == Ordering::Less {
+                return false;
+            }
+            if r.cmp_br(&t1) == Ordering::Less {
+                t1 = r;
+            }
+        }
+    }
+    t0.cmp_br(&t1) != Ordering::Greater
+}
+
+fn bigrat_to_f64_lossy(br: &BigRat) -> f64 {
+    if br.is_zero() {
+        return 0.0;
+    }
+    if let Ok(r) = br.to_rat() {
+        return r.to_f64();
+    }
+    let sign = if br.num.neg { -1.0 } else { 1.0 };
+    let n_bits = br.num.mag.limbs.len() * 64;
+    let d_bits = br.den.limbs.len() * 64;
+    let shift_n = n_bits.saturating_sub(64) / 64;
+    let shift_d = d_bits.saturating_sub(64) / 64;
+    let top_n = br.num.mag.limbs.get(shift_n).copied().unwrap_or(0) as f64;
+    let top_d = br.den.limbs.get(shift_d).copied().unwrap_or(1).max(1) as f64;
+    let exp_diff = (shift_n as i32 - shift_d as i32) * 64;
+    sign * (top_n / top_d) * 2.0f64.powi(exp_diff)
+}
+
+fn bigrat_in_domain(p: &[BigRat; 2], x_min: Rat, x_max: Rat, y_min: Rat, y_max: Rat) -> bool {
+    let bx0 = BigRat::from_rat(x_min);
+    let bx1 = BigRat::from_rat(x_max);
+    let by0 = BigRat::from_rat(y_min);
+    let by1 = BigRat::from_rat(y_max);
+    p[0].cmp_br(&bx0) != Ordering::Less
+        && p[0].cmp_br(&bx1) != Ordering::Greater
+        && p[1].cmp_br(&by0) != Ordering::Less
+        && p[1].cmp_br(&by1) != Ordering::Greater
+}
+
+fn halfspace_contains_br(hs: &HalfSpace, p: &[BigRat; 2]) -> bool {
+    let lhs = BigRat::from_i128(hs.a)
+        .mul_br(&p[0])
+        .add_br(&BigRat::from_i128(hs.b).mul_br(&p[1]));
+    lhs.cmp_br(&BigRat::from_i128(hs.c)) != Ordering::Greater
+}
+
 /// Exact Liang-Barsky segment-vs-axis-aligned-box intersection in arbitrary-precision `BigRat`.
 fn segment_intersects_box_exact(
     p0: [Rat; 2],
@@ -1445,6 +1697,358 @@ impl Atlas2D {
     /// Exact box-through-cliff reachability query over `[x_lo, x_hi] x [y_lo, y_hi]`.
     /// Returns `invariant = true, escalate = false` iff every point inside the box lies in-domain
     /// and maps to the exact same verdict.
+    /// Exact convex-polygon-through-cliff uncertainty query over an arbitrary CCW/CW convex polygon.
+    /// Rejects degenerate or non-convex polygons fail-closed with zero false invariance.
+    pub fn convex_query(&self, vertices: &[[Rat; 2]]) -> Result<ConvexQueryReport, LookupError> {
+        if vertices.len() < 3 {
+            return Err(LookupError(
+                "convex query polygon requires at least 3 vertices".to_string(),
+            ));
+        }
+        let mut raw_poly: Vec<[BigRat; 2]> = Vec::with_capacity(vertices.len());
+        for &[rx, ry] in vertices {
+            let p = [BigRat::from_rat(rx), BigRat::from_rat(ry)];
+            if let Some(last) = raw_poly.last() {
+                if last[0].cmp_br(&p[0]) == Ordering::Equal
+                    && last[1].cmp_br(&p[1]) == Ordering::Equal
+                {
+                    continue;
+                }
+            }
+            raw_poly.push(p);
+        }
+        if raw_poly.len() > 1 {
+            let first = &raw_poly[0];
+            let last = raw_poly.last().unwrap();
+            if first[0].cmp_br(&last[0]) == Ordering::Equal
+                && first[1].cmp_br(&last[1]) == Ordering::Equal
+            {
+                raw_poly.pop();
+            }
+        }
+        if raw_poly.len() < 3 {
+            return Err(LookupError(
+                "convex query polygon has fewer than 3 distinct vertices".to_string(),
+            ));
+        }
+
+        let mut area2 = polygon_area2_br(&raw_poly);
+        if area2.is_zero() {
+            return Err(LookupError(
+                "convex query polygon has zero area".to_string(),
+            ));
+        }
+        if area2.num.signum() < 0 {
+            raw_poly.reverse();
+            area2 = area2.neg_br();
+        }
+
+        let n = raw_poly.len();
+        let mut poly: Vec<[BigRat; 2]> = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = &raw_poly[(i + n - 1) % n];
+            let cur = &raw_poly[i];
+            let next = &raw_poly[(i + 1) % n];
+            let dx1 = cur[0].sub_br(&prev[0]);
+            let dy1 = cur[1].sub_br(&prev[1]);
+            let dx2 = next[0].sub_br(&cur[0]);
+            let dy2 = next[1].sub_br(&cur[1]);
+            let cross = dx1.mul_br(&dy2).sub_br(&dy1.mul_br(&dx2));
+            let s = cross.num.signum();
+            if s < 0 {
+                return Err(LookupError(format!(
+                    "query polygon is non-convex at vertex {}",
+                    i
+                )));
+            }
+            if s > 0 {
+                poly.push(cur.clone());
+            }
+        }
+        if poly.len() < 3 {
+            return Err(LookupError(
+                "convex query polygon has fewer than 3 strict corners".to_string(),
+            ));
+        }
+
+        let poly_area = bigrat_to_f64_lossy(&area2) * 0.5;
+        let out_verts: Vec<[String; 2]> = vertices
+            .iter()
+            .map(|&[x, y]| [rat_to_string(x), rat_to_string(y)])
+            .collect();
+
+        let partially_outside_domain = !poly
+            .iter()
+            .all(|p| bigrat_in_domain(p, self.x_min, self.x_max, self.y_min, self.y_max));
+
+        let one = BigRat::from_i128(1);
+        let neg_one = BigRat::from_i128(-1);
+        let zero = BigRat::from_i128(0);
+        let q1 = clip_polygon_halfspace(&poly, &one, &zero, &BigRat::from_rat(self.x_max));
+        let q2 =
+            clip_polygon_halfspace(&q1, &neg_one, &zero, &BigRat::from_rat(self.x_min).neg_br());
+        let q3 = clip_polygon_halfspace(&q2, &zero, &one, &BigRat::from_rat(self.y_max));
+        let q_in =
+            clip_polygon_halfspace(&q3, &zero, &neg_one, &BigRat::from_rat(self.y_min).neg_br());
+
+        if q_in.len() < 3 || polygon_area2_br(&q_in).num.signum() <= 0 {
+            let mut touch_verdicts = BTreeSet::new();
+            let mut touches = false;
+            for i in 0..poly.len() {
+                if let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
+                    poly[i][0].to_rat(),
+                    poly[i][1].to_rat(),
+                    poly[(i + 1) % poly.len()][0].to_rat(),
+                    poly[(i + 1) % poly.len()][1].to_rat(),
+                ) {
+                    if segment_intersects_box_exact(
+                        [x0, y0],
+                        [x1, y1],
+                        self.x_min,
+                        self.x_max,
+                        self.y_min,
+                        self.y_max,
+                    ) {
+                        touches = true;
+                        if let Some(ri) = self.classify_exact(x0, y0) {
+                            touch_verdicts.insert(self.regimes[ri].verdict.clone());
+                        }
+                        if let Some(ri) = self.classify_exact(x1, y1) {
+                            touch_verdicts.insert(self.regimes[ri].verdict.clone());
+                        }
+                    }
+                }
+            }
+            if !touches {
+                return Ok(ConvexQueryReport {
+                    graph_id: self.graph_id.clone(),
+                    status: "outsideScope".to_string(),
+                    invariant: false,
+                    escalate: true,
+                    fast_path_locked: false,
+                    partially_outside_domain: true,
+                    vertices: out_verts,
+                    polygon_area: poly_area,
+                    verdict: None,
+                    centroid_verdict: None,
+                    reachable_verdicts: Vec::new(),
+                    verdict_shares: BTreeMap::new(),
+                    convex_entropy_bits: 0.0,
+                    crossed_cliffs: Vec::new(),
+                });
+            }
+            let reachable: Vec<String> = touch_verdicts.into_iter().collect();
+            return Ok(ConvexQueryReport {
+                graph_id: self.graph_id.clone(),
+                status: "cliff_straddling".to_string(),
+                invariant: false,
+                escalate: true,
+                fast_path_locked: false,
+                partially_outside_domain: true,
+                vertices: out_verts,
+                polygon_area: poly_area,
+                verdict: None,
+                centroid_verdict: None,
+                reachable_verdicts: reachable,
+                verdict_shares: BTreeMap::new(),
+                convex_entropy_bits: 0.0,
+                crossed_cliffs: Vec::new(),
+            });
+        }
+
+        let mut q_hs: Vec<(BigRat, BigRat, BigRat)> = Vec::with_capacity(q_in.len());
+        for i in 0..q_in.len() {
+            let p0 = &q_in[i];
+            let p1 = &q_in[(i + 1) % q_in.len()];
+            let a = p1[1].sub_br(&p0[1]);
+            let b = p0[0].sub_br(&p1[0]);
+            let c = a.mul_br(&p0[0]).add_br(&b.mul_br(&p0[1]));
+            q_hs.push((a, b, c));
+        }
+
+        let crossed_cliffs: Vec<BoxCliffHit> = self
+            .cliffs
+            .iter()
+            .filter(|ce| segment_intersects_convex_br(ce.p0, ce.p1, &q_hs))
+            .map(|ce| BoxCliffHit {
+                cliff_edge_index: ce.index,
+                left_verdict: ce.left_verdict.clone(),
+                right_verdict: ce.right_verdict.clone(),
+            })
+            .collect();
+
+        let n_in = BigRat::from_i128(q_in.len() as i128);
+        let mut sx = BigRat::from_i128(0);
+        let mut sy = BigRat::from_i128(0);
+        for p in &q_in {
+            sx = sx.add_br(&p[0]);
+            sy = sy.add_br(&p[1]);
+        }
+        let cx_br = sx.div_br(&n_in)?;
+        let cy_br = sy.div_br(&n_in)?;
+        let centroid_reg = if let (Ok(cx), Ok(cy)) = (cx_br.to_rat(), cy_br.to_rat()) {
+            self.classify_exact(cx, cy)
+        } else {
+            let cpt = [cx_br, cy_br];
+            self.regimes.iter().position(|r| {
+                r.half_spaces
+                    .iter()
+                    .all(|hs| halfspace_contains_br(hs, &cpt))
+            })
+        };
+        let centroid_verdict = centroid_reg.map(|ri| self.regimes[ri].verdict.clone());
+
+        if !partially_outside_domain {
+            if let Some(cri) = centroid_reg {
+                let r = &self.regimes[cri];
+                if vertices
+                    .iter()
+                    .all(|&[vx, vy]| r.strictly_contains_exact(vx, vy))
+                {
+                    let v = r.verdict.clone();
+                    let mut shares = BTreeMap::new();
+                    shares.insert(v.clone(), 1.0);
+                    return Ok(ConvexQueryReport {
+                        graph_id: self.graph_id.clone(),
+                        status: "invariant".to_string(),
+                        invariant: true,
+                        escalate: false,
+                        fast_path_locked: true,
+                        partially_outside_domain: false,
+                        vertices: out_verts,
+                        polygon_area: poly_area,
+                        verdict: Some(v.clone()),
+                        centroid_verdict: Some(v.clone()),
+                        reachable_verdicts: vec![v],
+                        verdict_shares: shares,
+                        convex_entropy_bits: 0.0,
+                        crossed_cliffs,
+                    });
+                }
+            }
+        }
+
+        let q_area2 = polygon_area2_br(&q_in);
+        let mut qx0 = q_in[0][0].clone();
+        let mut qx1 = q_in[0][0].clone();
+        let mut qy0 = q_in[0][1].clone();
+        let mut qy1 = q_in[0][1].clone();
+        for p in &q_in[1..] {
+            if p[0].cmp_br(&qx0) == Ordering::Less {
+                qx0 = p[0].clone();
+            }
+            if p[0].cmp_br(&qx1) == Ordering::Greater {
+                qx1 = p[0].clone();
+            }
+            if p[1].cmp_br(&qy0) == Ordering::Less {
+                qy0 = p[1].clone();
+            }
+            if p[1].cmp_br(&qy1) == Ordering::Greater {
+                qy1 = p[1].clone();
+            }
+        }
+
+        let mut weights: BTreeMap<String, BigRat> = BTreeMap::new();
+        let mut reachable_set = BTreeSet::new();
+        let two_br = BigRat::from_i128(2);
+
+        for r in &self.regimes {
+            if qx1.cmp_br(&BigRat::from_rat(r.x_min)) == Ordering::Less
+                || qx0.cmp_br(&BigRat::from_rat(r.x_max)) == Ordering::Greater
+                || qy1.cmp_br(&BigRat::from_rat(r.y_min)) == Ordering::Less
+                || qy0.cmp_br(&BigRat::from_rat(r.y_max)) == Ordering::Greater
+            {
+                continue;
+            }
+            let mut cur = q_in.clone();
+            for hs in &r.half_spaces {
+                cur = clip_polygon_halfspace(
+                    &cur,
+                    &BigRat::from_i128(hs.a),
+                    &BigRat::from_i128(hs.b),
+                    &BigRat::from_i128(hs.c),
+                );
+                if cur.len() < 3 {
+                    break;
+                }
+            }
+            if cur.len() >= 3 {
+                let a2 = polygon_area2_br(&cur);
+                if a2.num.signum() > 0 {
+                    reachable_set.insert(r.verdict.clone());
+                    let entry = weights
+                        .entry(r.verdict.clone())
+                        .or_insert_with(|| BigRat::from_i128(0));
+                    *entry = entry.add_br(&a2);
+                }
+                for i in 0..cur.len() {
+                    let p0 = &cur[i];
+                    let p1 = &cur[(i + 1) % cur.len()];
+                    if let (Ok(rx), Ok(ry)) = (p0[0].to_rat(), p0[1].to_rat()) {
+                        if let Some(ri) = self.classify_exact(rx, ry) {
+                            reachable_set.insert(self.regimes[ri].verdict.clone());
+                        }
+                    }
+                    let mid_x = p0[0].add_br(&p1[0]).div_br(&two_br)?;
+                    let mid_y = p0[1].add_br(&p1[1]).div_br(&two_br)?;
+                    if let (Ok(rx), Ok(ry)) = (mid_x.to_rat(), mid_y.to_rat()) {
+                        if let Some(ri) = self.classify_exact(rx, ry) {
+                            reachable_set.insert(self.regimes[ri].verdict.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for p in &q_in {
+            if let (Ok(rx), Ok(ry)) = (p[0].to_rat(), p[1].to_rat()) {
+                if let Some(ri) = self.classify_exact(rx, ry) {
+                    reachable_set.insert(self.regimes[ri].verdict.clone());
+                }
+            }
+        }
+        if let Some(ref cv) = centroid_verdict {
+            reachable_set.insert(cv.clone());
+        }
+
+        let mut shares = BTreeMap::new();
+        for v in &reachable_set {
+            let s = weights
+                .get(v)
+                .map(|w| ratio_br_to_f64(w, &q_area2))
+                .unwrap_or(0.0);
+            shares.insert(v.clone(), s);
+        }
+        let reachable: Vec<String> = reachable_set.into_iter().collect();
+        let invariant = reachable.len() == 1 && !partially_outside_domain;
+        let ent = shannon_entropy_bits(&shares);
+
+        Ok(ConvexQueryReport {
+            graph_id: self.graph_id.clone(),
+            status: if invariant {
+                "invariant"
+            } else {
+                "cliff_straddling"
+            }
+            .to_string(),
+            invariant,
+            escalate: !invariant,
+            fast_path_locked: false,
+            partially_outside_domain,
+            vertices: out_verts,
+            polygon_area: poly_area,
+            verdict: if invariant {
+                reachable.first().cloned()
+            } else {
+                None
+            },
+            centroid_verdict,
+            reachable_verdicts: reachable,
+            verdict_shares: shares,
+            convex_entropy_bits: ent,
+            crossed_cliffs,
+        })
+    }
+
     pub fn box_query(
         &self,
         x_lo: Rat,
@@ -1993,5 +2597,58 @@ mod tests {
             built.classify_exact(Rat::from_int(8), Rat::from_int(8)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn convex_query_oblique_hull_invariant_vs_box_and_rejects_nonconvex() {
+        let atlas_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/oblique-risk-atlas2d.json"
+        );
+        let atlas = Atlas2D::from_json_str(&std::fs::read_to_string(atlas_path).unwrap()).unwrap();
+        // Cliff between clear and review is (200/3, 0) -- (0, 75), i.e., 9x + 8y = 600.
+        // Center at (30, 28): 9*30+8*28=494 (clear).
+        // A tilted diamond/strip parallel to the cliff stays strictly inside 'clear',
+        // while its axis-aligned bounding box crosses into 'review'.
+        let hull = vec![
+            [Rat::from_int(40), Rat::from_int(15)],
+            [Rat::from_int(44), Rat::from_int(19)],
+            [Rat::from_int(20), Rat::from_int(41)],
+            [Rat::from_int(16), Rat::from_int(37)],
+        ];
+        let cq = atlas.convex_query(&hull).unwrap();
+        assert!(cq.invariant && !cq.escalate, "{:?}", cq);
+        assert_eq!(cq.verdict.as_deref(), Some("clear"));
+        assert!(cq.crossed_cliffs.is_empty());
+
+        let bx = atlas
+            .box_query(
+                Rat::from_int(16),
+                Rat::from_int(44),
+                Rat::from_int(15),
+                Rat::from_int(41),
+            )
+            .unwrap();
+        assert!(!bx.invariant && bx.escalate, "{:?}", bx);
+
+        // Non-convex dart polygon fails closed.
+        let nonconvex = vec![
+            [Rat::from_int(0), Rat::from_int(0)],
+            [Rat::from_int(10), Rat::from_int(0)],
+            [Rat::from_int(5), Rat::from_int(3)],
+            [Rat::from_int(10), Rat::from_int(10)],
+            [Rat::from_int(0), Rat::from_int(10)],
+        ];
+        assert!(atlas.convex_query(&nonconvex).is_err());
+
+        // Outside scope polygon reports outsideScope.
+        let out_poly = vec![
+            [Rat::from_int(120), Rat::from_int(120)],
+            [Rat::from_int(140), Rat::from_int(120)],
+            [Rat::from_int(130), Rat::from_int(140)],
+        ];
+        let oq = atlas.convex_query(&out_poly).unwrap();
+        assert_eq!(oq.status, "outsideScope");
+        assert!(oq.escalate && !oq.invariant);
     }
 }
