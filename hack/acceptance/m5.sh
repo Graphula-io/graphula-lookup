@@ -52,7 +52,7 @@ st_path = pathlib.Path(sys.argv[2])
 for rel in ("index.html", "style.css", "app.js", "graphula_lookup_ffi.wasm"):
     assert (site_dir / rel).is_file(), f"missing showcase output: {rel}"
 html = st_path.read_text(encoding="utf-8")
-for marker in ("window.__GRAPHULA_WASM_B64__", 'id="ask-input"', 'id="answer-card"'):
+for marker in ("window.__GRAPHULA_WASM_B64__", 'id="scenario-bar"', 'id="engine-summary"'):
     assert marker in html, f"missing showcase marker: {marker}"
 stripped = html.replace("http://www.w3.org/2000/svg", "")
 assert "http://" not in stripped and "https://" not in stripped, "external URL found in standalone showcase"

@@ -14,6 +14,9 @@
     suppress: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
     shed: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
     critical: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
+    clear: { fill: "rgba(52, 211, 153, 0.24)", stroke: "#34d399", dot: "#34d399" },
+    review: { fill: "rgba(251, 191, 36, 0.20)", stroke: "#fbbf24", dot: "#fbbf24" },
+    alert: { fill: "rgba(248, 113, 113, 0.24)", stroke: "#f87171", dot: "#f87171" },
   };
 
   function styleFor(verdict) {
@@ -411,6 +414,46 @@
         )
       );
     }
+
+    convexQuery2d(h, polygonJsonStr) {
+      return this.withBytes(polygonJsonStr, (pp, pl) =>
+        this.takeJson(this.e.gl_index_convex_query_json(h >>> 0, pp, pl))
+      );
+    }
+
+    calibrate2d(pairsJsonl, axName, ayName, alphaStr, shapeCode) {
+      return this.withBytes(pairsJsonl, (pp, pl) =>
+        this.withBytes(axName, (axp, axl) =>
+          this.withBytes(ayName, (ayp, ayl) =>
+            this.withBytes(alphaStr, (ap, al) =>
+              this.takeJson(
+                this.e.gl_calibrate_2d_json(pp, pl, axp, axl, ayp, ayl, ap, al, shapeCode)
+              )
+            )
+          )
+        )
+      );
+    }
+
+    tierEvalCond3d(specStr, tiersStr, rowsJsonl) {
+      return this.withBytes(specStr, (sp, sl) =>
+        this.withBytes(tiersStr, (tp, tl) =>
+          this.withBytes(rowsJsonl, (rp, rl) =>
+            this.takeJson(this.e.gl_cond3d_tier_eval_json(sp, sl, tp, tl, rp, rl))
+          )
+        )
+      );
+    }
+
+    extractFacets(schemaStr, textStr, docId) {
+      return this.withBytes(schemaStr, (sp, sl) =>
+        this.withBytes(textStr, (tp, tl) =>
+          this.withBytes(docId || "doc_1", (ip, il) =>
+            this.takeJson(this.e.gl_extract_facets_json(sp, sl, tp, tl, ip, il))
+          )
+        )
+      );
+    }
   }
 
   function fmtDec(val) {
@@ -501,14 +544,31 @@
       btnCompileCsv: document.getElementById("btn-compile-csv"),
       btnInvalidCsv: document.getElementById("btn-invalid-csv"),
       csvStatus: document.getElementById("csv-status"),
-      askForm: document.getElementById("ask-form"),
-      askInput: document.getElementById("ask-input"),
-      askExamples: document.getElementById("ask-examples"),
-      askBar: document.querySelector(".ask-bar"),
+      scenarioBar: document.getElementById("scenario-bar"),
+      scenarioChips: document.getElementById("scenario-chips"),
       mainWorkspace: document.getElementById("main-workspace"),
-      answerCard: document.getElementById("answer-card"),
-      answerHeadline: document.getElementById("answer-headline"),
-      answerBody: document.getElementById("answer-body"),
+      engineSummary: document.getElementById("engine-summary"),
+      summaryHeadline: document.getElementById("summary-headline"),
+      summaryBody: document.getElementById("summary-body"),
+      convexShapeRow: document.getElementById("convex-shape-row"),
+      convexShapeSelect: document.getElementById("convex-shape-select"),
+      subtabBtns: Array.from(document.querySelectorAll(".subtab-btn")),
+      subtabBatch: document.getElementById("subtab-batch"),
+      tierPanel: document.getElementById("tier-panel"),
+      tierX: document.getElementById("tier-x"),
+      tierY: document.getElementById("tier-y"),
+      tierZ: document.getElementById("tier-z"),
+      btnRunTier: document.getElementById("btn-run-tier"),
+      tierBanner: document.getElementById("tier-banner"),
+      tierReceipt: document.getElementById("tier-receipt"),
+      extractPanel: document.getElementById("extract-panel"),
+      btnExtClean: document.getElementById("btn-ext-clean"),
+      btnExtMissing: document.getElementById("btn-ext-missing"),
+      btnExtConflict: document.getElementById("btn-ext-conflict"),
+      extractInput: document.getElementById("extract-input"),
+      btnRunExtract: document.getElementById("btn-run-extract"),
+      extractBanner: document.getElementById("extract-banner"),
+      extractReceipt: document.getElementById("extract-receipt"),
       boxCard: document.getElementById("box-card"),
       boxDx: document.getElementById("box-dx"),
       boxDy: document.getElementById("box-dy"),
@@ -546,153 +606,177 @@
       llmBatchReceipt: document.getElementById("llm-batch-receipt"),
     };
 
-    const ASK_EXAMPLES = {
-      news3d: [
-        "Should I publish a story with trust 60, velocity 40, age 12?",
-        "trust 60 +/- 6, velocity 40 +/- 6, age 12 +/- 2",
-        "Trust is 15 — can I skip the velocity / LLM check?",
-        "Trust 70 and age 64 hours — can I skip velocity?",
-        "Show the top borderline stories editors need to review",
-        "What flips if we tighten the editorial rules (v1 -> v2)?",
-      ],
-      csv2d: [
-        "Load 20%, error rate 20 bps — what triggers shed?",
-        "Error rate is 80 bps — can I skip checking load?",
-        "Show the closest borderline traffic records",
-      ],
-      covtype3d: [
-        "Elevation 2950, slope 18, fire 1600 — what risk tier?",
-        "Fire is 300m away — can we skip elevation and slope?",
-        "What flips under tightened fire rules (v1 -> v2)?",
-      ],
-      llm_batch: [],
-    };
-
-    function answerToneForVerdict(v) {
-      if (v === "auto_publish" || v === "healthy" || v === "low") return "tone-good";
-      if (v === "suppress" || v === "shed" || v === "critical") return "tone-bad";
-      if (v === "archive_only" || v === "escalate" || v === "elevated") return "tone-warn";
+    function summaryToneForVerdict(v) {
+      if (v === "auto_publish" || v === "healthy" || v === "low" || v === "clear") return "tone-good";
+      if (v === "suppress" || v === "shed" || v === "critical" || v === "alert") return "tone-bad";
+      if (v === "archive_only" || v === "escalate" || v === "elevated" || v === "review") return "tone-warn";
       return "";
     }
 
-    function renderPlainAnswer(headline, lines, tone) {
-      els.answerCard.className = `answer-card ${tone || ""}`.trim();
-      els.answerHeadline.textContent = headline;
-      clearEl(els.answerBody);
+    function renderEngineSummary(headline, lines, tone) {
+      els.engineSummary.className = `engine-summary ${tone || ""}`.trim();
+      els.summaryHeadline.textContent = headline;
+      clearEl(els.summaryBody);
       for (const ln of lines || []) {
         const div = document.createElement("div");
         div.textContent = ln;
-        els.answerBody.appendChild(div);
+        els.summaryBody.appendChild(div);
       }
     }
 
-    function parseQuestion(text, mode) {
-      const q = String(text || "").trim();
-      const targetMap = {
-        publish: "auto_publish",
-        auto_publish: "auto_publish",
-        review: "editor_review",
-        editor_review: "editor_review",
-        archive: "archive_only",
-        archive_only: "archive_only",
-        suppress: "suppress",
-        shed: "shed",
-        healthy: "healthy",
-        throttle: "throttle",
-        escalate: "escalate",
-        low: "low",
-        moderate: "moderate",
-        elevated: "elevated",
-        critical: "critical",
-      };
-      let target = null;
-      for (const [kw, mapped] of Object.entries(targetMap)) {
-        if (new RegExp(`\\b${kw.replace("_", "[ _]")}\\b`, "i").test(q)) {
-          target = mapped;
-          break;
-        }
-      }
-
-      if (/\b(diff|rollout|tighten|flip|flips|v1\s*->\s*v2|v2)\b/i.test(q)) {
-        return { intent: "diff" };
-      }
-      if (/\b(borderline|queue|closest|fragile|cliff[- ]band)\b/i.test(q)) {
-        return { intent: "cliff_band" };
-      }
-
-      const numTok = "([+-]?\\d+(?:\\.\\d+)?(?:/[+-]?\\d+(?:\\.\\d+)?)?)";
-      const pmTok = "(?:\\s*(?:\\+\\/-|±)\\s*([0-9]+(?:\\.[0-9]+)?))?";
-      const matchNamed = (pat) => {
-        const m = q.match(new RegExp(`\\b(?:${pat})\\b\\s*(?:is|of|at|=|:)?\\s*${numTok}${pmTok}`, "i"));
-        if (!m) return { val: null, unc: null };
-        parseRat(m[1]);
-        if (m[2] !== undefined) parseRat(m[2]);
-        return { val: m[1], unc: m[2] !== undefined ? m[2] : null };
-      };
-
-      let xStr = null;
-      let yStr = null;
-      let zStr = null;
-      let dxStr = null;
-      let dyStr = null;
-      let dzStr = null;
-      if (mode === "csv2d") {
-        const mx = matchNamed("load_pct|load|x");
-        const my = matchNamed("error_rate_bps|error_rate|error|bps|y");
-        xStr = mx.val; dxStr = mx.unc;
-        yStr = my.val; dyStr = my.unc;
-      } else if (mode === "covtype3d") {
-        const mx = matchNamed("elevation|elev|x");
-        const my = matchNamed("slope|y");
-        const mz = matchNamed("fire_dist|fire|dist|z");
-        xStr = mx.val; dxStr = mx.unc;
-        yStr = my.val; dyStr = my.unc;
-        zStr = mz.val; dzStr = mz.unc;
-      } else {
-        const mx = matchNamed("source_trust|trust|x");
-        const my = matchNamed("velocity|speed|y");
-        const mz = matchNamed("age_hours|age|hours|z");
-        xStr = mx.val; dxStr = mx.unc;
-        yStr = my.val; dyStr = my.unc;
-        zStr = mz.val; dzStr = mz.unc;
-      }
-
-      if (xStr === null && yStr === null && zStr === null) {
-        const bare = Array.from(q.matchAll(/[+-]?\d+(?:\.\d+)?(?:\/[+-]?\d+(?:\.\d+)?)?/g)).map((m) => {
-          parseRat(m[0]);
-          return m[0];
-        });
-        if (bare.length >= 1) xStr = bare[0];
-        if (bare.length >= 2) yStr = bare[1];
-        if (mode !== "csv2d" && bare.length >= 3) zStr = bare[2];
-      }
-
-      const hasBox = dxStr !== null || dyStr !== null || dzStr !== null;
-      const provided = [xStr, yStr, ...(mode === "csv2d" ? [] : [zStr])].filter((v) => v !== null).length;
-      const needed = mode === "csv2d" ? 2 : 3;
-      const partialCue = /\b(skip|without|missing|early[- ]exit|partial)\b/i.test(q);
-      if (provided > 0 && (provided < needed || partialCue)) {
-        return { intent: "partial", xStr, yStr, zStr, dxStr, dyStr, dzStr, hasBox, target };
-      }
-      if (provided >= needed) {
-        return { intent: "locate", xStr, yStr, zStr, dxStr, dyStr, dzStr, hasBox, target };
-      }
-      return { intent: "help" };
+    function runDiffSnapshot() {
+      if (state.mode === "csv2d") return;
+      const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
+      const diffEps = state.mode === "covtype3d" ? "15" : "5";
+      const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, diffEps, 15);
+      els.diffReceipt.textContent = JSON.stringify(
+        {
+          n_records: d.n_records,
+          flipped_count: d.flipped_count,
+          flip_rate: d.flip_rate,
+          newly_near_cliff_count: d.newly_near_cliff_count,
+          transition_matrix: d.transition_matrix,
+          slab_flips: d.slab_flips,
+        },
+        null,
+        2
+      );
+      renderEngineSummary(
+        `Rollout v1 -> v2 flips ${d.flipped_count} of ${d.n_records} archived records (${(Number(d.flip_rate) * 100).toFixed(1)}%).`,
+        [
+          `${d.newly_near_cliff_count} records moved into the near-cliff watch band.`,
+          "Full transition matrix rendered in Card 4.",
+        ],
+        "tone-warn"
+      );
     }
 
-    function populateAskExamples(mode) {
-      clearEl(els.askExamples);
-      const list = ASK_EXAMPLES[mode] || [];
-      for (const sample of list) {
+    function populateScenarioChips(mode) {
+      clearEl(els.scenarioChips);
+      const defs = {
+        news3d: [
+          {
+            label: "Interior Publish (85, 70, 6)",
+            run: () => {
+              state.query = { x: 85, y: 70, xStr: "85", yStr: "70" };
+              state.z = 6; state.zStr = "6";
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.zSlider.value = "6"; els.zValue.textContent = "6";
+              els.chkX.checked = true; els.chkY.checked = true; els.chkZ.checked = true;
+              refreshSliceAndQueries(false);
+            },
+          },
+          {
+            label: "Borderline Cliff (60, 40, 12)",
+            run: () => {
+              state.query = { x: 60, y: 40, xStr: "60", yStr: "40" };
+              state.z = 12; state.zStr = "12";
+              state.box = { dx: 5, dy: 5, dz: 2 };
+              els.zSlider.value = "12"; els.zValue.textContent = "12";
+              els.chkX.checked = true; els.chkY.checked = true; els.chkZ.checked = true;
+              refreshSliceAndQueries(false);
+            },
+          },
+          {
+            label: "Early-Exit: trust=15 (skip y,z)",
+            run: () => {
+              state.query = { x: 15, y: state.query.y, xStr: "15", yStr: state.query.yStr ?? "40" };
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.chkX.checked = true; els.chkY.checked = false; els.chkZ.checked = false;
+              runPointInspection(true);
+              renderEngineSummary(
+                'Early-Exit Locked: "suppress" from source_trust=15 alone.',
+                ["Missing velocity and age_hours cannot change the outcome (0 false certainty)."],
+                "tone-good"
+              );
+            },
+          },
+          {
+            label: "Early-Exit: trust=70, age=64",
+            run: () => {
+              state.query = { x: 70, y: state.query.y, xStr: "70", yStr: state.query.yStr ?? "40" };
+              state.z = 64; state.zStr = "64";
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.zSlider.value = "64"; els.zValue.textContent = "64";
+              els.chkX.checked = true; els.chkY.checked = false; els.chkZ.checked = true;
+              refreshSliceAndQueries(true);
+              renderEngineSummary(
+                'Early-Exit Locked: "archive_only" from source_trust=70, age_hours=64.',
+                ["Velocity enrichment can be skipped with 0 false certainty."],
+                "tone-good"
+              );
+            },
+          },
+          { label: "Rollout Diff v1 -> v2", run: runDiffSnapshot },
+        ],
+        csv2d: [
+          {
+            label: "Tiered SLO CSV (20, 20)",
+            run: () => {
+              state.csvSource = "csv";
+              state.query = { x: 20, y: 20, xStr: "20", yStr: "20" };
+              state.box = { dx: 5, dy: 5, dz: 0 };
+              els.convexShapeSelect.value = "box";
+              els.csvEditor.value = presets.csv2d.rulesCsv;
+              compileCsvMode(els.csvEditor.value);
+            },
+          },
+          {
+            label: "Early-Exit: error_rate=80",
+            run: () => {
+              state.csvSource = "csv";
+              state.query = { x: 20, y: 80, xStr: "20", yStr: "80" };
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.chkX.checked = false; els.chkY.checked = true;
+              runPointInspection(true);
+              renderEngineSummary(
+                'Early-Exit Locked: "shed" from error_rate_bps=80 alone.',
+                ["Checking load_pct is unnecessary (0 false certainty)."],
+                "tone-good"
+              );
+            },
+          },
+          {
+            label: "Oblique Risk: Hull vs Box",
+            run: () => loadObliqueDemo(),
+          },
+        ],
+        covtype3d: [
+          {
+            label: "Interior Terrain (2950, 18, 1600)",
+            run: () => {
+              state.query = { x: 2950, y: 18, xStr: "2950", yStr: "18" };
+              state.z = 1600; state.zStr = "1600";
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.zSlider.value = "1600"; els.zValue.textContent = "1600";
+              refreshSliceAndQueries(false);
+            },
+          },
+          {
+            label: "Early-Exit: fire_dist=300m",
+            run: () => {
+              state.z = 300; state.zStr = "300";
+              state.box = { dx: 0, dy: 0, dz: 0 };
+              els.zSlider.value = "300"; els.zValue.textContent = "300";
+              els.chkX.checked = false; els.chkY.checked = false; els.chkZ.checked = true;
+              refreshSliceAndQueries(true);
+              renderEngineSummary(
+                'Early-Exit Locked: "critical" from fire_dist=300m alone.',
+                ["Elevation and slope cannot alter the verdict (0 false certainty)."],
+                "tone-good"
+              );
+            },
+          },
+          { label: "Tightened Fire Diff v1 -> v2", run: runDiffSnapshot },
+        ],
+      };
+      for (const sc of defs[mode] || []) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "z-chip";
-        btn.textContent = sample;
-        btn.addEventListener("click", () => {
-          els.askInput.value = sample;
-          runQuestion(sample);
-        });
-        els.askExamples.appendChild(btn);
+        btn.textContent = sc.label;
+        btn.addEventListener("click", sc.run);
+        els.scenarioChips.appendChild(btn);
       }
     }
 
@@ -719,6 +803,9 @@
       specVersion: 0,
       box: { dx: 0, dy: 0, dz: 0 },
       lastBoxRes: null,
+      lastConvexVerts: null,
+      csvSource: "csv",
+      calTemplates: { box: null, diamond: null, hull: null },
       lastLocRes: null,
       lastCfRes: null,
       lastNaiveNbrs: [],
@@ -908,8 +995,26 @@
         svg.appendChild(svgEl("circle", { cx: txPx, cy: tyPx, r: 6.2, fill: "#38bdf8", stroke: "#ffffff", "stroke-width": 1.5 }));
       }
 
-      // Uncertainty box overlay (exact M7 box-query / cond3d-box projection)
-      if (state.box && (state.box.dx > 0 || state.box.dy > 0)) {
+      // Uncertainty region overlay (exact polygon hull in 2D convex mode or box rectangle)
+      if (state.mode === "csv2d" && Array.isArray(state.lastConvexVerts) && state.lastConvexVerts.length >= 3) {
+        const isInv = Boolean(state.lastBoxRes && state.lastBoxRes.invariant && !state.lastBoxRes.partially_outside_domain);
+        const isOut = Boolean(state.lastBoxRes && state.lastBoxRes.status === "outsideScope");
+        const ptsAttr = state.lastConvexVerts
+          .map(([vx, vy]) => {
+            const [px, py] = toPx(Math.max(b.xMin, Math.min(b.xMax, ratToNum(vx))), Math.max(b.yMin, Math.min(b.yMax, ratToNum(vy))));
+            return `${px.toFixed(1)},${py.toFixed(1)}`;
+          })
+          .join(" ");
+        svg.appendChild(
+          svgEl("polygon", {
+            points: ptsAttr,
+            fill: isOut ? "rgba(248,113,113,0.18)" : (isInv ? "rgba(52,211,153,0.20)" : "rgba(251,191,36,0.18)"),
+            stroke: isOut ? "#f87171" : (isInv ? "#34d399" : "#f87171"),
+            "stroke-width": 2.4,
+            "stroke-dasharray": isInv ? "" : "6 3",
+          })
+        );
+      } else if (state.box && (state.box.dx > 0 || state.box.dy > 0)) {
         const bx0 = Math.max(b.xMin, state.query.x - state.box.dx);
         const bx1 = Math.min(b.xMax, state.query.x + state.box.dx);
         const by0 = Math.max(b.yMin, state.query.y - state.box.dy);
@@ -1055,10 +1160,10 @@
         } else if (cfRes) {
           lines.push(`No shift needed (or target "${cfRes.target_verdict}" unreachable on this slice).`);
         }
-        renderPlainAnswer(
+        renderEngineSummary(
           `Answer: Verdict is "${qVerdict}" at (${xStr}, ${yStr}${state.mode === "csv2d" ? "" : ", " + zStr}).`,
           lines,
-          answerToneForVerdict(qVerdict)
+          summaryToneForVerdict(qVerdict)
         );
       }
     }
@@ -1097,6 +1202,72 @@
     function runBoxCheck(skipRedraw) {
       if (!wasm) return null;
       syncBoxSlidersUi();
+      const shape = state.mode === "csv2d" ? (els.convexShapeSelect ? els.convexShapeSelect.value : "box") : "box";
+      state.lastConvexVerts = null;
+
+      // 2D convex polygon path (Diamond l_1 or Calibrated 8-gon Hull)
+      if (state.mode === "csv2d" && shape !== "box" && (Number(state.box.dx) > 0 || Number(state.box.dy) > 0)) {
+        const dx = Number(state.box.dx) || 0;
+        const dy = Number(state.box.dy) || 0;
+        let polyPts = null;
+        if (shape === "diamond") {
+          const sx = Math.max(1, dx);
+          const sy = Math.max(1, dy);
+          polyPts = [
+            [fmtDec(state.query.x + sx), fmtDec(state.query.y)],
+            [fmtDec(state.query.x), fmtDec(state.query.y + sy)],
+            [fmtDec(state.query.x - sx), fmtDec(state.query.y)],
+            [fmtDec(state.query.x), fmtDec(state.query.y - sy)],
+          ];
+        } else if (shape === "hull" && state.calTemplates && state.calTemplates.hull) {
+          const scaleF = Math.max(0.25, dx / 10.0);
+          polyPts = state.calTemplates.hull.map(([vx, vy]) => [
+            fmtDec(state.query.x + ratToNum(vx) * scaleF),
+            fmtDec(state.query.y + ratToNum(vy) * scaleF),
+          ]);
+        } else {
+          // Generic oblique oriented octagon around (x, y) when no oblique calibration template is loaded
+          const sx = Math.max(1, dx);
+          const sy = Math.max(1, dy);
+          const c = sx * 0.45;
+          const d = sy * 0.45;
+          polyPts = [
+            [fmtDec(state.query.x + sx), fmtDec(state.query.y - d)],
+            [fmtDec(state.query.x + d), fmtDec(state.query.y - sy)],
+            [fmtDec(state.query.x - c), fmtDec(state.query.y - c)],
+            [fmtDec(state.query.x - sx), fmtDec(state.query.y + d)],
+            [fmtDec(state.query.x - d), fmtDec(state.query.y + sy)],
+            [fmtDec(state.query.x + c), fmtDec(state.query.y + c)],
+          ];
+        }
+        try {
+          const res = wasm.convexQuery2d(state.handle2d, JSON.stringify(polyPts));
+          state.lastBoxRes = res;
+          state.lastConvexVerts = polyPts;
+          const sharesStr = fmtShares(res.verdict_shares);
+          const entStr = Number(res.convex_entropy_bits || 0).toFixed(3);
+          if (res.status === "outsideScope") {
+            els.boxBanner.className = "partial-banner err";
+            els.boxBanner.textContent = "OUTSIDE SCOPE — convex polygon lies outside policy domain.";
+          } else if (res.invariant && !res.partially_outside_domain) {
+            els.boxBanner.className = "partial-banner early";
+            els.boxBanner.textContent = `CONVEX INVARIANT (${shape}) — "${res.verdict}" locked; skip LLM (area=${Number(res.polygon_area || 0).toFixed(1)})`;
+          } else {
+            els.boxBanner.className = "partial-banner open";
+            els.boxBanner.textContent = `CONVEX STRADDLING (${shape}) — escalate to LLM (H=${entStr} bits | ${sharesStr})`;
+          }
+          els.boxReceipt.textContent = JSON.stringify(res, null, 2);
+          if (!skipRedraw && state.lastLocRes) {
+            renderCanvas(state.lastLocRes, state.lastCfRes, state.lastNaiveNbrs);
+          }
+          return res;
+        } catch (err) {
+          els.boxBanner.className = "partial-banner err";
+          els.boxBanner.textContent = `CONVEX ERROR: ${err.message || err}`;
+          return null;
+        }
+      }
+
       const dx = Number(state.box.dx) || 0;
       const dy = Number(state.box.dy) || 0;
       const dz = state.mode === "csv2d" ? 0 : (Number(state.box.dz) || 0);
@@ -1299,168 +1470,6 @@
         els.cliffList.appendChild(row);
       }
       return { hits: cb.hits || [], total_hits: cb.total_hits, eps: cb.eps };
-    }
-
-    function runQuestion(text) {
-      if (!wasm) return;
-      try {
-        const parsed = parseQuestion(text, state.mode);
-        if (parsed.intent === "help") {
-          renderPlainAnswer(
-            "Could not parse coordinates from that question — try naming values like:",
-            [
-              state.mode === "news3d"
-                ? 'Example: "trust 60, velocity 40, age 12" or "trust 15 skip LLM" or "borderline queue" or "diff v1 v2".'
-                : state.mode === "csv2d"
-                ? 'Example: "load 20, error 20 shed" or "error 80 skip load" or "borderline".'
-                : 'Example: "elevation 2950, slope 18, fire 1600" or "fire 300 skip" or "diff v1 v2".',
-            ],
-            "tone-warn"
-          );
-          return;
-        }
-
-        if (parsed.intent === "diff") {
-          if (state.mode === "csv2d") {
-            renderPlainAnswer(
-              "Rollout diff compares 3D policies — switch to Tab 1 (News 3D) or Tab 3 (Forest Covertype).",
-              ["Use the CSV editor on the right in Tab 2 to edit rules and recompile live in WASM."],
-              "tone-warn"
-            );
-            return;
-          }
-          const preset = state.mode === "covtype3d" ? presets.covtype3d : presets.news3d;
-          const diffEps = state.mode === "covtype3d" ? "15" : "5";
-          const d = wasm.cond3dDiff(preset.v1SpecStr, preset.v2SpecStr, preset.recordsJsonl, diffEps, 15);
-          els.diffReceipt.textContent = JSON.stringify(
-            {
-              n_records: d.n_records,
-              flipped_count: d.flipped_count,
-              flip_rate: d.flip_rate,
-              newly_near_cliff_count: d.newly_near_cliff_count,
-              transition_matrix: d.transition_matrix,
-              slab_flips: d.slab_flips,
-            },
-            null,
-            2
-          );
-          const topMoves = Object.entries(d.transition_matrix || {})
-            .filter(([k]) => !k.startsWith("same") && k.split("->")[0] !== k.split("->")[1])
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 3)
-            .map(([k, v]) => `${k} (${v})`)
-            .join(", ");
-          renderPlainAnswer(
-            `Answer: Tightening v1 -> v2 flips ${d.flipped_count} of ${d.n_records} archived records (${(Number(d.flip_rate) * 100).toFixed(1)}%).`,
-            [
-              topMoves ? `Largest shifts: ${topMoves}.` : "Inspect full transition counts in Panel 4 on the right.",
-              `${d.newly_near_cliff_count} records moved into the near-cliff watch band.`,
-            ],
-            "tone-warn"
-          );
-          return;
-        }
-
-        if (parsed.intent === "cliff_band") {
-          const cb = runCliffBandQueue();
-          const topPreview = (cb && cb.hits ? cb.hits : [])
-            .slice(0, 3)
-            .map((h) => `${h.id} (${h.verdict} -> ${h.target_verdict}, dist=${Number(h.cliff_dist).toFixed(2)})`)
-            .join("; ");
-          renderPlainAnswer(
-            `Answer: ${cb ? cb.total_hits : 0} records sit inside borderline radius eps=${cb ? cb.eps : state.eps} on this slice.`,
-            [
-              topPreview ? `Closest to flipping: ${topPreview}.` : "Drag eps wider or change the z slice to inspect nearby records.",
-              "Click any item in Panel 3 on the right to inspect its neighbors and counterfactual fix.",
-            ],
-            "tone-warn"
-          );
-          return;
-        }
-
-        if (parsed.xStr !== null) {
-          state.query.xStr = parsed.xStr;
-          state.query.x = ratToNum(parsed.xStr);
-        }
-        if (parsed.yStr !== null) {
-          state.query.yStr = parsed.yStr;
-          state.query.y = ratToNum(parsed.yStr);
-        }
-        if (parsed.zStr !== null && state.mode !== "csv2d") {
-          state.zStr = parsed.zStr;
-          state.z = ratToNum(parsed.zStr);
-          els.zSlider.value = String(state.z);
-          els.zValue.textContent = parsed.zStr;
-        }
-        if (parsed.target && Array.from(els.targetSelect.options).some((o) => o.value === parsed.target)) {
-          state.target = parsed.target;
-          els.targetSelect.value = state.target;
-        }
-
-        if (parsed.intent === "partial") {
-          els.chkX.checked = parsed.xStr !== null;
-          els.chkY.checked = parsed.yStr !== null;
-          if (state.mode !== "csv2d") els.chkZ.checked = parsed.zStr !== null;
-          if (state.mode !== "csv2d" && parsed.zStr !== null) {
-            refreshSliceAndQueries(true);
-          } else {
-            runPointInspection(true);
-          }
-          const partRes = runPartialCheck();
-          const missing = (partRes && (partRes.missing_axes || (partRes.missing_axis ? [partRes.missing_axis] : []))) || [];
-          if (partRes && partRes.early_exit) {
-            renderPlainAnswer(
-              `Answer: YES — verdict "${partRes.verdict}" is already locked; skip ${missing.join(", ") || "remaining checks"}!`,
-              [
-                "With 0 false certainties, every possible value of the missing signal still lands in this exact regime.",
-                "See exact partial proof in Panel 2 on the right.",
-              ],
-              "tone-good"
-            );
-          } else if (partRes && partRes.status === "determined") {
-            renderPlainAnswer(
-              `Answer: Verdict "${partRes.verdict}" is determined (all axes provided).`,
-              ["See exact receipt in Panel 2 on the right."],
-              answerToneForVerdict(partRes.verdict)
-            );
-          } else if (partRes && partRes.status === "outsideScope") {
-            renderPlainAnswer(
-              "FAIL-CLOSED: Provided axes lie outside the policy domain.",
-              ["Clamp inputs inside the declared axis range."],
-              "tone-bad"
-            );
-          } else {
-            const avail = (partRes && (partRes.reachable_verdicts || partRes.possible_verdicts)) || [];
-            renderPlainAnswer(
-              `Answer: WAIT — missing ${missing.join(", ") || "fields"} can still change the outcome.`,
-              [
-                `Possible verdicts right now: [${avail.join(", ")}].`,
-                partRes && partRes.intervals_1d
-                  ? `Exact thresholds computed along ${partRes.intervals_1d_axis} (see Panel 2 on the right).`
-                  : "Cannot safely skip downstream enrichment without risking wrong classification.",
-              ],
-              "tone-warn"
-            );
-          }
-          return;
-        }
-
-        if (parsed.dxStr !== null) state.box.dx = Number(parsed.dxStr);
-        if (parsed.dyStr !== null) state.box.dy = Number(parsed.dyStr);
-        if (parsed.dzStr !== null && state.mode !== "csv2d") state.box.dz = Number(parsed.dzStr);
-        if (parsed.hasBox) syncBoxSlidersUi();
-
-        els.chkX.checked = true;
-        els.chkY.checked = true;
-        if (state.mode !== "csv2d") {
-          els.chkZ.checked = true;
-          refreshSliceAndQueries(false);
-        } else {
-          runPointInspection(false);
-        }
-      } catch (err) {
-        renderPlainAnswer("FAIL-CLOSED: Query rejected", [err.message || String(err)], "tone-bad");
-      }
     }
 
     function refreshSliceAndQueries(skipAnswerSync) {
@@ -1759,7 +1768,7 @@
           els.chkZ.checked = p.age_hours !== null && p.age_hours !== undefined;
           syncBoxSlidersUi();
           refreshSliceAndQueries(true);
-          renderPlainAnswer(
+          renderEngineSummary(
             `Inspected ${meta.id}: "${meta.headline}"`,
             [
               !item.escalate
@@ -1795,7 +1804,7 @@
 
       const isLlm = mode === "llm_batch";
       els.mainWorkspace.classList.toggle("hidden", isLlm);
-      els.askBar.classList.toggle("hidden", isLlm);
+      els.scenarioBar.classList.toggle("hidden", isLlm);
       els.llmBatchPanel.classList.toggle("hidden", !isLlm);
       if (isLlm) {
         runLlmBatchEval();
@@ -1806,6 +1815,7 @@
       const isCov = mode === "covtype3d";
       els.sliceControls.classList.toggle("hidden", is2d);
       els.csvCard.classList.toggle("hidden", !is2d);
+      els.convexShapeRow.classList.toggle("hidden", !is2d);
       els.diffCard.classList.toggle("hidden", is2d);
       els.scorecardPanel.classList.toggle("hidden", !isCov);
       els.chkZ.parentElement.classList.toggle("hidden", is2d);
@@ -1833,8 +1843,7 @@
         state.query = { x: 20, y: 20, xStr: "20", yStr: "20" };
         state.eps = 6;
         els.epsSlider.value = "6";
-        populateAskExamples("csv2d");
-        els.askInput.value = ASK_EXAMPLES.csv2d[0];
+        populateScenarioChips("csv2d");
         if (!els.csvEditor.value.trim()) els.csvEditor.value = presets.csv2d.rulesCsv;
         compileCsvMode(els.csvEditor.value);
         return;
@@ -1902,17 +1911,12 @@
       els.zSlider.value = String(state.z);
       els.zValue.textContent = state.zStr;
       els.epsSlider.value = String(state.eps);
-      populateAskExamples(mode);
-      els.askInput.value = (ASK_EXAMPLES[mode] && ASK_EXAMPLES[mode][0]) || "";
+      populateScenarioChips(mode);
       els.diffReceipt.textContent = 'Press "Run WASM v1 -> v2 Diff" to audit flips across archived records.';
       refreshSliceAndQueries();
     }
 
     // Bind UI events
-    els.askForm.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      runQuestion(els.askInput.value);
-    });
     for (const btn of els.tabs) {
       btn.addEventListener("click", () => switchMode(btn.dataset.mode));
     }
@@ -2004,10 +2008,128 @@
       applyLiveThreshold(v1);
     });
 
+    function loadObliqueDemo() {
+      if (!wasm || !presets.oblique2d) return;
+      const ob = presets.oblique2d;
+      const atlasObj = JSON.parse(ob.atlasJson);
+      if (state.handle2d) wasm.freeIndex2d(state.handle2d);
+      state.handle2d = wasm.newIndex2d(ob.atlasJson, ob.recordsJsonl);
+      state.atlas2d = atlasObj;
+      state.csvSource = "oblique";
+      state.axBounds = {
+        xMin: 0, xMax: 100, yMin: 0, yMax: 100,
+        xName: atlasObj.axis_x || "signal_a",
+        yName: atlasObj.axis_y || "signal_b",
+        zName: "",
+      };
+      state.records = parseJsonlRecords(ob.recordsJsonl, state.axBounds.xName, state.axBounds.yName, null);
+      state.exactVerdictsByIdx = state.records.map((r) => {
+        const loc = wasm.locate2d(state.handle2d, String(r.raw[state.axBounds.xName] ?? r.x), String(r.raw[state.axBounds.yName] ?? r.y), 0);
+        return loc.verdict || "outsideScope";
+      });
+      populateTargets(["clear", "review", "alert"], "review");
+      const calHull = wasm.calibrate2d(ob.calPairsJsonl, "signal_a", "signal_b", "0.10", 2);
+      const calBox = wasm.calibrate2d(ob.calPairsJsonl, "signal_a", "signal_b", "0.10", 0);
+      state.calTemplates.hull = calHull.template_vertices;
+      state.calTemplates.box = calBox.template_vertices;
+      state.query = { x: 30, y: 28, xStr: "30", yStr: "28" };
+      state.box = { dx: 10, dy: 12, dz: 0 };
+      els.convexShapeSelect.value = "hull";
+      configureBoxSliderRanges();
+      els.csvStatus.className = "partial-banner early";
+      els.csvStatus.textContent = `Calibrated 8-gon hull area=${Number(calHull.template_area).toFixed(1)} vs box area=${Number(calBox.template_area).toFixed(1)} (cov=${(calHull.empirical_cal_coverage * 100).toFixed(1)}%)`;
+      runPointInspection(true);
+      runCliffBandQueue();
+      renderEngineSummary(
+        `Oblique Risk (2D): calibrated 8-gon hull area ${Number(calHull.template_area).toFixed(1)} vs. box area ${Number(calBox.template_area).toFixed(1)}.`,
+        [
+          "Toggle '2D region shape' in Card 5 between Box (l_inf), Diamond (l_1), and Calibrated Hull (8-gon).",
+          "At (30, 28) the tilted 8-gon hull avoids the oblique cliff where a rectangle spills across.",
+        ],
+        "tone-good"
+      );
+    }
+
+    function switchPipelineSubtab(tab) {
+      for (const b of els.subtabBtns) b.classList.toggle("active", b.dataset.subtab === tab);
+      els.subtabBatch.classList.toggle("hidden", tab !== "batch");
+      els.tierPanel.classList.toggle("hidden", tab !== "tiers");
+      els.extractPanel.classList.toggle("hidden", tab !== "extract");
+      if (tab === "tiers") runTierEvalUi();
+      if (tab === "extract") runExtractUi();
+    }
+
+    function runTierEvalUi() {
+      if (!wasm) return;
+      const tiers = {
+        source_trust: els.tierX.value || null,
+        velocity: els.tierY.value || null,
+        age_hours: els.tierZ.value || null,
+      };
+      const rowJsonl = JSON.stringify({ id: "tier_q1", tiers }) + "\n";
+      const t0 = performance.now();
+      const rep = wasm.tierEvalCond3d(presets.news3d.v1SpecStr, presets.newsTiersJson, rowJsonl);
+      const ms = (performance.now() - t0).toFixed(2);
+      const it = rep.items[0];
+      if (it.coarse_early_exit) {
+        els.tierBanner.className = "partial-banner early";
+        els.tierBanner.textContent = `LEVEL-0 EARLY EXIT (${ms} ms) — verdict "${it.verdict}" settled from coarse tiers alone!`;
+      } else if (it.resolved) {
+        els.tierBanner.className = "partial-banner early";
+        els.tierBanner.textContent = `RESOLVED AT LEVEL ${it.resolved_at_level} (${ms} ms) — verdict "${it.verdict}"`;
+      } else {
+        els.tierBanner.className = "partial-banner open";
+        els.tierBanner.textContent = `NEEDS REFINEMENT (${ms} ms) — drill down on [${(it.refine_axes || []).join(", ")}] | reachable: [${(it.reachable_verdicts || []).join(", ")}]`;
+      }
+      els.tierReceipt.textContent = JSON.stringify(rep, null, 2);
+    }
+
+    function runExtractUi() {
+      if (!wasm) return;
+      if (!els.extractInput.value.trim() && presets.extractSamples) {
+        els.extractInput.value = presets.extractSamples.conflict;
+      }
+      const t0 = performance.now();
+      const ext = wasm.extractFacets(presets.newsExtractSchemaJson, els.extractInput.value, "bullet_1");
+      const batchRow = JSON.stringify(ext.feature_row) + "\n";
+      const ev = wasm.batchEvalCond3d(presets.news3d.v1SpecStr, "", batchRow, 0);
+      const ms = (performance.now() - t0).toFixed(2);
+      const item = ev.items[0];
+      if (!item.escalate) {
+        els.extractBanner.className = "partial-banner early";
+        els.extractBanner.textContent = `$0 AI SKIP (${ms} ms) — ${item.early_exit ? "partial early-exit" : "invariant"} -> "${item.verdict}" (${ext.provenance.length} verified spans, ${ext.conflicts.length} conflicts)`;
+      } else {
+        els.extractBanner.className = "partial-banner open";
+        els.extractBanner.textContent = `ESCALATE (${ms} ms) — ${item.status} | reachable: [${(item.reachable_verdicts || []).join(", ")}] (${ext.conflicts.length} conflicts widened to interval)`;
+      }
+      els.extractReceipt.textContent = JSON.stringify({ extract: ext, gate_eval: item }, null, 2);
+    }
+
     els.btnRunLlmBatch.addEventListener("click", runLlmBatchEval);
     els.llmCalPreset.addEventListener("change", runLlmBatchEval);
     els.llmCompareV2.addEventListener("change", runLlmBatchEval);
     els.llmDriftedOnly.addEventListener("change", runLlmBatchEval);
+    els.convexShapeSelect.addEventListener("change", () => runBoxCheck(false));
+    for (const b of els.subtabBtns) {
+      b.addEventListener("click", () => switchPipelineSubtab(b.dataset.subtab));
+    }
+    for (const s of [els.tierX, els.tierY, els.tierZ]) {
+      s.addEventListener("change", runTierEvalUi);
+    }
+    els.btnRunTier.addEventListener("click", runTierEvalUi);
+    els.btnExtClean.addEventListener("click", () => {
+      els.extractInput.value = presets.extractSamples.clean;
+      runExtractUi();
+    });
+    els.btnExtMissing.addEventListener("click", () => {
+      els.extractInput.value = presets.extractSamples.missing;
+      runExtractUi();
+    });
+    els.btnExtConflict.addEventListener("click", () => {
+      els.extractInput.value = presets.extractSamples.conflict;
+      runExtractUi();
+    });
+    els.btnRunExtract.addEventListener("click", runExtractUi);
 
     els.svg.addEventListener("click", (ev) => {
       const rect = els.svg.getBoundingClientRect();

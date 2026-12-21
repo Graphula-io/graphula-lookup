@@ -80,7 +80,7 @@ body {
   border-color: var(--accent);
 }
 
-.ask-bar {
+.scenario-bar {
   margin: 14px 20px 0;
   padding: 14px 16px;
   background: var(--panel);
@@ -90,50 +90,30 @@ body {
   flex-direction: column;
   gap: 10px;
 }
-.ask-header {
+.scenario-header {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
-.ask-header strong { font-size: 14px; }
-.ask-form {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-}
-#ask-input {
-  flex: 1;
-  min-width: 180px;
-  padding: 9px 12px;
-  background: #0a0f16;
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font-family: var(--sans);
-  font-size: 13px;
-}
-#ask-input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-.answer-card {
+.scenario-header strong { font-size: 14px; }
+.engine-summary {
   background: #0a0f16;
   border: 1px solid var(--border);
   border-left: 4px solid var(--accent);
   border-radius: 8px;
   padding: 10px 14px;
 }
-.answer-card.tone-good { border-left-color: var(--good); }
-.answer-card.tone-warn { border-left-color: var(--warn); }
-.answer-card.tone-bad { border-left-color: var(--bad); }
-.answer-headline {
+.engine-summary.tone-good { border-left-color: var(--good); }
+.engine-summary.tone-warn { border-left-color: var(--warn); }
+.engine-summary.tone-bad { border-left-color: var(--bad); }
+.summary-headline {
   font-size: 14px;
   font-weight: 700;
   margin-bottom: 4px;
 }
-.answer-body {
+.summary-body {
   font-size: 13px;
   color: var(--muted);
   display: flex;
@@ -412,6 +392,36 @@ th { color: var(--muted); font-weight: 600; }
   font-size: 12px;
   color: var(--accent);
   margin-bottom: 6px;
+}
+
+.subtab-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+.subtab-btn {
+  background: var(--panel-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.subtab-btn.active {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--text);
+  border-color: var(--accent);
+}
+.tier-controls {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 10px 0;
 }
 
 .hidden { display: none !important; }

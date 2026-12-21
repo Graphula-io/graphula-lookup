@@ -173,6 +173,45 @@ def _llm_batch_preset() -> List[Dict[str, Any]]:
     ]
 
 
+def _oblique_cal_pairs_jsonl() -> str:
+    rows: List[str] = []
+    for i in range(48):
+        t = (i % 16) - 8
+        n = (i % 5) - 2
+        # Strongly anti-correlated along oblique risk cliff slope
+        rx = t * 2
+        ry = int(round(-t * 2.2)) + n
+        rows.append(
+            json.dumps(
+                {
+                    "id": f"cal_{i:02d}",
+                    "actual": {"signal_a": str(rx), "signal_b": str(ry)},
+                    "predicted": {"signal_a": "0", "signal_b": "0"},
+                },
+                separators=(",", ":"),
+            )
+        )
+    return "\n".join(rows) + "\n"
+
+
+def _extract_samples() -> Dict[str, str]:
+    return {
+        "clean": (
+            "| source | trust | velocity | age |\n"
+            "| --- | --- | --- | --- |\n"
+            "| wire_a | 86 pts | 74 % | 5 hours |\n"
+        ),
+        "missing": (
+            "Dispatch note:\n"
+            "source_trust: 14 pts, velocity: n/a, age_hours: unknown\n"
+        ),
+        "conflict": (
+            "Initial alert — trust: 58 +/- 2, velocity: 52..62, age: 4h\n"
+            "Update: trust = 70\n"
+        ),
+    }
+
+
 def build_presets(covtype_sample: Path | None) -> Dict[str, Any]:
     return {
         "news3d": {
@@ -184,8 +223,21 @@ def build_presets(covtype_sample: Path | None) -> Dict[str, Any]:
             "rulesCsv": (ROOT / "fixtures" / "tiered-slo-rules.csv").read_text(encoding="utf-8"),
             "recordsJsonl": (ROOT / "fixtures" / "sample-records.jsonl").read_text(encoding="utf-8"),
         },
+        "oblique2d": {
+            "atlasJson": (ROOT / "fixtures" / "oblique-risk-atlas2d.json").read_text(encoding="utf-8"),
+            "recordsJsonl": (
+                '{"id":"ob_01","signal_a":"25","signal_b":"25"}\n'
+                '{"id":"ob_02","signal_a":"40","signal_b":"20"}\n'
+                '{"id":"ob_03","signal_a":"55","signal_b":"45"}\n'
+                '{"id":"ob_04","signal_a":"75","signal_b":"60"}\n'
+            ),
+            "calPairsJsonl": _oblique_cal_pairs_jsonl(),
+        },
         "covtype3d": _covtype_default_specs_and_records(covtype_sample),
         "llmBatch": _llm_batch_preset(),
+        "newsTiersJson": (ROOT / "fixtures" / "news-triage-3d-tiers.json").read_text(encoding="utf-8"),
+        "newsExtractSchemaJson": (ROOT / "fixtures" / "news-triage-extract-schema.json").read_text(encoding="utf-8"),
+        "extractSamples": _extract_samples(),
     }
 
 

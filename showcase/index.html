@@ -20,24 +20,20 @@
 
   <nav class="mode-tabs" aria-label="Showcase modes">
     <button class="tab-btn active" data-mode="news3d" type="button">1. News &amp; Archive Triage (3D)</button>
-    <button class="tab-btn" data-mode="csv2d" type="button">2. Live CSV Rule Compiler (2D)</button>
+    <button class="tab-btn" data-mode="csv2d" type="button">2. Live Rules &amp; Oblique Convex Hull (2D)</button>
     <button class="tab-btn" data-mode="covtype3d" type="button">3. USFS Forest Covertype (581k Scorecard)</button>
-    <button class="tab-btn" data-mode="llm_batch" type="button">4. LLM + Lookup Escalation (Batch-Eval)</button>
+    <button class="tab-btn" data-mode="llm_batch" type="button">4. Agent &amp; Pipeline Tools (M8–M10)</button>
   </nav>
 
-  <section class="ask-bar" aria-label="Ask the policy engine">
-    <div class="ask-header">
-      <strong>Ask a Question or Test a Record</strong>
-      <span class="muted small">Type numbers in plain English or click an example below — answered live by Rust WASM in this browser tab.</span>
+  <section id="scenario-bar" class="scenario-bar" aria-label="Preset engine scenarios">
+    <div class="scenario-header">
+      <strong>Preset Engine Scenarios</strong>
+      <span class="muted small">Inspect exact coordinates, cliffs, uncertainty hulls, and rollout diffs directly in Rust WASM (no pretend chat input).</span>
     </div>
-    <form id="ask-form" class="ask-form">
-      <input id="ask-input" type="text" autocomplete="off" placeholder="e.g. Should I publish a story with trust 60, velocity 40, age 12?" />
-      <button id="btn-ask" class="btn-primary" type="submit">Ask WASM</button>
-    </form>
-    <div id="ask-examples" class="chip-row"></div>
-    <div id="answer-card" class="answer-card">
-      <div id="answer-headline" class="answer-headline">Ready — click an example above or type a record to ask the policy engine.</div>
-      <div id="answer-body" class="answer-body"></div>
+    <div id="scenario-chips" class="chip-row"></div>
+    <div id="engine-summary" class="engine-summary">
+      <div id="summary-headline" class="summary-headline">Engine ready — select a scenario above or click anywhere on the policy plane.</div>
+      <div id="summary-body" class="summary-body"></div>
     </div>
   </section>
 
@@ -208,8 +204,16 @@
       </section>
 
       <section class="card" id="box-card">
-        <h3>5. Uncertainty Box / Conformal Region (`box-query`)</h3>
-        <p class="muted small">Grow exact error bars around the query point. Skip LLM escalation when the entire box stays inside one regime (0 false invariance).</p>
+        <h3>5. Uncertainty Region (`box-query` / `convex-query`)</h3>
+        <p class="muted small">Grow exact error bars around the query point. In 2D mode, compare axis-aligned boxes vs. calibrated `l_1` diamonds and oriented 8-gon hulls.</p>
+        <div class="control-row hidden" id="convex-shape-row">
+          <label class="small muted" for="convex-shape-select">2D region shape:</label>
+          <select id="convex-shape-select">
+            <option value="box">Box (l_inf)</option>
+            <option value="diamond">Diamond (l_1)</option>
+            <option value="hull">Calibrated Hull (8-gon)</option>
+          </select>
+        </div>
         <div class="box-sliders">
           <label class="box-slider-row" for="box-dx">
             <span id="lbl-box-dx">±dx:</span>
@@ -269,69 +273,135 @@
     </aside>
   </main>
 
-  <section id="llm-batch-panel" class="llm-batch-panel hidden" aria-label="LLM escalation batch-eval simulator">
-    <div class="llm-header">
-      <div>
-        <h2>Stage-1 Extractor -&gt; Exact Lookup Gate (`gl_cond3d_batch_eval_json`)</h2>
-        <p class="muted small">Pipe noisy extracted `{params, uncertainty}` rows (including `null` missing signals) through WASM `batch-eval`. Skip the expensive LLM whenever the box stays inside one regime or a missing-axis early exit locks the verdict; escalate only cliff-straddling, unresolved, or out-of-scope items.</p>
-      </div>
-      <div class="llm-controls">
-        <label class="small muted" for="llm-cal-preset">Calibration:</label>
-        <select id="llm-cal-preset">
-          <option value="exact">Exact (±0)</option>
-          <option value="heuristic">Heuristic (1.0x)</option>
-          <option value="conformal90" selected>Conformal 90% (1.6x)</option>
-          <option value="conformal95">Conformal 95% (2.3x)</option>
-          <option value="wide">Wide Conservative (3.2x)</option>
-        </select>
-        <label class="llm-check"><input id="llm-compare-v2" type="checkbox" checked /> Compare v1 -&gt; v2 drift</label>
-        <label class="llm-check"><input id="llm-drifted-only" type="checkbox" /> Drifted only</label>
-        <button id="btn-run-llm-batch" class="btn-primary" type="button">Run WASM batch-eval</button>
-      </div>
+  <section id="llm-batch-panel" class="llm-batch-panel hidden" aria-label="Agent and pipeline tools">
+    <div class="subtab-row" role="tablist" aria-label="Pipeline tool mode">
+      <button class="subtab-btn active" data-subtab="batch" type="button">Batch JSONL Gate (M8/M9)</button>
+      <button class="subtab-btn" data-subtab="tiers" type="button">Coarse-to-Fine Tiers (M10)</button>
+      <button class="subtab-btn" data-subtab="extract" type="button">Deterministic Text Extractor (M10)</button>
     </div>
 
-    <div class="callout-strip llm-kpis">
-      <div class="stat-box">
-        <div class="stat-k">LLM Calls Skipped</div>
-        <div id="llm-stat-skip" class="stat-v good">—</div>
+    <div id="subtab-batch">
+      <div class="llm-header">
+        <div>
+          <h2>Stage-1 Extractor -&gt; Exact Lookup Gate (`gl_cond3d_batch_eval_json`)</h2>
+          <p class="muted small">Pipe noisy extracted `{params, uncertainty}` rows (including `null` missing signals) through WASM `batch-eval`. Skip the expensive LLM whenever the box stays inside one regime or a missing-axis early exit locks the verdict; escalate only cliff-straddling, unresolved, or out-of-scope items.</p>
+        </div>
+        <div class="llm-controls">
+          <label class="small muted" for="llm-cal-preset">Calibration:</label>
+          <select id="llm-cal-preset">
+            <option value="exact">Exact (±0)</option>
+            <option value="heuristic">Heuristic (1.0x)</option>
+            <option value="conformal90" selected>Conformal 90% (1.6x)</option>
+            <option value="conformal95">Conformal 95% (2.3x)</option>
+            <option value="wide">Wide Conservative (3.2x)</option>
+          </select>
+          <label class="llm-check"><input id="llm-compare-v2" type="checkbox" checked /> Compare v1 -&gt; v2 drift</label>
+          <label class="llm-check"><input id="llm-drifted-only" type="checkbox" /> Drifted only</label>
+          <button id="btn-run-llm-batch" class="btn-primary" type="button">Run WASM batch-eval</button>
+        </div>
       </div>
-      <div class="stat-box">
-        <div class="stat-k">Escalated to LLM</div>
-        <div id="llm-stat-escalate" class="stat-v cyan">—</div>
+
+      <div class="callout-strip llm-kpis">
+        <div class="stat-box">
+          <div class="stat-k">LLM Calls Skipped</div>
+          <div id="llm-stat-skip" class="stat-v good">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Escalated to LLM</div>
+          <div id="llm-stat-escalate" class="stat-v cyan">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">WASM Batch Latency</div>
+          <div id="llm-stat-latency" class="stat-v">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">Safety / Drift</div>
+          <div id="llm-stat-safety" class="stat-v good">—</div>
+        </div>
       </div>
-      <div class="stat-box">
-        <div class="stat-k">WASM Batch Latency</div>
-        <div id="llm-stat-latency" class="stat-v">—</div>
+
+      <div class="table-scroll llm-table-wrap">
+        <table id="llm-batch-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Headline</th>
+              <th>Extracted Params (± Box)</th>
+              <th>Mode</th>
+              <th>Gate Decision</th>
+              <th>Verdict / Shares</th>
+              <th>Entropy</th>
+              <th id="llm-th-drift">v1 -&gt; v2 Drift</th>
+            </tr>
+          </thead>
+          <tbody id="llm-batch-tbody"></tbody>
+        </table>
       </div>
-      <div class="stat-box">
-        <div class="stat-k">Safety / Drift</div>
-        <div id="llm-stat-safety" class="stat-v good">—</div>
-      </div>
+      <p class="muted small">Tip: Click any row to jump to Tab 1 (`news3d`) centered on that item with its exact uncertainty box drawn on the policy plane.</p>
+
+      <details class="llm-details">
+        <summary>Inspect raw JSONL input &amp; WASM batch-eval JSON receipt</summary>
+        <pre id="llm-batch-receipt" class="receipt">Run WASM batch-eval to inspect raw JSON output.</pre>
+      </details>
     </div>
 
-    <div class="table-scroll llm-table-wrap">
-      <table id="llm-batch-table">
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Headline</th>
-            <th>Extracted Params (± Box)</th>
-            <th>Mode</th>
-            <th>Gate Decision</th>
-            <th>Verdict / Shares</th>
-            <th>Entropy</th>
-            <th id="llm-th-drift">v1 -&gt; v2 Drift</th>
-          </tr>
-        </thead>
-        <tbody id="llm-batch-tbody"></tbody>
-      </table>
+    <div id="tier-panel" class="hidden">
+      <div class="llm-header">
+        <div>
+          <h2>Coarse-to-Fine Discrete Tiers (`gl_cond3d_tier_eval_json`)</h2>
+          <p class="muted small">Resolve coarse named buckets (`untrusted / standard / authoritative`, `quiet / steady / viral`, `breaking / recent / stale`) before ever querying exact numbers. Level-0 early exits settle clear cases instantly and report which axes need finer resolution.</p>
+        </div>
+      </div>
+      <div class="tier-controls">
+        <label class="small muted">source_trust:
+          <select id="tier-x">
+            <option value="">null (missing)</option>
+            <option value="untrusted">untrusted [0..20]</option>
+            <option value="standard" selected>standard [20..70]</option>
+            <option value="authoritative">authoritative [70..100]</option>
+          </select>
+        </label>
+        <label class="small muted">velocity:
+          <select id="tier-y">
+            <option value="" selected>null (missing)</option>
+            <option value="quiet">quiet [0..30]</option>
+            <option value="steady">steady [30..70]</option>
+            <option value="viral">viral [70..100]</option>
+          </select>
+        </label>
+        <label class="small muted">age_hours:
+          <select id="tier-z">
+            <option value="">null (missing)</option>
+            <option value="breaking" selected>breaking [0..12]</option>
+            <option value="recent">recent [12..60]</option>
+            <option value="stale">stale [60..72]</option>
+          </select>
+        </label>
+        <button id="btn-run-tier" class="btn-primary" type="button">Evaluate Tier in WASM</button>
+      </div>
+      <div id="tier-banner" class="partial-banner">Select tiers above to test coarse-to-fine early exit.</div>
+      <pre id="tier-receipt" class="receipt"></pre>
     </div>
-    <p class="muted small">Tip: Click any row to jump to Tab 1 (`news3d`) centered on that item with its exact uncertainty box drawn on the policy plane.</p>
 
-    <details class="llm-details">
-      <summary>Inspect raw JSONL input &amp; WASM batch-eval JSON receipt</summary>
-      <pre id="llm-batch-receipt" class="receipt">Run WASM batch-eval to inspect raw JSON output.</pre>
-    </details>
+    <div id="extract-panel" class="hidden">
+      <div class="llm-header">
+        <div>
+          <h2>Deterministic Text Facet Extractor (`gl_extract_facets_json`)</h2>
+          <p class="muted small">Zero-dependency Rust parser for Markdown tables and key-value text. Verifies every quote by exact byte offset, keeps missing fields as `null`, widens multi-mention conflicts into intervals, and pipes straight into `gl_cond3d_batch_eval_json` at $0 AI cost.</p>
+        </div>
+        <div class="preset-btns">
+          <button id="btn-ext-clean" class="btn-small" type="button">Clean Table</button>
+          <button id="btn-ext-missing" class="btn-small" type="button">Missing-Field Early Exit</button>
+          <button id="btn-ext-conflict" class="btn-small" type="button">Conflict Interval</button>
+        </div>
+      </div>
+      <textarea id="extract-input" rows="5" spellcheck="false"></textarea>
+      <div class="control-row">
+        <button id="btn-run-extract" class="btn-primary" type="button">Extract &amp; Gate in WASM</button>
+      </div>
+      <div id="extract-banner" class="partial-banner">Paste structured text or pick a sample bulletin above.</div>
+      <pre id="extract-receipt" class="receipt"></pre>
+    </div>
   </section>
 
   <script id="showcase-presets" type="application/json">{}</script>
