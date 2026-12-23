@@ -9,6 +9,7 @@ pub mod explorer;
 pub mod extract;
 pub mod index;
 pub mod json;
+pub mod molecule;
 pub mod multi;
 pub mod rational;
 pub mod rules;
@@ -49,6 +50,12 @@ pub use index::{
     RegimeStatsOut, StatsReport, LOOKUP_SCHEMA_V1,
 };
 pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
+pub use molecule::{
+    parse_molecule_queries_jsonl, AtomOutputFormula, AtomScalarOutcome, AtomWall, AtomWallOp,
+    CellExtractor, LocalCellAtom, MoleculeBond, MoleculeCache, MoleculeCacheStats,
+    MoleculeContextKey, MoleculeEvalReport, MoleculeHitTier, MoleculeQuery, MoleculeQueryResult,
+    SubprocessCellExtractor, DEFAULT_MOLECULE_CAPACITY, MOLECULE_SCHEMA_V1,
+};
 pub use multi::{
     parse_multi_records_jsonl, CombineMode, MultiAtlasIndex, MultiLocateReport, MultiNeighborMatch,
     MultiRecordInput, MultiSliceResult, SliceSpec, MULTI_SCHEMA_V1,
