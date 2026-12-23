@@ -10,11 +10,12 @@ use graphula_lookup_core::{
     diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, eval_tier_rows_2d,
     eval_tier_rows_3d, export_cond3d_html, export_diff_html, export_explorer_html,
     extract_facets_from_text, mine_boundary, parse_cal_pairs_jsonl, parse_feature_rows_jsonl,
-    parse_json, parse_multi_records_jsonl, parse_polygon_json, parse_records_3d_jsonl,
-    parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, run_benchmark,
-    run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
-    ExtractSchema, JsonValue, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
-    SliceSpec, TierCodebook, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    parse_json, parse_molecule_queries_jsonl, parse_multi_records_jsonl, parse_polygon_json,
+    parse_records_3d_jsonl, parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string,
+    run_benchmark, run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec,
+    ExplorerOptions, ExtractSchema, JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex,
+    PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook,
+    DEFAULT_MOLECULE_CAPACITY, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -46,6 +47,7 @@ fn usage() {
            graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl|-> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
            graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl|->] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
            graphula-lookup multi-partial --manifest <multi.json> [--axis k=v]... [--circumstance k=v]... [--json]\n\
+           graphula-lookup molecule-eval --graph <graph.json> --input <queries.jsonl|-> [--axes p1,p2,...] [--output <node>]... [--param k=v]... [--circumstance k=v]... [--capacity N] [--no-param-bounds] [--strict-missing] [--graphula-bin <bin>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--json]\n\
            graphula-lookup mine-boundary --atlas <atlas.json> --records <records.jsonl|-> --eps <q> [--limit N] [--target <verdict>] [--k N] [--jsonl | --json] [--out <file>]\n\
            graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl|->] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
@@ -2504,6 +2506,204 @@ fn cmd_extract(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
+    let mut graph_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut active_axes: Vec<String> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut base_params: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut base_circumstances: BTreeMap<String, JsonValue> = BTreeMap::new();
+    let mut capacity: usize = DEFAULT_MOLECULE_CAPACITY;
+    let mut include_param_bounds = true;
+    let mut strict_missing = false;
+    let mut graphula_bin = env::var("GRAPHULA_BIN").unwrap_or_else(|_| "graphula".to_string());
+    let mut cache_in: Option<String> = None;
+    let mut cache_out: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--graph" => graph_path = Some(next_arg(args, &mut i, "--graph")?.to_string()),
+            "--input" => input_path = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--axes" => {
+                let raw = next_arg(args, &mut i, "--axes")?;
+                for part in raw.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        active_axes.push(t.to_string());
+                    }
+                }
+            }
+            "--axis" => {
+                let a = next_arg(args, &mut i, "--axis")?.trim().to_string();
+                if a.is_empty() {
+                    return Err("--axis expects a non-empty parameter name".to_string());
+                }
+                active_axes.push(a);
+            }
+            "--output" => outputs.push(next_arg(args, &mut i, "--output")?.to_string()),
+            "--param" => {
+                let kv = next_arg(args, &mut i, "--param")?;
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("--param expects key=value, got '{}'", kv))?;
+                let k = k.trim().to_string();
+                let v = v.trim();
+                if v.eq_ignore_ascii_case("missing")
+                    || v.eq_ignore_ascii_case("null")
+                    || v.eq_ignore_ascii_case("none")
+                {
+                    base_params.insert(k, None);
+                } else {
+                    let r = Rat::parse(v).map_err(|e| e.to_string())?;
+                    base_params.insert(k, Some(rat_to_string(r)));
+                }
+            }
+            "--circumstance" => {
+                let kv = next_arg(args, &mut i, "--circumstance")?;
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("--circumstance expects key=value, got '{}'", kv))?;
+                let k = k.trim().to_string();
+                let v = v.trim();
+                if v.eq_ignore_ascii_case("missing") || v.eq_ignore_ascii_case("null") {
+                    base_circumstances.insert(k, JsonValue::Null);
+                } else {
+                    base_circumstances.insert(k, JsonValue::Str(v.to_string()));
+                }
+            }
+            "--circumstance-json" => {
+                let kv = next_arg(args, &mut i, "--circumstance-json")?;
+                let (k, raw_v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("--circumstance-json expects key=json, got '{}'", kv))?;
+                let parsed = parse_json(raw_v).map_err(|e| e.to_string())?;
+                base_circumstances.insert(k.trim().to_string(), parsed);
+            }
+            "--capacity" => {
+                let raw = next_arg(args, &mut i, "--capacity")?;
+                capacity = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("--capacity expects a positive integer, got '{}'", raw))?;
+            }
+            "--no-param-bounds" => include_param_bounds = false,
+            "--strict-missing" => strict_missing = true,
+            "--graphula-bin" => {
+                graphula_bin = next_arg(args, &mut i, "--graphula-bin")?.to_string()
+            }
+            "--cache-in" => cache_in = Some(next_arg(args, &mut i, "--cache-in")?.to_string()),
+            "--cache-out" => cache_out = Some(next_arg(args, &mut i, "--cache-out")?.to_string()),
+            "--json" => as_json = true,
+            other => return Err(format!("unknown flag '{}' for molecule-eval", other)),
+        }
+        i += 1;
+    }
+
+    let gpath = graph_path.ok_or("molecule-eval requires --graph <graph.json>")?;
+    let ipath = input_path.ok_or("molecule-eval requires --input <queries.jsonl|->")?;
+    active_axes.sort();
+    active_axes.dedup();
+
+    let raw_queries = read_text_or_stdin(&ipath, "molecule queries")?;
+    let queries =
+        parse_molecule_queries_jsonl(&raw_queries, &active_axes).map_err(|e| e.to_string())?;
+
+    let mut cache = match cache_in {
+        Some(ref cp) => {
+            let raw_snap = fs::read_to_string(cp)
+                .map_err(|e| format!("failed to read molecule cache '{}': {}", cp, e))?;
+            MoleculeCache::from_snapshot_str(&raw_snap, capacity).map_err(|e| e.to_string())?
+        }
+        None => MoleculeCache::new(capacity).map_err(|e| e.to_string())?,
+    };
+
+    let mut extractor = SubprocessCellExtractor {
+        graphula_bin,
+        graph_path: gpath.clone(),
+        active_axes: active_axes.clone(),
+        outputs: outputs.clone(),
+        base_params: base_params.clone(),
+        base_circumstances: base_circumstances.clone(),
+        include_param_bounds,
+        strict_missing,
+    };
+
+    let mut items = Vec::with_capacity(queries.len());
+    for q in &queries {
+        let res = cache
+            .resolve(
+                q,
+                &active_axes,
+                &base_params,
+                &base_circumstances,
+                &outputs,
+                include_param_bounds,
+                strict_missing,
+                &mut extractor,
+            )
+            .map_err(|e| e.to_string())?;
+        items.push(res);
+    }
+
+    if let Some(ref dest) = cache_out {
+        if let Some(parent) = Path::new(dest).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(dest, cache.snapshot_json().to_json_string())
+            .map_err(|e| format!("failed writing molecule cache '{}': {}", dest, e))?;
+    }
+
+    let graph_id = fs::read_to_string(&gpath)
+        .ok()
+        .and_then(|s| parse_json(&s).ok())
+        .and_then(|v| {
+            v.as_obj()
+                .ok()
+                .and_then(|m| m.get("id")?.as_str().ok())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| gpath.clone());
+
+    let report = MoleculeEvalReport {
+        graph_id,
+        active_axes,
+        stats: cache.stats(),
+        bonds: cache.bonds(),
+        items,
+    };
+
+    if as_json {
+        println!("{}", report.to_json().to_json_string());
+    } else {
+        println!(
+            "molecule-eval {}: queries={} | hits={} (solid_core={}, polytope_shell={}) | misses={} | cached_atoms={}/{} | evictions={} | bonds={}",
+            report.graph_id,
+            report.stats.total_queries,
+            report.stats.total_hits(),
+            report.stats.solid_core_hits,
+            report.stats.polytope_shell_hits,
+            report.stats.cache_misses,
+            report.stats.cached_atoms,
+            report.stats.capacity,
+            report.stats.evictions,
+            report.stats.discovered_bonds,
+        );
+        for it in &report.items {
+            println!(
+                "  {} [{}] cell={} outputs={}",
+                it.id,
+                it.hit_tier.as_str(),
+                it.cell_id,
+                it.to_json().to_json_string()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2534,6 +2734,7 @@ fn main() {
         "diff-atlas" => cmd_diff_atlas(&args[2..]),
         "multi-locate" => cmd_multi_query(&args[2..], false),
         "multi-partial" => cmd_multi_query(&args[2..], true),
+        "molecule-eval" => cmd_molecule_eval(&args[2..]),
         "mine-boundary" => cmd_mine_boundary(&args[2..]),
         "export-html" => cmd_export_html(&args[2..]),
         "export-cond3d-html" => cmd_export_cond3d_html(&args[2..]),
