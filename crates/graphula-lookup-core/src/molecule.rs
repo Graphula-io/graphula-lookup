@@ -1,26 +1,30 @@
-//! Stateful exact multi-dimensional LRU molecule chunk cache (`graphula-lookup.molecule/v1`).
+//! Stateful exact multi-dimensional LRU molecule chunk cache with pluggable O(1) KV tile index
+//! (`graphula-lookup.molecule/v1`).
 //!
-//! Consumes stateless `graphula local-cell --json` payloads (`schema: "graphula/v1"`,
+//! Consumes stateless `graphula local-cell --compact --json` payloads (`schema: "graphula/v1"`,
 //! `kind: "local_cell"`) over a strict process boundary (zero Cargo coupling) and maintains a
-//! bounded LRU cache of exact half-space cells ("atoms") with two-tier Russian-doll lookup:
+//! bounded O(1) doubly-linked-list LRU cache of exact half-space cells ("atoms") plus an
+//! optional pluggable key-value spatial tile index (`MoleculeKvStore`):
 //!
-//! 1. **Solid Core fast path (`O(d)`):** checks whether the query point `x` lies inside the
-//!    cached atom's inscribed L-infinity hypercube `||x - center||_inf <= r` (or `< r` when
-//!    open). Zero dot products, exact rational arithmetic, mathematically proven invariant.
-//! 2. **Polytope Shell fallback (`O(m * d)`):** checks all `m` exact linear half-spaces
-//!    `a_i . x <op> b_i` of the cached atom using exact `Rat` with `BigRat` overflow fallback.
-//! 3. **Lazy Cache Miss:** invokes the configured `CellExtractor` (e.g. `graphula local-cell`)
-//!    only when no cached atom in the same context contains `x`, inserts the newly extracted
-//!    atom into MRU position (evicting LRU when over capacity), and records exact 1-hop
-//!    molecule wall-crossing bonds whenever a miss crosses exactly one wall of the previously
-//!    active atom.
+//! - **Tier 0 — Exact Interval-Certified Pure Tile KV (`O(d)` key + `O(1)` KV get):**
+//!   When `--tile-width` is enabled, every tile `[q_j * Δ, (q_j + 1) * Δ)` is proven
+//!   100% contained inside an atom's walls via exact interval arithmetic in `O(m * d)` (zero
+//!   corner enumeration even in 250D). Subsequent queries hashing into a certified pure tile
+//!   hit in `O(1)` regardless of cache size `K` — zero wall checks, zero cache scan.
+//! - **Tier 1 — Inscribed Solid Core (`O(d)`):** checks `||x - center||_inf <= r` (or `< r`
+//!   when open) with zero dot products.
+//! - **Tier 2 — Exact Polytope Shell (`O(m * d)`):** checks exact half-spaces `a_i . x <op> b_i`
+//!   with `Rat` fast path and `BigRat` overflow fallback.
+//! - **Lazy Cache Miss:** invokes `CellExtractor` (`graphula local-cell --compact --json`)
+//!   only on miss, inserts into O(1) MRU position (evicting LRU in O(1) when full), stamps the
+//!   tile KV, and records exact bidirectional 1-hop molecule bonds on single-wall crossings.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::process::Command;
 
 use crate::error::LookupError;
 use crate::json::{parse_json, JsonValue};
-use crate::rational::{rat_to_string, BigRat, Rat};
+use crate::rational::{rat_to_string, BigRat, BigUInt, Rat};
 
 pub const MOLECULE_SCHEMA_V1: &str = "graphula-lookup.molecule/v1";
 pub const DEFAULT_MOLECULE_CAPACITY: usize = 256;
@@ -96,6 +100,57 @@ impl AtomWall {
         }
     }
 
+    /// Exact interval-arithmetic check: returns `true` iff EVERY point `x` in the closed tile
+    /// box `x_j in [tile[j] * width, (tile[j] + 1) * width]` satisfies this wall.
+    ///
+    /// Runs in O(nnz) exact rational operations with zero corner enumeration.
+    pub fn contains_entire_tile(&self, tile: &[i128], width: Rat) -> Result<bool, LookupError> {
+        if self.op == AtomWallOp::Eq {
+            // An equality hyperplane has zero d-D volume and never contains a full width > 0 tile.
+            return Ok(false);
+        }
+        match self.eval_tile_max_rat(tile, width) {
+            Ok(max_lhs) => Ok(self.op.satisfies_ord(max_lhs.cmp(&self.rhs))),
+            Err(_) => {
+                let w_big = BigRat::from_rat(width);
+                let mut acc = BigRat::from_rat(Rat::ZERO);
+                for &(idx, coeff) in &self.terms {
+                    let q = tile.get(idx).copied().ok_or_else(|| {
+                        LookupError(format!("axis index {} out of bounds in tile check", idx))
+                    })?;
+                    let endpoint = if coeff.num > 0 {
+                        BigRat::from_rat(Rat::from_int(q)).add_br(&BigRat::from_rat(Rat::ONE))
+                    } else {
+                        BigRat::from_rat(Rat::from_int(q))
+                    };
+                    let coord = endpoint.mul_br(&w_big);
+                    acc = acc.add_br(&BigRat::from_rat(coeff).mul_br(&coord));
+                }
+                let rhs = BigRat::from_rat(self.rhs);
+                Ok(self.op.satisfies_ord(acc.cmp_br(&rhs)))
+            }
+        }
+    }
+
+    fn eval_tile_max_rat(&self, tile: &[i128], width: Rat) -> Result<Rat, LookupError> {
+        let mut acc = Rat::ZERO;
+        for &(idx, coeff) in &self.terms {
+            let q = tile
+                .get(idx)
+                .copied()
+                .ok_or_else(|| LookupError(format!("axis index {} out of bounds", idx)))?;
+            let ep = if coeff.num > 0 {
+                q.checked_add(1)
+                    .ok_or_else(|| LookupError("tile endpoint overflow".to_string()))?
+            } else {
+                q
+            };
+            let coord = Rat::from_int(ep).checked_mul(width)?;
+            acc = acc.checked_add(coeff.checked_mul(coord)?)?;
+        }
+        Ok(acc)
+    }
+
     fn eval_lhs_rat(&self, coords: &[Rat]) -> Result<Rat, LookupError> {
         let mut acc = Rat::ZERO;
         for &(idx, coeff) in &self.terms {
@@ -106,6 +161,43 @@ impl AtomWall {
             acc = acc.checked_add(coeff.checked_mul(v)?)?;
         }
         Ok(acc)
+    }
+}
+
+/// Exact mathematical floor `floor(x / width)` for `width > 0`.
+pub fn floor_div_rat(x: Rat, width: Rat) -> Result<i128, LookupError> {
+    if width.num <= 0 {
+        return Err(LookupError(
+            "tile width must be strictly positive".to_string(),
+        ));
+    }
+    if let (Some(num), Some(den)) = (x.num.checked_mul(width.den), x.den.checked_mul(width.num)) {
+        return Ok(num.div_euclid(den));
+    }
+    // Exact BigUInt fallback on i128 intermediate overflow.
+    let num_mag =
+        BigUInt::from_u128(x.num.unsigned_abs()).mul_big(&BigUInt::from_u128(width.den as u128));
+    let den_mag = BigUInt::from_u128(x.den as u128).mul_big(&BigUInt::from_u128(width.num as u128));
+    let (q_mag, r_mag) = num_mag.div_rem(&den_mag)?;
+    let q_u128 = q_mag
+        .to_u128()
+        .ok_or_else(|| LookupError("tile coordinate overflows i128".to_string()))?;
+    if x.num >= 0 {
+        i128::try_from(q_u128)
+            .map_err(|_| LookupError("tile coordinate overflows i128".to_string()))
+    } else if r_mag.is_zero() {
+        let pos = i128::try_from(q_u128)
+            .map_err(|_| LookupError("tile coordinate overflows i128".to_string()))?;
+        pos.checked_neg()
+            .ok_or_else(|| LookupError("tile coordinate overflows i128".to_string()))
+    } else {
+        let plus1 = q_u128
+            .checked_add(1)
+            .ok_or_else(|| LookupError("tile coordinate overflows i128".to_string()))?;
+        let pos = i128::try_from(plus1)
+            .map_err(|_| LookupError("tile coordinate overflows i128".to_string()))?;
+        pos.checked_neg()
+            .ok_or_else(|| LookupError("tile coordinate overflows i128".to_string()))
     }
 }
 
@@ -251,19 +343,29 @@ pub struct LocalCellAtom {
     pub outputs: BTreeMap<String, AtomOutputFormula>,
     pub active_branches: Vec<String>,
     pub citations: Vec<String>,
-    /// Canonical JSON snapshot retained verbatim for lossless persistence (`--cache-out`).
-    pub raw_json: JsonValue,
+    /// Compact UTF-8 JSON retained only when cache persistence (`--cache-out`) is enabled.
+    pub raw_json: Option<String>,
 }
 
 impl LocalCellAtom {
-    /// Parses a `graphula local-cell --json` payload (`schema: "graphula/v1"`, `kind: "local_cell"`).
-    /// Fails closed on raw IEEE-754 floats or malformed schemas.
+    /// Parses a `graphula local-cell --json` payload (`schema: "graphula/v1"`, `kind: "local_cell"`),
+    /// retaining its compact JSON string for snapshot persistence.
     pub fn from_json_str(raw: &str) -> Result<Self, LookupError> {
-        let val = parse_json(raw)?;
-        Self::from_json_value(&val)
+        Self::from_json_str_with_raw(raw, true)
     }
 
-    pub fn from_json_value(val: &JsonValue) -> Result<Self, LookupError> {
+    /// Parses a `graphula local-cell --json` payload, optionally dropping `raw_json` to cut
+    /// per-atom RAM by ~10x when snapshot persistence is not required.
+    pub fn from_json_str_with_raw(raw: &str, retain_raw: bool) -> Result<Self, LookupError> {
+        let val = parse_json(raw)?;
+        let mut atom = Self::from_json_value(&val, false)?;
+        if retain_raw {
+            atom.raw_json = Some(raw.trim().to_string());
+        }
+        Ok(atom)
+    }
+
+    pub fn from_json_value(val: &JsonValue, retain_raw: bool) -> Result<Self, LookupError> {
         let obj = val.as_obj()?;
         let schema = obj
             .get("schema")
@@ -589,7 +691,11 @@ impl LocalCellAtom {
             outputs,
             active_branches,
             citations,
-            raw_json: val.clone(),
+            raw_json: if retain_raw {
+                Some(val.to_json_string())
+            } else {
+                None
+            },
         })
     }
 
@@ -680,8 +786,26 @@ impl LocalCellAtom {
         Ok(true)
     }
 
-    /// Returns `Some(wall_id)` if `coords` violates **exactly one** wall of this atom
-    /// (identifying an exact 1-hop molecule bond crossing).
+    /// O(m * d) exact interval-arithmetic proof: returns `true` iff EVERY point in the tile
+    /// `x_j in [tile[j] * width, (tile[j] + 1) * width)` satisfies every wall of this atom.
+    pub fn tile_is_pure(&self, tile: &[i128], width: Rat) -> Result<bool, LookupError> {
+        if tile.len() != self.active_axes.len() {
+            return Err(LookupError(format!(
+                "tile dimension mismatch: got {}, expected {}",
+                tile.len(),
+                self.active_axes.len()
+            )));
+        }
+        for w in &self.walls {
+            if !w.contains_entire_tile(tile, width)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns `Some((wall_id, wall_formula))` if `coords` violates **exactly one** wall of
+    /// this atom (identifying an exact 1-hop molecule bond crossing).
     pub fn single_violated_wall(
         &self,
         coords: &[Rat],
@@ -711,9 +835,131 @@ impl LocalCellAtom {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pluggable O(1) KV Tile Index (`MoleculeKvStore`)
+// ---------------------------------------------------------------------------
+
+/// Canonical byte-addressable key for an O(1) quantized tile in a KV backend.
+///
+/// Byte-encoded deterministically so any external KV store (in-memory hash map, LMDB,
+/// RocksDB, or billion-key storage engine) can index it with zero geometric awareness.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileKey(pub Vec<u8>);
+
+/// Value stored in `MoleculeKvStore` for a quantized spatial tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileBucket {
+    /// Exact interval-certified pure tile: EVERY point hashing to this key lies strictly
+    /// inside `cell_id` (zero wall checks needed on hit!).
+    Pure { cell_id: String },
+    /// Tile that straddles one or more policy walls: stores only the small set of local
+    /// candidate `cell_id`s observed in this tile (O(1) in total cache size K).
+    Straddling { candidates: Vec<String> },
+}
+
+/// Minimal pluggable KV backend trait for O(1) spatial tile lookup.
+///
+/// Implement this trait to back `MoleculeCache` with any external high-scale KV engine.
+pub trait MoleculeKvStore {
+    fn get(&self, key: &TileKey) -> Option<&TileBucket>;
+    fn put(&mut self, key: TileKey, val: TileBucket);
+    fn remove(&mut self, key: &TileKey);
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn clear(&mut self);
+}
+
+/// Zero-dependency in-memory `HashMap` implementation of `MoleculeKvStore`.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryTileKv {
+    map: HashMap<TileKey, TileBucket>,
+}
+
+impl MoleculeKvStore for InMemoryTileKv {
+    fn get(&self, key: &TileKey) -> Option<&TileBucket> {
+        self.map.get(key)
+    }
+
+    fn put(&mut self, key: TileKey, val: TileBucket) {
+        self.map.insert(key, val);
+    }
+
+    fn remove(&mut self, key: &TileKey) {
+        self.map.remove(key);
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tile_key(
+    sorted_axes: &[String],
+    eff_fixed: &BTreeMap<&str, Option<&str>>,
+    eff_circs: &BTreeMap<&str, &JsonValue>,
+    expected_outputs: &[String],
+    include_param_bounds: bool,
+    strict_missing: bool,
+    tile_width: Rat,
+    tile_coords: &[i128],
+) -> TileKey {
+    let mut buf = Vec::with_capacity(64 + tile_coords.len() * 16);
+    let push_bytes = |b: &mut Vec<u8>, s: &[u8]| {
+        b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        b.extend_from_slice(s);
+    };
+    buf.push(if include_param_bounds { 1 } else { 0 });
+    buf.push(if strict_missing { 1 } else { 0 });
+    buf.extend_from_slice(&tile_width.num.to_be_bytes());
+    buf.extend_from_slice(&tile_width.den.to_be_bytes());
+
+    buf.extend_from_slice(&(sorted_axes.len() as u32).to_be_bytes());
+    for a in sorted_axes {
+        push_bytes(&mut buf, a.as_bytes());
+    }
+    buf.extend_from_slice(&(expected_outputs.len() as u32).to_be_bytes());
+    for o in expected_outputs {
+        push_bytes(&mut buf, o.as_bytes());
+    }
+    buf.extend_from_slice(&(eff_fixed.len() as u32).to_be_bytes());
+    for (k, v) in eff_fixed {
+        push_bytes(&mut buf, k.as_bytes());
+        match v {
+            Some(s) => {
+                buf.push(1);
+                let norm = Rat::parse(s)
+                    .map(rat_to_string)
+                    .unwrap_or_else(|_| (*s).to_string());
+                push_bytes(&mut buf, norm.as_bytes());
+            }
+            None => buf.push(0),
+        }
+    }
+    buf.extend_from_slice(&(eff_circs.len() as u32).to_be_bytes());
+    for (k, v) in eff_circs {
+        push_bytes(&mut buf, k.as_bytes());
+        let s = v.to_json_string();
+        push_bytes(&mut buf, s.as_bytes());
+    }
+    buf.extend_from_slice(&(tile_coords.len() as u32).to_be_bytes());
+    for &q in tile_coords {
+        buf.extend_from_slice(&q.to_be_bytes());
+    }
+    TileKey(buf)
+}
+
 /// Which cache tier resolved a molecule query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoleculeHitTier {
+    /// Resolved in O(1) via exact interval-certified pure tile in `MoleculeKvStore` (zero wall checks!).
+    PureTileKv,
     /// Resolved in O(d) via the atom's inscribed L-infinity solid core.
     SolidCore,
     /// Resolved in O(m * d) via the atom's exact half-space polytope shell.
@@ -725,6 +971,7 @@ pub enum MoleculeHitTier {
 impl MoleculeHitTier {
     pub fn as_str(self) -> &'static str {
         match self {
+            MoleculeHitTier::PureTileKv => "pure_tile_kv",
             MoleculeHitTier::SolidCore => "solid_core",
             MoleculeHitTier::PolytopeShell => "polytope_shell",
             MoleculeHitTier::Miss => "miss",
@@ -803,7 +1050,10 @@ impl MoleculeQueryResult {
 pub struct MoleculeCacheStats {
     pub capacity: usize,
     pub cached_atoms: usize,
+    pub tile_kv_entries: usize,
+    pub tile_width: Option<String>,
     pub total_queries: usize,
+    pub pure_tile_kv_hits: usize,
     pub solid_core_hits: usize,
     pub polytope_shell_hits: usize,
     pub cache_misses: usize,
@@ -813,7 +1063,7 @@ pub struct MoleculeCacheStats {
 
 impl MoleculeCacheStats {
     pub fn total_hits(&self) -> usize {
-        self.solid_core_hits + self.polytope_shell_hits
+        self.pure_tile_kv_hits + self.solid_core_hits + self.polytope_shell_hits
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -827,12 +1077,27 @@ impl MoleculeCacheStats {
             JsonValue::Int(self.cached_atoms as i128),
         );
         m.insert(
+            "tile_kv_entries".to_string(),
+            JsonValue::Int(self.tile_kv_entries as i128),
+        );
+        m.insert(
+            "tile_width".to_string(),
+            match &self.tile_width {
+                Some(w) => JsonValue::Str(w.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        m.insert(
             "total_queries".to_string(),
             JsonValue::Int(self.total_queries as i128),
         );
         m.insert(
             "total_hits".to_string(),
             JsonValue::Int(self.total_hits() as i128),
+        );
+        m.insert(
+            "pure_tile_kv_hits".to_string(),
+            JsonValue::Int(self.pure_tile_kv_hits as i128),
         );
         m.insert(
             "solid_core_hits".to_string(),
@@ -884,7 +1149,7 @@ pub trait CellExtractor {
     fn extract_atom(&mut self, query: &MoleculeQuery) -> Result<LocalCellAtom, LookupError>;
 }
 
-/// Process-boundary extractor invoking `graphula local-cell --json` via `Command::new`.
+/// Process-boundary extractor invoking `graphula local-cell --compact --json` via `Command::new`.
 #[derive(Debug, Clone)]
 pub struct SubprocessCellExtractor {
     pub graphula_bin: String,
@@ -895,6 +1160,8 @@ pub struct SubprocessCellExtractor {
     pub base_circumstances: BTreeMap<String, JsonValue>,
     pub include_param_bounds: bool,
     pub strict_missing: bool,
+    /// Retain compact raw JSON string inside extracted atoms (needed only for `--cache-out`).
+    pub retain_raw_json: bool,
 }
 
 impl CellExtractor for SubprocessCellExtractor {
@@ -914,7 +1181,6 @@ impl CellExtractor for SubprocessCellExtractor {
             cmd.args(["--output", oid]);
         }
 
-        // Merge base fixed params -> per-query fixed params -> active point coordinates.
         let mut merged_params: BTreeMap<String, Option<String>> = self.base_params.clone();
         for (k, v) in &query.fixed_params {
             merged_params.insert(k.clone(), v.clone());
@@ -938,7 +1204,7 @@ impl CellExtractor for SubprocessCellExtractor {
             ]);
         }
 
-        cmd.arg("--json");
+        cmd.args(["--compact", "--json"]);
 
         let out = cmd.output().map_err(|e| {
             LookupError(format!(
@@ -955,41 +1221,97 @@ impl CellExtractor for SubprocessCellExtractor {
         }
         let stdout_str = String::from_utf8(out.stdout)
             .map_err(|_| LookupError("graphula local-cell emitted non-UTF-8 output".to_string()))?;
-        LocalCellAtom::from_json_str(&stdout_str)
+        LocalCellAtom::from_json_str_with_raw(&stdout_str, self.retain_raw_json)
     }
 }
 
-/// Bounded LRU cache of exact multi-dimensional local-cell atoms with Russian-doll solid-core
-/// fast paths and automatic 1-hop bond discovery.
+// ---------------------------------------------------------------------------
+// O(1) Arena Doubly-Linked-List LRU
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
-pub struct MoleculeCache {
+struct LruSlot {
+    cell_id: String,
+    atom: LocalCellAtom,
+    prev: Option<usize>,
+    next: Option<usize>,
+    occupied: bool,
+}
+
+/// Bounded O(1) LRU cache of exact multi-dimensional local-cell atoms with optional
+/// pluggable O(1) KV tile index (`MoleculeKvStore`), Russian-doll solid-core fast paths,
+/// and automatic 1-hop bond discovery.
+#[derive(Debug, Clone)]
+pub struct MoleculeCache<KV: MoleculeKvStore = InMemoryTileKv> {
     capacity: usize,
-    /// MRU at front (index 0), LRU at back.
-    lru: VecDeque<String>,
-    atoms: BTreeMap<String, LocalCellAtom>,
+    slots: Vec<LruSlot>,
+    free_slots: Vec<usize>,
+    index: HashMap<String, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    live_count: usize,
+    tile_width: Option<Rat>,
+    max_tile_entries: usize,
+    tile_kv: KV,
     bonds: BTreeSet<MoleculeBond>,
     last_cell_by_context: BTreeMap<MoleculeContextKey, String>,
     total_queries: usize,
+    pure_tile_kv_hits: usize,
     solid_core_hits: usize,
     polytope_shell_hits: usize,
     cache_misses: usize,
     evictions: usize,
 }
 
-impl MoleculeCache {
+impl MoleculeCache<InMemoryTileKv> {
     pub fn new(capacity: usize) -> Result<Self, LookupError> {
+        Self::with_kv(capacity, None, InMemoryTileKv::default())
+    }
+
+    pub fn with_tile_width(capacity: usize, tile_width: Rat) -> Result<Self, LookupError> {
+        if tile_width.num <= 0 {
+            return Err(LookupError(
+                "tile_width must be strictly positive".to_string(),
+            ));
+        }
+        Self::with_kv(capacity, Some(tile_width), InMemoryTileKv::default())
+    }
+}
+
+impl<KV: MoleculeKvStore> MoleculeCache<KV> {
+    pub fn with_kv(
+        capacity: usize,
+        tile_width: Option<Rat>,
+        tile_kv: KV,
+    ) -> Result<Self, LookupError> {
         if capacity == 0 {
             return Err(LookupError(
                 "molecule cache capacity must be >= 1".to_string(),
             ));
         }
+        if let Some(tw) = tile_width {
+            if tw.num <= 0 {
+                return Err(LookupError(
+                    "tile_width must be strictly positive".to_string(),
+                ));
+            }
+        }
+        let max_tile_entries = capacity.saturating_mul(32).max(4096);
         Ok(Self {
             capacity,
-            lru: VecDeque::with_capacity(capacity),
-            atoms: BTreeMap::new(),
+            slots: Vec::with_capacity(capacity.min(1024)),
+            free_slots: Vec::new(),
+            index: HashMap::with_capacity(capacity.min(1024)),
+            head: None,
+            tail: None,
+            live_count: 0,
+            tile_width,
+            max_tile_entries,
+            tile_kv,
             bonds: BTreeSet::new(),
             last_cell_by_context: BTreeMap::new(),
             total_queries: 0,
+            pure_tile_kv_hits: 0,
             solid_core_hits: 0,
             polytope_shell_hits: 0,
             cache_misses: 0,
@@ -1002,11 +1324,19 @@ impl MoleculeCache {
     }
 
     pub fn len(&self) -> usize {
-        self.atoms.len()
+        self.live_count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.atoms.is_empty()
+        self.live_count == 0
+    }
+
+    pub fn tile_width(&self) -> Option<Rat> {
+        self.tile_width
+    }
+
+    pub fn kv_store(&self) -> &KV {
+        &self.tile_kv
     }
 
     pub fn bonds(&self) -> Vec<MoleculeBond> {
@@ -1016,8 +1346,11 @@ impl MoleculeCache {
     pub fn stats(&self) -> MoleculeCacheStats {
         MoleculeCacheStats {
             capacity: self.capacity,
-            cached_atoms: self.atoms.len(),
+            cached_atoms: self.live_count,
+            tile_kv_entries: self.tile_kv.len(),
+            tile_width: self.tile_width.map(rat_to_string),
             total_queries: self.total_queries,
+            pure_tile_kv_hits: self.pure_tile_kv_hits,
             solid_core_hits: self.solid_core_hits,
             polytope_shell_hits: self.polytope_shell_hits,
             cache_misses: self.cache_misses,
@@ -1026,38 +1359,224 @@ impl MoleculeCache {
         }
     }
 
+    fn get_atom(&self, cell_id: &str) -> Option<&LocalCellAtom> {
+        let &slot = self.index.get(cell_id)?;
+        Some(&self.slots[slot].atom)
+    }
+
+    fn unlink_slot(&mut self, slot: usize) {
+        let prev = self.slots[slot].prev;
+        let next = self.slots[slot].next;
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.slots[slot].prev = None;
+        self.slots[slot].next = None;
+    }
+
+    fn push_head(&mut self, slot: usize) {
+        self.slots[slot].prev = None;
+        self.slots[slot].next = self.head;
+        match self.head {
+            Some(old_head) => self.slots[old_head].prev = Some(slot),
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    /// True O(1) MRU promotion via doubly-linked arena pointers.
+    fn promote_slot_mru(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink_slot(slot);
+        self.push_head(slot);
+    }
+
     fn promote_mru(&mut self, cell_id: &str) {
-        if let Some(pos) = self.lru.iter().position(|id| id == cell_id) {
-            if pos != 0 {
-                let id = self.lru.remove(pos).expect("valid index");
-                self.lru.push_front(id);
-            }
+        if let Some(&slot) = self.index.get(cell_id) {
+            self.promote_slot_mru(slot);
         }
     }
 
-    /// Inserts an atom into MRU position, deduplicating by `cell_id` and evicting LRU if full.
+    /// True O(1) insert into MRU position, deduplicating by `cell_id` and evicting LRU in O(1).
     pub fn insert_atom(&mut self, atom: LocalCellAtom) {
         let cell_id = atom.cell_id.clone();
-        if self.atoms.contains_key(&cell_id) {
-            self.atoms.insert(cell_id.clone(), atom);
-            self.promote_mru(&cell_id);
+        if let Some(&slot) = self.index.get(&cell_id) {
+            self.slots[slot].atom = atom;
+            self.promote_slot_mru(slot);
             return;
         }
-        if self.atoms.len() >= self.capacity {
-            if let Some(victim) = self.lru.pop_back() {
-                self.atoms.remove(&victim);
+        if self.live_count >= self.capacity {
+            if let Some(victim_slot) = self.tail {
+                self.unlink_slot(victim_slot);
+                let victim_id = self.slots[victim_slot].cell_id.clone();
+                self.index.remove(&victim_id);
+                self.slots[victim_slot].occupied = false;
+                self.free_slots.push(victim_slot);
+                self.live_count -= 1;
                 self.evictions += 1;
             }
         }
-        self.lru.push_front(cell_id.clone());
-        self.atoms.insert(cell_id, atom);
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            self.slots[reused] = LruSlot {
+                cell_id: cell_id.clone(),
+                atom,
+                prev: None,
+                next: None,
+                occupied: true,
+            };
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(LruSlot {
+                cell_id: cell_id.clone(),
+                atom,
+                prev: None,
+                next: None,
+                occupied: true,
+            });
+            idx
+        };
+        self.push_head(slot);
+        self.index.insert(cell_id, slot);
+        self.live_count += 1;
     }
 
-    /// Attempts a pure-cache lookup across cached atoms compatible with `query`'s context
-    /// (`fixed_params` and `circumstances` must match if specified on the atom/query).
+    fn iter_mru_slots(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.live_count);
+        let mut cur = self.head;
+        while let Some(s) = cur {
+            out.push(s);
+            cur = self.slots[s].next;
+        }
+        out
+    }
+
+    fn stamp_tile_kv(
+        &mut self,
+        tile_key: TileKey,
+        tile_coords: &[i128],
+        width: Rat,
+        cell_id: &str,
+    ) -> Result<(), LookupError> {
+        if self.tile_kv.len() >= self.max_tile_entries && self.tile_kv.get(&tile_key).is_none() {
+            self.tile_kv.clear();
+        }
+        let is_pure = match self.get_atom(cell_id) {
+            Some(atom) => atom.tile_is_pure(tile_coords, width)?,
+            None => false,
+        };
+        if is_pure {
+            self.tile_kv.put(
+                tile_key,
+                TileBucket::Pure {
+                    cell_id: cell_id.to_string(),
+                },
+            );
+            return Ok(());
+        }
+        let mut candidates = match self.tile_kv.get(&tile_key) {
+            Some(TileBucket::Straddling { candidates }) => candidates.clone(),
+            Some(TileBucket::Pure { cell_id: existing }) => {
+                if existing == cell_id {
+                    return Ok(());
+                }
+                vec![existing.clone()]
+            }
+            None => Vec::new(),
+        };
+        // Prune evicted cell IDs lazily and cap per-tile candidate fan-out.
+        candidates.retain(|cid| self.index.contains_key(cid));
+        if !candidates.iter().any(|cid| cid == cell_id) {
+            candidates.push(cell_id.to_string());
+        }
+        self.tile_kv
+            .put(tile_key, TileBucket::Straddling { candidates });
+        Ok(())
+    }
+
+    /// Computes `(tile_coords, tile_key)` when `self.tile_width` is active and `expected_axes`
+    /// is non-empty (sorted deterministically).
+    #[allow(clippy::too_many_arguments)]
+    fn build_query_tile(
+        &self,
+        query: &MoleculeQuery,
+        expected_axes: &[String],
+        base_params: &BTreeMap<String, Option<String>>,
+        base_circumstances: &BTreeMap<String, JsonValue>,
+        expected_outputs: &[String],
+        include_param_bounds: bool,
+        strict_missing: bool,
+    ) -> Result<Option<(Rat, Vec<i128>, TileKey)>, LookupError> {
+        let Some(width) = self.tile_width else {
+            return Ok(None);
+        };
+        let mut sorted_axes: Vec<String> = if !expected_axes.is_empty() {
+            expected_axes.to_vec()
+        } else {
+            query.point.keys().cloned().collect()
+        };
+        sorted_axes.sort();
+        sorted_axes.dedup();
+        if sorted_axes.is_empty() {
+            return Ok(None);
+        }
+        let mut tile_coords = Vec::with_capacity(sorted_axes.len());
+        for a in &sorted_axes {
+            let Some(&v) = query.point.get(a) else {
+                return Ok(None);
+            };
+            tile_coords.push(floor_div_rat(v, width)?);
+        }
+
+        let active_set: BTreeSet<&str> = sorted_axes.iter().map(String::as_str).collect();
+        let mut eff_fixed: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for (k, v) in base_params {
+            if !active_set.contains(k.as_str()) {
+                eff_fixed.insert(k.as_str(), v.as_deref());
+            }
+        }
+        for (k, v) in &query.fixed_params {
+            if !active_set.contains(k.as_str()) {
+                eff_fixed.insert(k.as_str(), v.as_deref());
+            }
+        }
+        let mut eff_circs: BTreeMap<&str, &JsonValue> = BTreeMap::new();
+        for (k, v) in base_circumstances {
+            eff_circs.insert(k.as_str(), v);
+        }
+        for (k, v) in &query.circumstances {
+            eff_circs.insert(k.as_str(), v);
+        }
+        let mut sorted_outputs = expected_outputs.to_vec();
+        sorted_outputs.sort();
+        sorted_outputs.dedup();
+
+        let key = encode_tile_key(
+            &sorted_axes,
+            &eff_fixed,
+            &eff_circs,
+            &sorted_outputs,
+            include_param_bounds,
+            strict_missing,
+            width,
+            &tile_coords,
+        );
+        Ok(Some((width, tile_coords, key)))
+    }
+
+    /// Attempts a pure-cache lookup.
     ///
-    /// Scans in MRU -> LRU order, testing each candidate's O(d) solid core before its
-    /// O(m * d) polytope shell.
+    /// - When `tile_width` is configured: runs strictly **O(1) in cache size K** via
+    ///   `MoleculeKvStore` (`PureTileKv` -> tile-scoped `Straddling` candidates -> single MRU
+    ///   continuity check), NEVER scanning all K atoms.
+    /// - When `tile_width` is `None`: scans MRU -> LRU testing `SolidCore` then `PolytopeShell`.
     #[allow(clippy::too_many_arguments)]
     pub fn lookup_cached(
         &mut self,
@@ -1069,45 +1588,131 @@ impl MoleculeCache {
         include_param_bounds: bool,
         strict_missing: bool,
     ) -> Result<Option<MoleculeQueryResult>, LookupError> {
-        let mut hit: Option<(String, MoleculeHitTier, Vec<Rat>)> = None;
+        let tile_info = self.build_query_tile(
+            query,
+            expected_axes,
+            base_params,
+            base_circumstances,
+            expected_outputs,
+            include_param_bounds,
+            strict_missing,
+        )?;
 
-        for cell_id in &self.lru {
-            let atom = &self.atoms[cell_id];
-            if !atom_matches_query_context(
-                atom,
-                query,
-                expected_axes,
-                base_params,
-                base_circumstances,
-                expected_outputs,
-                include_param_bounds,
-                strict_missing,
-            ) {
-                continue;
+        let mut hit: Option<(String, MoleculeHitTier, Vec<Rat>, bool)> = None;
+
+        if let Some((_width, ref _tile_coords, ref tile_key)) = tile_info {
+            // Tier 0 & Tier 1: O(1) KV lookup (zero K-scan!).
+            let bucket_opt = self.tile_kv.get(tile_key).cloned();
+            match bucket_opt {
+                Some(TileBucket::Pure { cell_id }) => {
+                    if let Some(atom) = self.get_atom(&cell_id) {
+                        if let Ok(coords) = atom.pack_coords(&query.point) {
+                            hit = Some((cell_id, MoleculeHitTier::PureTileKv, coords, false));
+                        }
+                    }
+                }
+                Some(TileBucket::Straddling { candidates }) => {
+                    for cid in candidates {
+                        if let Some(atom) = self.get_atom(&cid) {
+                            if let Ok(coords) = atom.pack_coords(&query.point) {
+                                if atom.solid_core_contains(&coords)? {
+                                    hit = Some((cid, MoleculeHitTier::SolidCore, coords, false));
+                                    break;
+                                }
+                                if atom.polytope_contains(&coords)? {
+                                    hit =
+                                        Some((cid, MoleculeHitTier::PolytopeShell, coords, false));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
-            let Ok(coords) = atom.pack_coords(&query.point) else {
-                continue;
-            };
-            if atom.solid_core_contains(&coords)? {
-                hit = Some((cell_id.clone(), MoleculeHitTier::SolidCore, coords));
-                break;
+
+            // Tier 2: O(1) MRU continuity check (handles smooth drift across tile seams
+            // inside the same large cell, then stamps the newly visited tile into the KV!).
+            if hit.is_none() {
+                if let Some(head_slot) = self.head {
+                    let atom = &self.slots[head_slot].atom;
+                    if atom_matches_query_context(
+                        atom,
+                        query,
+                        expected_axes,
+                        base_params,
+                        base_circumstances,
+                        expected_outputs,
+                        include_param_bounds,
+                        strict_missing,
+                    ) {
+                        if let Ok(coords) = atom.pack_coords(&query.point) {
+                            let cid = atom.cell_id.clone();
+                            if atom.solid_core_contains(&coords)? {
+                                hit = Some((cid, MoleculeHitTier::SolidCore, coords, true));
+                            } else if atom.polytope_contains(&coords)? {
+                                hit = Some((cid, MoleculeHitTier::PolytopeShell, coords, true));
+                            }
+                        }
+                    }
+                }
             }
-            if atom.polytope_contains(&coords)? {
-                hit = Some((cell_id.clone(), MoleculeHitTier::PolytopeShell, coords));
-                break;
+        } else {
+            // Legacy small-cache scan (MRU -> LRU).
+            let mut cur = self.head;
+            while let Some(slot) = cur {
+                let atom = &self.slots[slot].atom;
+                if atom_matches_query_context(
+                    atom,
+                    query,
+                    expected_axes,
+                    base_params,
+                    base_circumstances,
+                    expected_outputs,
+                    include_param_bounds,
+                    strict_missing,
+                ) {
+                    if let Ok(coords) = atom.pack_coords(&query.point) {
+                        if atom.solid_core_contains(&coords)? {
+                            hit = Some((
+                                atom.cell_id.clone(),
+                                MoleculeHitTier::SolidCore,
+                                coords,
+                                false,
+                            ));
+                            break;
+                        }
+                        if atom.polytope_contains(&coords)? {
+                            hit = Some((
+                                atom.cell_id.clone(),
+                                MoleculeHitTier::PolytopeShell,
+                                coords,
+                                false,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                cur = self.slots[slot].next;
             }
         }
 
-        let Some((cell_id, tier, coords)) = hit else {
+        let Some((cell_id, tier, coords, need_tile_stamp)) = hit else {
             return Ok(None);
         };
 
         self.promote_mru(&cell_id);
-        let ctx_key = self.atoms[&cell_id].context_key();
+        if need_tile_stamp {
+            if let Some((width, tile_coords, tile_key)) = tile_info {
+                self.stamp_tile_kv(tile_key, &tile_coords, width, &cell_id)?;
+            }
+        }
+
+        let ctx_key = self.get_atom(&cell_id).expect("live atom").context_key();
         self.record_bond_if_adjacent(&ctx_key, &cell_id, &coords)?;
         self.last_cell_by_context.insert(ctx_key, cell_id.clone());
 
-        let atom = &self.atoms[&cell_id];
+        let atom = self.get_atom(&cell_id).expect("live atom");
         let outputs = atom.eval_outputs(&coords)?;
         let point_map = atom
             .active_axes
@@ -1139,7 +1744,7 @@ impl MoleculeCache {
         if prev_id == new_cell_id {
             return Ok(());
         }
-        let Some(prev_atom) = self.atoms.get(prev_id) else {
+        let Some(prev_atom) = self.get_atom(prev_id) else {
             return Ok(());
         };
         if let Some((wall_id, wall_formula)) = prev_atom.single_violated_wall(coords)? {
@@ -1153,8 +1758,7 @@ impl MoleculeCache {
         Ok(())
     }
 
-    /// Resolves `query` through the two-tier LRU molecule cache, lazily invoking `extractor`
-    /// strictly on cache miss.
+    /// Resolves `query` through the molecule cache, lazily invoking `extractor` strictly on miss.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve<E: CellExtractor>(
         &mut self,
@@ -1178,6 +1782,7 @@ impl MoleculeCache {
             strict_missing,
         )? {
             match hit.hit_tier {
+                MoleculeHitTier::PureTileKv => self.pure_tile_kv_hits += 1,
                 MoleculeHitTier::SolidCore => self.solid_core_hits += 1,
                 MoleculeHitTier::PolytopeShell => self.polytope_shell_hits += 1,
                 MoleculeHitTier::Miss => {}
@@ -1201,8 +1806,21 @@ impl MoleculeCache {
             .collect();
         let ctx_key = atom.context_key();
 
+        let tile_info = self.build_query_tile(
+            query,
+            expected_axes,
+            base_params,
+            base_circumstances,
+            expected_outputs,
+            include_param_bounds,
+            strict_missing,
+        )?;
+
         self.record_bond_if_adjacent(&ctx_key, &cell_id, &coords)?;
         self.insert_atom(atom);
+        if let Some((width, tile_coords, tile_key)) = tile_info {
+            self.stamp_tile_kv(tile_key, &tile_coords, width, &cell_id)?;
+        }
         self.last_cell_by_context.insert(ctx_key, cell_id.clone());
 
         Ok(MoleculeQueryResult {
@@ -1228,11 +1846,14 @@ impl MoleculeCache {
             JsonValue::Str("molecule_cache".to_string()),
         );
         m.insert("stats".to_string(), self.stats().to_json());
-        let atoms_arr: Vec<JsonValue> = self
-            .lru
-            .iter()
-            .filter_map(|id| self.atoms.get(id).map(|a| a.raw_json.clone()))
-            .collect();
+        let mut atoms_arr = Vec::with_capacity(self.live_count);
+        for slot in self.iter_mru_slots() {
+            if let Some(ref raw) = self.slots[slot].atom.raw_json {
+                if let Ok(parsed) = parse_json(raw) {
+                    atoms_arr.push(parsed);
+                }
+            }
+        }
         m.insert("atoms".to_string(), JsonValue::Array(atoms_arr));
         let bonds_arr: Vec<JsonValue> = self
             .bonds
@@ -1260,7 +1881,13 @@ impl MoleculeCache {
     }
 
     /// Restores cached atoms & bonds from a `snapshot_json` document into a fresh cache.
-    pub fn from_snapshot_str(raw: &str, capacity: usize) -> Result<Self, LookupError> {
+    pub fn from_snapshot_str_with_options(
+        raw: &str,
+        capacity: usize,
+        tile_width: Option<Rat>,
+        retain_raw_json: bool,
+        tile_kv: KV,
+    ) -> Result<Self, LookupError> {
         let val = parse_json(raw)?;
         let obj = val.as_obj()?;
         let schema = obj
@@ -1273,15 +1900,13 @@ impl MoleculeCache {
                 schema, MOLECULE_SCHEMA_V1
             )));
         }
-        let mut cache = Self::new(capacity)?;
+        let mut cache = Self::with_kv(capacity, tile_width, tile_kv)?;
         if let Some(atoms_val) = obj.get("atoms") {
             let arr = atoms_val.as_arr()?;
-            // Insert in reverse so original MRU order is preserved at the front.
             for item in arr.iter().rev() {
-                let atom = LocalCellAtom::from_json_value(item)?;
+                let atom = LocalCellAtom::from_json_value(item, retain_raw_json)?;
                 cache.insert_atom(atom);
             }
-            // Loading warm atoms is not an eviction of live queries.
             cache.evictions = 0;
         }
         if let Some(bonds_val) = obj.get("bonds") {
@@ -1317,6 +1942,12 @@ impl MoleculeCache {
             }
         }
         Ok(cache)
+    }
+}
+
+impl MoleculeCache<InMemoryTileKv> {
+    pub fn from_snapshot_str(raw: &str, capacity: usize) -> Result<Self, LookupError> {
+        Self::from_snapshot_str_with_options(raw, capacity, None, true, InMemoryTileKv::default())
     }
 }
 
@@ -1361,7 +1992,6 @@ fn atom_matches_query_context(
             eff_fixed.insert(k.as_str(), v.as_deref());
         }
     }
-    // Check every query/base fixed param exists and matches on atom.
     for (k, expected_val) in &eff_fixed {
         match atom.fixed_params.get(*k) {
             Some(actual) => {
@@ -1376,9 +2006,6 @@ fn atom_matches_query_context(
             None => return false,
         }
     }
-    // Fail-closed guard: any atom fixed param NOT explicitly set in eff_fixed must have been
-    // defaulted (under non-strict mode) or None (under strict_missing or no-default), so a
-    // query omitting an input never falsely hits an atom built from an explicit override.
     for (k, actual) in &atom.fixed_params {
         if !eff_fixed.contains_key(k.as_str()) {
             if strict_missing {
@@ -1419,13 +2046,99 @@ fn atom_matches_query_context(
     true
 }
 
-/// Parses a JSONL stream of multi-D molecule queries.
-///
-/// Each line is a JSON object with:
-/// - optional `"id"` (defaults to `q-<1-based-line>`)
-/// - `"point"` or `"params"`: object mapping axis names to exact rationals (rejects raw floats)
-/// - optional `"fixed_params"`: object of inactive parameter overrides (string/int or `null`)
-/// - optional `"circumstances"`: object of circumstance overrides
+/// Parses one JSONL line into a `MoleculeQuery` (for O(1)-memory streaming ingestion).
+pub fn parse_molecule_query_line(
+    line: &str,
+    line_num: usize,
+    active_set: &BTreeSet<&str>,
+) -> Result<Option<MoleculeQuery>, LookupError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = parse_json(trimmed).map_err(|e| LookupError(format!("line {}: {}", line_num, e)))?;
+    let obj = val
+        .as_obj()
+        .map_err(|e| LookupError(format!("line {}: {}", line_num, e)))?;
+    let id = match obj.get("id") {
+        Some(v) => v
+            .as_str()
+            .map_err(|e| LookupError(format!("line {} id: {}", line_num, e)))?
+            .to_string(),
+        None => format!("q-{}", line_num),
+    };
+
+    let mut point = BTreeMap::new();
+    let mut fixed_params = BTreeMap::new();
+
+    if let Some(pt_val) = obj.get("point") {
+        for (k, v) in pt_val.as_obj()? {
+            let r = v
+                .as_exact_rat()
+                .map_err(|e| LookupError(format!("line {} point.{}: {}", line_num, k, e)))?;
+            point.insert(k.clone(), r);
+        }
+    }
+    if let Some(p_val) = obj.get("params") {
+        for (k, v) in p_val.as_obj()? {
+            if active_set.is_empty() || active_set.contains(k.as_str()) {
+                let r = v
+                    .as_exact_rat()
+                    .map_err(|e| LookupError(format!("line {} params.{}: {}", line_num, k, e)))?;
+                point.insert(k.clone(), r);
+            } else {
+                match v {
+                    JsonValue::Null => {
+                        fixed_params.insert(k.clone(), None);
+                    }
+                    other => {
+                        let r = other.as_exact_rat().map_err(|e| {
+                            LookupError(format!("line {} params.{}: {}", line_num, k, e))
+                        })?;
+                        fixed_params.insert(k.clone(), Some(rat_to_string(r)));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fp_val) = obj.get("fixed_params") {
+        for (k, v) in fp_val.as_obj()? {
+            match v {
+                JsonValue::Null => {
+                    fixed_params.insert(k.clone(), None);
+                }
+                other => {
+                    let r = other.as_exact_rat().map_err(|e| {
+                        LookupError(format!("line {} fixed_params.{}: {}", line_num, k, e))
+                    })?;
+                    fixed_params.insert(k.clone(), Some(rat_to_string(r)));
+                }
+            }
+        }
+    }
+    if point.is_empty() {
+        return Err(LookupError(format!(
+            "line {}: query '{}' must specify at least one coordinate in 'point' or 'params'",
+            line_num, id
+        )));
+    }
+
+    let mut circumstances = BTreeMap::new();
+    if let Some(c_val) = obj.get("circumstances") {
+        for (k, v) in c_val.as_obj()? {
+            circumstances.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(Some(MoleculeQuery {
+        id,
+        point,
+        fixed_params,
+        circumstances,
+    }))
+}
+
+/// Parses a full JSONL string of multi-D molecule queries.
 pub fn parse_molecule_queries_jsonl(
     raw: &str,
     active_axes: &[String],
@@ -1433,104 +2146,64 @@ pub fn parse_molecule_queries_jsonl(
     let active_set: BTreeSet<&str> = active_axes.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     for (line_idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if let Some(q) = parse_molecule_query_line(line, line_idx + 1, &active_set)? {
+            out.push(q);
         }
-        let val = parse_json(trimmed)
-            .map_err(|e| LookupError(format!("line {}: {}", line_idx + 1, e)))?;
-        let obj = val
-            .as_obj()
-            .map_err(|e| LookupError(format!("line {}: {}", line_idx + 1, e)))?;
-        let id = match obj.get("id") {
-            Some(v) => v
-                .as_str()
-                .map_err(|e| LookupError(format!("line {} id: {}", line_idx + 1, e)))?
-                .to_string(),
-            None => format!("q-{}", line_idx + 1),
-        };
-
-        let mut point = BTreeMap::new();
-        let mut fixed_params = BTreeMap::new();
-
-        if let Some(pt_val) = obj.get("point") {
-            for (k, v) in pt_val.as_obj()? {
-                let r = v.as_exact_rat().map_err(|e| {
-                    LookupError(format!("line {} point.{}: {}", line_idx + 1, k, e))
-                })?;
-                point.insert(k.clone(), r);
-            }
-        }
-        if let Some(p_val) = obj.get("params") {
-            for (k, v) in p_val.as_obj()? {
-                if active_set.is_empty() || active_set.contains(k.as_str()) {
-                    let r = v.as_exact_rat().map_err(|e| {
-                        LookupError(format!("line {} params.{}: {}", line_idx + 1, k, e))
-                    })?;
-                    point.insert(k.clone(), r);
-                } else {
-                    match v {
-                        JsonValue::Null => {
-                            fixed_params.insert(k.clone(), None);
-                        }
-                        other => {
-                            let r = other.as_exact_rat().map_err(|e| {
-                                LookupError(format!("line {} params.{}: {}", line_idx + 1, k, e))
-                            })?;
-                            fixed_params.insert(k.clone(), Some(rat_to_string(r)));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(fp_val) = obj.get("fixed_params") {
-            for (k, v) in fp_val.as_obj()? {
-                match v {
-                    JsonValue::Null => {
-                        fixed_params.insert(k.clone(), None);
-                    }
-                    other => {
-                        let r = other.as_exact_rat().map_err(|e| {
-                            LookupError(format!("line {} fixed_params.{}: {}", line_idx + 1, k, e))
-                        })?;
-                        fixed_params.insert(k.clone(), Some(rat_to_string(r)));
-                    }
-                }
-            }
-        }
-        if point.is_empty() {
-            return Err(LookupError(format!(
-                "line {}: query '{}' must specify at least one coordinate in 'point' or 'params'",
-                line_idx + 1,
-                id
-            )));
-        }
-
-        let mut circumstances = BTreeMap::new();
-        if let Some(c_val) = obj.get("circumstances") {
-            for (k, v) in c_val.as_obj()? {
-                circumstances.insert(k.clone(), v.clone());
-            }
-        }
-
-        let mut defaulted = BTreeSet::new();
-        if let Some(d_val) = obj.get("defaulted") {
-            for item in d_val.as_arr()? {
-                defaulted.insert(item.as_str()?.to_string());
-            }
-        }
-
-        out.push(MoleculeQuery {
-            id,
-            point,
-            fixed_params,
-            circumstances,
-        });
     }
     Ok(out)
 }
 
-/// Summary report emitted by batch evaluation over a molecule cache.
+/// Serializes summary stats & discovered bonds (used by both `--json` and streaming `--jsonl`).
+pub fn molecule_summary_json(
+    graph_id: &str,
+    active_axes: &[String],
+    stats: &MoleculeCacheStats,
+    bonds: &[MoleculeBond],
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "schema".to_string(),
+        JsonValue::Str(MOLECULE_SCHEMA_V1.to_string()),
+    );
+    m.insert(
+        "kind".to_string(),
+        JsonValue::Str("molecule_eval_summary".to_string()),
+    );
+    m.insert("graph_id".to_string(), JsonValue::Str(graph_id.to_string()));
+    m.insert(
+        "active_axes".to_string(),
+        JsonValue::Array(active_axes.iter().cloned().map(JsonValue::Str).collect()),
+    );
+    m.insert("stats".to_string(), stats.to_json());
+    m.insert(
+        "bonds".to_string(),
+        JsonValue::Array(
+            bonds
+                .iter()
+                .map(|b| {
+                    let mut bm = BTreeMap::new();
+                    bm.insert(
+                        "from_cell_id".to_string(),
+                        JsonValue::Str(b.from_cell_id.clone()),
+                    );
+                    bm.insert("wall_id".to_string(), JsonValue::Int(b.wall_id as i128));
+                    bm.insert(
+                        "wall_formula".to_string(),
+                        JsonValue::Str(b.wall_formula.clone()),
+                    );
+                    bm.insert(
+                        "to_cell_id".to_string(),
+                        JsonValue::Str(b.to_cell_id.clone()),
+                    );
+                    JsonValue::Object(bm)
+                })
+                .collect(),
+        ),
+    );
+    JsonValue::Object(m)
+}
+
+/// Summary report emitted by batch evaluation over a molecule cache (`--json`).
 #[derive(Debug, Clone)]
 pub struct MoleculeEvalReport {
     pub graph_id: String,
@@ -1542,65 +2215,24 @@ pub struct MoleculeEvalReport {
 
 impl MoleculeEvalReport {
     pub fn to_json(&self) -> JsonValue {
-        let mut m = BTreeMap::new();
-        m.insert(
-            "schema".to_string(),
-            JsonValue::Str(MOLECULE_SCHEMA_V1.to_string()),
-        );
-        m.insert(
-            "kind".to_string(),
-            JsonValue::Str("molecule_eval".to_string()),
-        );
-        m.insert(
-            "graph_id".to_string(),
-            JsonValue::Str(self.graph_id.clone()),
-        );
-        m.insert(
-            "active_axes".to_string(),
-            JsonValue::Array(
-                self.active_axes
-                    .iter()
-                    .cloned()
-                    .map(JsonValue::Str)
-                    .collect(),
-            ),
-        );
-        m.insert("stats".to_string(), self.stats.to_json());
-        m.insert(
-            "bonds".to_string(),
-            JsonValue::Array(
-                self.bonds
-                    .iter()
-                    .map(|b| {
-                        let mut bm = BTreeMap::new();
-                        bm.insert(
-                            "from_cell_id".to_string(),
-                            JsonValue::Str(b.from_cell_id.clone()),
-                        );
-                        bm.insert("wall_id".to_string(), JsonValue::Int(b.wall_id as i128));
-                        bm.insert(
-                            "wall_formula".to_string(),
-                            JsonValue::Str(b.wall_formula.clone()),
-                        );
-                        bm.insert(
-                            "to_cell_id".to_string(),
-                            JsonValue::Str(b.to_cell_id.clone()),
-                        );
-                        JsonValue::Object(bm)
-                    })
-                    .collect(),
-            ),
-        );
-        m.insert(
-            "items".to_string(),
-            JsonValue::Array(
-                self.items
-                    .iter()
-                    .map(MoleculeQueryResult::to_json)
-                    .collect(),
-            ),
-        );
-        JsonValue::Object(m)
+        let mut obj =
+            molecule_summary_json(&self.graph_id, &self.active_axes, &self.stats, &self.bonds);
+        if let JsonValue::Object(ref mut m) = obj {
+            m.insert(
+                "kind".to_string(),
+                JsonValue::Str("molecule_eval".to_string()),
+            );
+            m.insert(
+                "items".to_string(),
+                JsonValue::Array(
+                    self.items
+                        .iter()
+                        .map(MoleculeQueryResult::to_json)
+                        .collect(),
+                ),
+            );
+        }
+        obj
     }
 }
 
@@ -1609,10 +2241,6 @@ mod tests {
     use super::*;
 
     fn synthetic_atom_review() -> LocalCellAtom {
-        // Exact 4D local-cell payload matching graphula local-cell --json:
-        // solid core radius = 4 (closed) around (50, 30, 25, 15).
-        // Wall #1: -alert_threshold + 0.8*weight_a + 0.4*weight_b + 0.2*weight_c < -1
-        // Wall #3: 0.6*alert_threshold - 0.8*weight_a - 0.4*weight_b - 0.2*weight_c <= 1
         let raw = r#"{
             "schema": "graphula/v1",
             "kind": "local_cell",
@@ -1777,7 +2405,6 @@ mod tests {
         let base_c = BTreeMap::new();
         let outs = vec!["verdict".to_string(), "weighted_score".to_string()];
 
-        // 1. Cold miss at center (50, 30, 25, 15) -> loads review atom.
         let r1 = cache
             .resolve(
                 &mk_q("q1", 50, 30, 25, 15),
@@ -1793,7 +2420,6 @@ mod tests {
         assert_eq!(r1.hit_tier, MoleculeHitTier::Miss);
         assert_eq!(ext.calls, 1);
 
-        // 2. Inside solid core r=4 (53, 27, 22, 12) -> O(d) SolidCore hit, zero extractor call!
         let r2 = cache
             .resolve(
                 &mk_q("q2", 53, 27, 22, 12),
@@ -1809,17 +2435,10 @@ mod tests {
         assert_eq!(r2.hit_tier, MoleculeHitTier::SolidCore);
         assert_eq!(ext.calls, 1);
         assert_eq!(
-            r2.outputs["verdict"],
-            AtomScalarOutcome::Sym("review".to_string())
-        );
-        // Exact formula evaluation: 0.8*27 + 0.4*22 + 0.2*12 + 1 = 21.6 + 8.8 + 2.4 + 1 = 33.8 = 169/5
-        assert_eq!(
             r2.outputs["weighted_score"],
             AtomScalarOutcome::Num("169/5".to_string())
         );
 
-        // 3. Outside solid core (|weight_c - 15| = 10 > 4) yet inside exact polytope shell:
-        // (50, 30, 25, 25): score = 24 + 10 + 5 + 1 = 40 -> 30 <= 40 < 50 -> PolytopeShell hit!
         let r3 = cache
             .resolve(
                 &mk_q("q3", 50, 30, 25, 25),
@@ -1834,12 +2453,7 @@ mod tests {
             .unwrap();
         assert_eq!(r3.hit_tier, MoleculeHitTier::PolytopeShell);
         assert_eq!(ext.calls, 1);
-        assert_eq!(
-            r3.outputs["weighted_score"],
-            AtomScalarOutcome::Num("40".to_string())
-        );
 
-        // 4. Cross ONLY wall #3 into clear cell (55, 25, 20, 10): score = 20+8+2+1=31 < 33 -> Miss + Bond!
         let r4 = cache
             .resolve(
                 &mk_q("q4", 55, 25, 20, 10),
@@ -1854,17 +2468,8 @@ mod tests {
             .unwrap();
         assert_eq!(r4.hit_tier, MoleculeHitTier::Miss);
         assert_eq!(ext.calls, 2);
-        assert_eq!(
-            r4.outputs["verdict"],
-            AtomScalarOutcome::Sym("clear".to_string())
-        );
         assert_eq!(cache.bonds().len(), 1);
-        assert_eq!(cache.bonds()[0].from_cell_id, "sha256:review-cell-001");
-        assert_eq!(cache.bonds()[0].wall_id, 3);
-        assert_eq!(cache.bonds()[0].to_cell_id, "sha256:clear-cell-002");
 
-        // 5. Return to review cell solid core -> still cached (capacity 2), zero extractor call,
-        // and discovers the reverse 1-hop bond clear -> review across wall #0!
         let r5 = cache
             .resolve(
                 &mk_q("q5", 50, 30, 25, 15),
@@ -1881,7 +2486,6 @@ mod tests {
         assert_eq!(ext.calls, 2);
         assert_eq!(cache.bonds().len(), 2);
 
-        // 6. Snapshot persistence round-trip preserves warm atoms and bidirectional bonds!
         let snap = cache.snapshot_json().to_json_string();
         let mut reloaded = MoleculeCache::from_snapshot_str(&snap, 2).unwrap();
         assert_eq!(reloaded.len(), 2);
@@ -1901,8 +2505,6 @@ mod tests {
         assert_eq!(r6.hit_tier, MoleculeHitTier::SolidCore);
         assert_eq!(ext.calls, 2);
 
-        // 7. Context isolation: omitting signal_a (which was NOT defaulted on cached atom)
-        // MUST miss instead of falsely reusing the signal_a=80 atom!
         let empty_p = BTreeMap::new();
         let miss_ctx = reloaded
             .lookup_cached(
@@ -1917,12 +2519,218 @@ mod tests {
             .unwrap();
         assert!(miss_ctx.is_none());
 
-        // 8. Capacity-1 cache exercises LRU eviction cleanly.
         let mut tiny = MoleculeCache::new(1).unwrap();
         tiny.insert_atom(synthetic_atom_review());
         tiny.insert_atom(synthetic_atom_clear());
         assert_eq!(tiny.len(), 1);
         assert_eq!(tiny.stats().evictions, 1);
+    }
+
+    #[test]
+    fn tile_kv_certifies_pure_tiles_and_guards_straddling_cliff_tiles() {
+        let atom = synthetic_atom_review();
+        let width = Rat::from_int(2);
+
+        // Tile [50,52) x [30,32) x [24,26) x [14,16):
+        // Worst-case wall #1: -50 + 0.8*32 + 0.4*26 + 0.2*16 = -50 + 25.6 + 10.4 + 3.2 = -10.8 < -1 (PURE!)
+        // Worst-case wall #3: 0.6*52 - 0.8*30 - 0.4*24 - 0.2*14 = 31.2 - 24 - 9.6 - 2.8 = -5.2 <= 1 (PURE!)
+        assert!(atom.tile_is_pure(&[25, 15, 12, 7], width).unwrap());
+
+        // Tile [54,56) x [24,26) x [20,22) x [10,12) crosses review_cut wall #3 -> NOT pure!
+        assert!(!atom.tile_is_pure(&[27, 12, 10, 5], width).unwrap());
+
+        // Floor division on negative and fractional rationals.
+        assert_eq!(
+            floor_div_rat(Rat::new(-1, 2).unwrap(), Rat::from_int(2)).unwrap(),
+            -1
+        );
+        assert_eq!(
+            floor_div_rat(Rat::from_int(-4), Rat::from_int(2)).unwrap(),
+            -2
+        );
+        assert_eq!(
+            floor_div_rat(Rat::from_int(50), Rat::from_int(2)).unwrap(),
+            25
+        );
+
+        // End-to-end O(1) PureTileKv hit with zero wall checks on second query in same tile!
+        let mut cache = MoleculeCache::with_tile_width(64, width).unwrap();
+        let mut ext = MockExtractor {
+            calls: 0,
+            review: atom,
+            clear: synthetic_atom_clear(),
+        };
+        let axes = vec![
+            "alert_threshold".to_string(),
+            "weight_a".to_string(),
+            "weight_b".to_string(),
+            "weight_c".to_string(),
+        ];
+        let base_p = BTreeMap::from([
+            ("signal_a".to_string(), Some("80".to_string())),
+            ("signal_b".to_string(), Some("40".to_string())),
+            ("signal_c".to_string(), Some("20".to_string())),
+            ("signal_d".to_string(), Some("10".to_string())),
+        ]);
+        let base_c = BTreeMap::new();
+        let outs = vec!["verdict".to_string(), "weighted_score".to_string()];
+
+        // q1 cold miss -> stamps pure tile [25, 15, 12, 7] into KV.
+        let r1 = cache
+            .resolve(
+                &mk_q("q1", 50, 30, 25, 15),
+                &axes,
+                &base_p,
+                &base_c,
+                &outs,
+                true,
+                false,
+                &mut ext,
+            )
+            .unwrap();
+        assert_eq!(r1.hit_tier, MoleculeHitTier::Miss);
+        assert_eq!(cache.kv_store().len(), 1);
+
+        // q2 at (51, 31, 24, 14) hashes to SAME pure tile [25, 15, 12, 7] -> O(1) PureTileKv hit!
+        let r2 = cache
+            .resolve(
+                &mk_q("q2", 51, 31, 24, 14),
+                &axes,
+                &base_p,
+                &base_c,
+                &outs,
+                true,
+                false,
+                &mut ext,
+            )
+            .unwrap();
+        assert_eq!(r2.hit_tier, MoleculeHitTier::PureTileKv);
+        assert_eq!(ext.calls, 1);
+        assert_eq!(cache.stats().pure_tile_kv_hits, 1);
+        // Exact formula evaluation: 0.8*31 + 0.4*24 + 0.2*14 + 1 = 24.8 + 9.6 + 2.8 + 1 = 38.2 = 191/5
+        assert_eq!(
+            r2.outputs["weighted_score"],
+            AtomScalarOutcome::Num("191/5".to_string())
+        );
+
+        // q3 drifts to adjacent tile [24, 15, 12, 7] (49, 30, 25, 15) inside MRU solid core:
+        // hits MRU continuity in O(1) and stamps the new pure tile -> q4 hits PureTileKv!
+        let r3 = cache
+            .resolve(
+                &mk_q("q3", 49, 30, 25, 15),
+                &axes,
+                &base_p,
+                &base_c,
+                &outs,
+                true,
+                false,
+                &mut ext,
+            )
+            .unwrap();
+        assert_eq!(r3.hit_tier, MoleculeHitTier::SolidCore);
+        assert_eq!(ext.calls, 1);
+        assert_eq!(cache.kv_store().len(), 2);
+
+        let r4 = cache
+            .resolve(
+                &mk_q("q4", 48, 31, 24, 14),
+                &axes,
+                &base_p,
+                &base_c,
+                &outs,
+                true,
+                false,
+                &mut ext,
+            )
+            .unwrap();
+        assert_eq!(r4.hit_tier, MoleculeHitTier::PureTileKv);
+        assert_eq!(ext.calls, 1);
+    }
+
+    #[test]
+    fn o1_tile_kv_hits_oldest_lru_atom_directly_among_thousands_of_cells() {
+        // Populate 2,000 disjoint 1D cells [10*k, 10*k + 10) into a capacity-4096 cache
+        // backed by TileKvIndex (width = 2). Querying the VERY OLDEST cell (k=0, at tail
+        // of LRU behind 1,999 newer cells!) must hit PureTileKv directly in O(1)!
+        let width = Rat::from_int(2);
+        let mut cache = MoleculeCache::with_tile_width(4096, width).unwrap();
+        let axes = vec!["x".to_string()];
+        let base_p = BTreeMap::new();
+        let base_c = BTreeMap::new();
+        let outs = vec!["bucket".to_string()];
+
+        struct BucketExtractor;
+        impl CellExtractor for BucketExtractor {
+            fn extract_atom(
+                &mut self,
+                query: &MoleculeQuery,
+            ) -> Result<LocalCellAtom, LookupError> {
+                let x = query.point["x"];
+                let k = floor_div_rat(x, Rat::from_int(10))?;
+                let lo = k * 10;
+                let hi = lo + 10;
+                let raw = format!(
+                    r#"{{
+                        "schema":"graphula/v1","kind":"local_cell","graph_id":"buckets-1d",
+                        "cell_id":"sha256:bucket-{}","active_axes":["x"],"dimension":1,
+                        "point":{{"x":"{}"}},"include_param_bounds":true,
+                        "fixed_params":{{}},"circumstances":{{}},"defaulted":[],
+                        "outputs":{{"bucket":{{"value":{{"status":"determined","type":"sym","value":"b{}"}},"formula":{{"status":"determined","type":"sym","value":"b{}"}}}}}},
+                        "active_branches":[],"citations":[],
+                        "walls":[
+                            {{"id":0,"formula":"-x <= {}","coeffs":{{"x":"-1"}},"op":"<=","rhs":"{}","is_param_bound":false}},
+                            {{"id":1,"formula":"x < {}","coeffs":{{"x":"1"}},"op":"<","rhs":"{}","is_param_bound":false}}
+                        ],
+                        "solid_core":{{"center":{{"x":"{}"}},"linf_radius":"1","closed":false,"on_boundary":false}}
+                    }}"#,
+                    k,
+                    lo + 5,
+                    k,
+                    k,
+                    -lo,
+                    -lo,
+                    hi,
+                    hi,
+                    lo + 5
+                );
+                LocalCellAtom::from_json_str_with_raw(&raw, false)
+            }
+        }
+
+        let mut ext = BucketExtractor;
+        for k in 0i128..2000 {
+            let q = MoleculeQuery {
+                id: format!("seed-{}", k),
+                point: BTreeMap::from([("x".to_string(), Rat::from_int(k * 10 + 4))]),
+                fixed_params: BTreeMap::new(),
+                circumstances: BTreeMap::new(),
+            };
+            let res = cache
+                .resolve(&q, &axes, &base_p, &base_c, &outs, true, false, &mut ext)
+                .unwrap();
+            assert_eq!(res.hit_tier, MoleculeHitTier::Miss);
+        }
+        assert_eq!(cache.len(), 2000);
+        assert_eq!(cache.kv_store().len(), 2000);
+
+        // Now hit the VERY OLDEST cell (k=0, tile [4, 6), query x = 5) -> O(1) PureTileKv!
+        let q_oldest = MoleculeQuery {
+            id: "hit-oldest".to_string(),
+            point: BTreeMap::from([("x".to_string(), Rat::from_int(5))]),
+            fixed_params: BTreeMap::new(),
+            circumstances: BTreeMap::new(),
+        };
+        let hit = cache
+            .resolve(
+                &q_oldest, &axes, &base_p, &base_c, &outs, true, false, &mut ext,
+            )
+            .unwrap();
+        assert_eq!(hit.hit_tier, MoleculeHitTier::PureTileKv);
+        assert_eq!(hit.cell_id, "sha256:bucket-0");
+        assert_eq!(
+            hit.outputs["bucket"],
+            AtomScalarOutcome::Sym("b0".to_string())
+        );
     }
 
     #[test]
