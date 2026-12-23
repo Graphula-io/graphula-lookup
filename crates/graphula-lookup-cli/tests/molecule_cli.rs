@@ -1,0 +1,262 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use graphula_lookup_core::{parse_json, JsonValue, MOLECULE_SCHEMA_V1};
+
+fn lookup_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_graphula-lookup")
+}
+
+fn sibling_graphula_bin_and_fixture() -> Option<(PathBuf, PathBuf)> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let graphula_root = root.join("../graphula");
+    let bin = std::env::var_os("GRAPHULA_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| graphula_root.join("target/debug/graphula"));
+    let fixture = graphula_root.join("fixtures/multi-signal-scoring.json");
+    if bin.is_file() && fixture.is_file() {
+        Some((bin, fixture))
+    } else {
+        None
+    }
+}
+
+fn json_field<'a>(v: &'a JsonValue, key: &str) -> &'a JsonValue {
+    match v {
+        JsonValue::Object(m) => m
+            .get(key)
+            .unwrap_or_else(|| panic!("missing key '{}' in {:?}", key, v)),
+        other => panic!("expected object for key '{}', got {:?}", key, other),
+    }
+}
+
+#[test]
+fn molecule_eval_rejects_raw_float_queries_fail_closed() {
+    let tmp = std::env::temp_dir().join(format!(
+        "graphula-lookup-molecule-float-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let queries_path = tmp.join("bad.jsonl");
+    fs::write(&queries_path, "{\"id\":\"q1\",\"point\":{\"x\":1.5}}\n").unwrap();
+
+    let out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            "unused.json",
+            "--axes",
+            "x",
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run molecule-eval");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("raw IEEE-754 float"),
+        "expected raw float rejection, got: {}",
+        stderr
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn molecule_eval_end_to_end_4d_process_boundary_and_warm_cache_parity() {
+    let Some((graphula_bin, fixture)) = sibling_graphula_bin_and_fixture() else {
+        // Sibling `graphula` binary is optional in standalone builds; core unit tests still
+        // cover the full two-tier LRU molecule cache offline.
+        return;
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "graphula-lookup-molecule-e2e-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 7 queries across 4D space (alert_threshold, weight_a, weight_b, weight_c):
+    // q1: cold miss -> review cell (50, 30, 25, 15), solid core r=4
+    // q2: inside review solid core (53, 27, 22, 12) -> SolidCore hit!
+    // q3: inside review solid core corner (54, 26, 21, 11) -> SolidCore hit!
+    // q4: outside solid core (|wc-15|=10 > 4) yet inside review polytope (50, 30, 25, 25) -> PolytopeShell hit!
+    // q5: cross wall #3 into clear cell (55, 25, 20, 10) -> Miss + discovers 1-hop bond!
+    // q6: inside clear cell -> cached hit!
+    // q7: return to review cell solid core (48, 32, 26, 16) -> SolidCore hit!
+    let queries_path = tmp.join("queries.jsonl");
+    let cache_path = tmp.join("cache.json");
+    fs::write(
+        &queries_path,
+        concat!(
+            "{\"id\":\"q1\",\"point\":{\"alert_threshold\":\"50\",\"weight_a\":\"30\",\"weight_b\":\"25\",\"weight_c\":\"15\"}}\n",
+            "{\"id\":\"q2\",\"point\":{\"alert_threshold\":\"53\",\"weight_a\":\"27\",\"weight_b\":\"22\",\"weight_c\":\"12\"}}\n",
+            "{\"id\":\"q3\",\"point\":{\"alert_threshold\":\"54\",\"weight_a\":\"26\",\"weight_b\":\"21\",\"weight_c\":\"11\"}}\n",
+            "{\"id\":\"q4\",\"point\":{\"alert_threshold\":\"50\",\"weight_a\":\"30\",\"weight_b\":\"25\",\"weight_c\":\"25\"}}\n",
+            "{\"id\":\"q5\",\"point\":{\"alert_threshold\":\"55\",\"weight_a\":\"25\",\"weight_b\":\"20\",\"weight_c\":\"10\"}}\n",
+            "{\"id\":\"q6\",\"point\":{\"alert_threshold\":\"55\",\"weight_a\":\"25\",\"weight_b\":\"20\",\"weight_c\":\"10\"}}\n",
+            "{\"id\":\"q7\",\"point\":{\"alert_threshold\":\"48\",\"weight_a\":\"32\",\"weight_b\":\"26\",\"weight_c\":\"16\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            fixture.to_str().unwrap(),
+            "--axes",
+            "weight_a,weight_b,weight_c,alert_threshold",
+            "--param",
+            "signal_a=80",
+            "--param",
+            "signal_b=40",
+            "--param",
+            "signal_c=20",
+            "--param",
+            "signal_d=10",
+            "--output",
+            "weighted_score",
+            "--output",
+            "verdict",
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--capacity",
+            "16",
+            "--graphula-bin",
+            graphula_bin.to_str().unwrap(),
+            "--cache-out",
+            cache_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run molecule-eval e2e");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_json(&String::from_utf8(out.stdout).unwrap()).expect("valid JSON");
+    assert_eq!(
+        json_field(&parsed, "schema"),
+        &JsonValue::Str(MOLECULE_SCHEMA_V1.to_string())
+    );
+    let stats = json_field(&parsed, "stats");
+    assert_eq!(json_field(stats, "total_queries"), &JsonValue::Int(7));
+    assert_eq!(json_field(stats, "cache_misses"), &JsonValue::Int(2));
+    assert_eq!(json_field(stats, "total_hits"), &JsonValue::Int(5));
+    assert_eq!(json_field(stats, "solid_core_hits"), &JsonValue::Int(4));
+    assert_eq!(json_field(stats, "polytope_shell_hits"), &JsonValue::Int(1));
+    // Bidirectional 1-hop molecule bonds: review -> clear (q4->q5) and clear -> review (q6->q7).
+    assert_eq!(json_field(stats, "discovered_bonds"), &JsonValue::Int(2));
+
+    // Differential check: every single cached item's verdict and weighted_score must match
+    // direct `graphula eval` bit-for-bit!
+    let JsonValue::Array(items) = json_field(&parsed, "items") else {
+        panic!("expected items array");
+    };
+    assert_eq!(items.len(), 7);
+    for item in items {
+        let pt = json_field(item, "point").as_obj().unwrap();
+        let ev = Command::new(&graphula_bin)
+            .args([
+                "eval",
+                fixture.to_str().unwrap(),
+                "--param",
+                "signal_a=80",
+                "--param",
+                "signal_b=40",
+                "--param",
+                "signal_c=20",
+                "--param",
+                "signal_d=10",
+                "--param",
+                &format!(
+                    "alert_threshold={}",
+                    pt["alert_threshold"].as_str().unwrap()
+                ),
+                "--param",
+                &format!("weight_a={}", pt["weight_a"].as_str().unwrap()),
+                "--param",
+                &format!("weight_b={}", pt["weight_b"].as_str().unwrap()),
+                "--param",
+                &format!("weight_c={}", pt["weight_c"].as_str().unwrap()),
+                "--output",
+                "weighted_score",
+                "--output",
+                "verdict",
+                "--json",
+            ])
+            .output()
+            .expect("run direct graphula eval");
+        assert!(ev.status.success());
+        let direct = parse_json(&String::from_utf8(ev.stdout).unwrap()).unwrap();
+        let direct_outs = json_field(&direct, "outputs");
+        let cached_outs = json_field(item, "outputs");
+        assert_eq!(
+            json_field(json_field(cached_outs, "verdict"), "value"),
+            json_field(json_field(direct_outs, "verdict"), "sym"),
+            "verdict mismatch on {:?}",
+            item
+        );
+        let cached_score = json_field(json_field(cached_outs, "weighted_score"), "value")
+            .as_exact_rat()
+            .unwrap();
+        let direct_score = json_field(json_field(direct_outs, "weighted_score"), "value")
+            .as_exact_rat()
+            .unwrap();
+        assert_eq!(
+            cached_score, direct_score,
+            "weighted_score mismatch on {:?}",
+            item
+        );
+    }
+
+    // Re-run with `--cache-in`: ZERO subprocess calls (7/7 hits, 0 misses), even with a
+    // bogus --graphula-bin proving no subprocess was spawned!
+    let warm_out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            fixture.to_str().unwrap(),
+            "--axes",
+            "weight_a,weight_b,weight_c,alert_threshold",
+            "--param",
+            "signal_a=80",
+            "--param",
+            "signal_b=40",
+            "--param",
+            "signal_c=20",
+            "--param",
+            "signal_d=10",
+            "--output",
+            "weighted_score",
+            "--output",
+            "verdict",
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--cache-in",
+            cache_path.to_str().unwrap(),
+            "--graphula-bin",
+            "nonexistent-graphula-binary-must-not-be-invoked",
+            "--json",
+        ])
+        .output()
+        .expect("run warm molecule-eval");
+    assert!(
+        warm_out.status.success(),
+        "warm cache should not invoke subprocess; stderr: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm_parsed = parse_json(&String::from_utf8(warm_out.stdout).unwrap()).unwrap();
+    let warm_stats = json_field(&warm_parsed, "stats");
+    assert_eq!(json_field(warm_stats, "cache_misses"), &JsonValue::Int(0));
+    assert_eq!(json_field(warm_stats, "total_hits"), &JsonValue::Int(7));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
