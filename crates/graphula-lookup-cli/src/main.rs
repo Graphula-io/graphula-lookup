@@ -9,13 +9,14 @@ use graphula_lookup_core::{
     calibrate_2d, calibrate_3d, compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases,
     diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, eval_tier_rows_2d,
     eval_tier_rows_3d, export_cond3d_html, export_diff_html, export_explorer_html,
-    extract_facets_from_text, mine_boundary, parse_cal_pairs_jsonl, parse_feature_rows_jsonl,
-    parse_json, parse_molecule_queries_jsonl, parse_multi_records_jsonl, parse_polygon_json,
-    parse_records_3d_jsonl, parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string,
-    run_benchmark, run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec,
-    ExplorerOptions, ExtractSchema, JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex,
-    PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook,
-    DEFAULT_MOLECULE_CAPACITY, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    extract_facets_from_text, mine_boundary, molecule_summary_json, parse_cal_pairs_jsonl,
+    parse_feature_rows_jsonl, parse_json, parse_molecule_query_line, parse_multi_records_jsonl,
+    parse_polygon_json, parse_records_3d_jsonl, parse_records_jsonl_for_atlas,
+    parse_tier_rows_jsonl, rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CalShape,
+    CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions, ExtractSchema, InMemoryTileKv,
+    JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex,
+    RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook, DEFAULT_MOLECULE_CAPACITY,
+    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -47,7 +48,7 @@ fn usage() {
            graphula-lookup diff-atlas --old-atlas <v1.json> --new-atlas <v2.json> --records <records.jsonl|-> [--eps <q>] [--limit N] [--out-html <diff.html>] [--json]\n\
            graphula-lookup multi-locate --manifest <multi.json> [--records <multi.jsonl|->] [--axis k=v]... [--circumstance k=v]... [--k N] [--json]\n\
            graphula-lookup multi-partial --manifest <multi.json> [--axis k=v]... [--circumstance k=v]... [--json]\n\
-           graphula-lookup molecule-eval --graph <graph.json> --input <queries.jsonl|-> [--axes p1,p2,...] [--output <node>]... [--param k=v]... [--circumstance k=v]... [--capacity N] [--no-param-bounds] [--strict-missing] [--graphula-bin <bin>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--json]\n\
+           graphula-lookup molecule-eval --graph <graph.json> --input <queries.jsonl|-> [--axes p1,p2,...] [--output <node>]... [--param k=v]... [--circumstance k=v]... [--capacity N] [--tile-width <q>] [--no-param-bounds] [--strict-missing] [--graphula-bin <bin>] [--cache-in <cache.json>] [--cache-out <cache.json>] [--jsonl | --stats-only | --json]\n\
            graphula-lookup mine-boundary --atlas <atlas.json> --records <records.jsonl|-> --eps <q> [--limit N] [--target <verdict>] [--k N] [--jsonl | --json] [--out <file>]\n\
            graphula-lookup export-html --atlas <atlas.json> [--records <records.jsonl|->] [--eps <q>] [--query-x <q> --query-y <q>] [--k N] [--partial-x <q> | --partial-y <q>] [--target <verdict>] [--max-points N] --out <explorer.html>\n\
            graphula-lookup stats --atlas <atlas.json> [--records <records.jsonl>] [--json]\n\
@@ -2514,12 +2515,15 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
     let mut base_params: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut base_circumstances: BTreeMap<String, JsonValue> = BTreeMap::new();
     let mut capacity: usize = DEFAULT_MOLECULE_CAPACITY;
+    let mut tile_width: Option<Rat> = None;
     let mut include_param_bounds = true;
     let mut strict_missing = false;
     let mut graphula_bin = env::var("GRAPHULA_BIN").unwrap_or_else(|_| "graphula".to_string());
     let mut cache_in: Option<String> = None;
     let mut cache_out: Option<String> = None;
     let mut as_json = false;
+    let mut as_jsonl = false;
+    let mut stats_only = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2587,6 +2591,14 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|_| format!("--capacity expects a positive integer, got '{}'", raw))?;
             }
+            "--tile-width" => {
+                let raw = next_arg(args, &mut i, "--tile-width")?;
+                let r = Rat::parse(raw).map_err(|e| e.to_string())?;
+                if r.num <= 0 {
+                    return Err("--tile-width must be strictly positive".to_string());
+                }
+                tile_width = Some(r);
+            }
             "--no-param-bounds" => include_param_bounds = false,
             "--strict-missing" => strict_missing = true,
             "--graphula-bin" => {
@@ -2595,27 +2607,41 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
             "--cache-in" => cache_in = Some(next_arg(args, &mut i, "--cache-in")?.to_string()),
             "--cache-out" => cache_out = Some(next_arg(args, &mut i, "--cache-out")?.to_string()),
             "--json" => as_json = true,
+            "--jsonl" => as_jsonl = true,
+            "--stats-only" => stats_only = true,
             other => return Err(format!("unknown flag '{}' for molecule-eval", other)),
         }
         i += 1;
+    }
+
+    let mode_count = (as_json as u8) + (as_jsonl as u8) + (stats_only as u8);
+    if mode_count > 1 {
+        return Err(
+            "molecule-eval accepts at most one of --json, --jsonl, or --stats-only".to_string(),
+        );
     }
 
     let gpath = graph_path.ok_or("molecule-eval requires --graph <graph.json>")?;
     let ipath = input_path.ok_or("molecule-eval requires --input <queries.jsonl|->")?;
     active_axes.sort();
     active_axes.dedup();
-
-    let raw_queries = read_text_or_stdin(&ipath, "molecule queries")?;
-    let queries =
-        parse_molecule_queries_jsonl(&raw_queries, &active_axes).map_err(|e| e.to_string())?;
+    let retain_raw_json = cache_out.is_some();
 
     let mut cache = match cache_in {
         Some(ref cp) => {
             let raw_snap = fs::read_to_string(cp)
                 .map_err(|e| format!("failed to read molecule cache '{}': {}", cp, e))?;
-            MoleculeCache::from_snapshot_str(&raw_snap, capacity).map_err(|e| e.to_string())?
+            MoleculeCache::from_snapshot_str_with_options(
+                &raw_snap,
+                capacity,
+                tile_width,
+                retain_raw_json,
+                InMemoryTileKv::default(),
+            )
+            .map_err(|e| e.to_string())?
         }
-        None => MoleculeCache::new(capacity).map_err(|e| e.to_string())?,
+        None => MoleculeCache::with_kv(capacity, tile_width, InMemoryTileKv::default())
+            .map_err(|e| e.to_string())?,
     };
 
     let mut extractor = SubprocessCellExtractor {
@@ -2627,34 +2653,8 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
         base_circumstances: base_circumstances.clone(),
         include_param_bounds,
         strict_missing,
+        retain_raw_json,
     };
-
-    let mut items = Vec::with_capacity(queries.len());
-    for q in &queries {
-        let res = cache
-            .resolve(
-                q,
-                &active_axes,
-                &base_params,
-                &base_circumstances,
-                &outputs,
-                include_param_bounds,
-                strict_missing,
-                &mut extractor,
-            )
-            .map_err(|e| e.to_string())?;
-        items.push(res);
-    }
-
-    if let Some(ref dest) = cache_out {
-        if let Some(parent) = Path::new(dest).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        fs::write(dest, cache.snapshot_json().to_json_string())
-            .map_err(|e| format!("failed writing molecule cache '{}': {}", dest, e))?;
-    }
 
     let graph_id = fs::read_to_string(&gpath)
         .ok()
@@ -2667,39 +2667,115 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
         })
         .unwrap_or_else(|| gpath.clone());
 
-    let report = MoleculeEvalReport {
-        graph_id,
-        active_axes,
-        stats: cache.stats(),
-        bonds: cache.bonds(),
-        items,
+    // Stream input line-by-line so arbitrarily large query logs run in O(K) memory!
+    let reader: Box<dyn BufRead> = if ipath == "-" {
+        Box::new(io::BufReader::new(io::stdin()))
+    } else {
+        let f = fs::File::open(&ipath)
+            .map_err(|e| format!("failed to open molecule queries '{}': {}", ipath, e))?;
+        Box::new(io::BufReader::new(f))
     };
 
-    if as_json {
-        println!("{}", report.to_json().to_json_string());
+    let active_set: std::collections::BTreeSet<&str> =
+        active_axes.iter().map(String::as_str).collect();
+    let streaming_mode = as_jsonl || stats_only;
+    let mut items = Vec::new();
+
+    let stdout = io::stdout();
+    let mut out_writer = io::BufWriter::new(stdout.lock());
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("failed reading line {}: {}", line_idx + 1, e))?;
+        let Some(q) = parse_molecule_query_line(&line, line_idx + 1, &active_set)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let res = cache
+            .resolve(
+                &q,
+                &active_axes,
+                &base_params,
+                &base_circumstances,
+                &outputs,
+                include_param_bounds,
+                strict_missing,
+                &mut extractor,
+            )
+            .map_err(|e| e.to_string())?;
+        if as_jsonl {
+            writeln!(out_writer, "{}", res.to_json().to_json_string())
+                .map_err(|e| format!("failed writing jsonl output: {}", e))?;
+        } else if !stats_only {
+            items.push(res);
+        }
+    }
+
+    if let Some(ref dest) = cache_out {
+        if let Some(parent) = Path::new(dest).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(dest, cache.snapshot_json().to_json_string())
+            .map_err(|e| format!("failed writing molecule cache '{}': {}", dest, e))?;
+    }
+
+    let stats = cache.stats();
+    let bonds = cache.bonds();
+
+    if streaming_mode {
+        let summary = molecule_summary_json(&graph_id, &active_axes, &stats, &bonds);
+        writeln!(out_writer, "{}", summary.to_json_string())
+            .map_err(|e| format!("failed writing summary output: {}", e))?;
+        out_writer
+            .flush()
+            .map_err(|e| format!("failed flushing stdout: {}", e))?;
+    } else if as_json {
+        let report = MoleculeEvalReport {
+            graph_id,
+            active_axes,
+            stats,
+            bonds,
+            items,
+        };
+        writeln!(out_writer, "{}", report.to_json().to_json_string())
+            .map_err(|e| format!("failed writing json output: {}", e))?;
+        out_writer
+            .flush()
+            .map_err(|e| format!("failed flushing stdout: {}", e))?;
     } else {
-        println!(
-            "molecule-eval {}: queries={} | hits={} (solid_core={}, polytope_shell={}) | misses={} | cached_atoms={}/{} | evictions={} | bonds={}",
-            report.graph_id,
-            report.stats.total_queries,
-            report.stats.total_hits(),
-            report.stats.solid_core_hits,
-            report.stats.polytope_shell_hits,
-            report.stats.cache_misses,
-            report.stats.cached_atoms,
-            report.stats.capacity,
-            report.stats.evictions,
-            report.stats.discovered_bonds,
-        );
-        for it in &report.items {
-            println!(
+        writeln!(
+            out_writer,
+            "molecule-eval {}: queries={} | hits={} (pure_tile_kv={}, solid_core={}, polytope_shell={}) | misses={} | cached_atoms={}/{} | kv_tiles={} | evictions={} | bonds={}",
+            graph_id,
+            stats.total_queries,
+            stats.total_hits(),
+            stats.pure_tile_kv_hits,
+            stats.solid_core_hits,
+            stats.polytope_shell_hits,
+            stats.cache_misses,
+            stats.cached_atoms,
+            stats.capacity,
+            stats.tile_kv_entries,
+            stats.evictions,
+            stats.discovered_bonds,
+        )
+        .map_err(|e| format!("failed writing text output: {}", e))?;
+        for it in &items {
+            writeln!(
+                out_writer,
                 "  {} [{}] cell={} outputs={}",
                 it.id,
                 it.hit_tier.as_str(),
                 it.cell_id,
                 it.to_json().to_json_string()
-            );
+            )
+            .map_err(|e| format!("failed writing item output: {}", e))?;
         }
+        out_writer
+            .flush()
+            .map_err(|e| format!("failed flushing stdout: {}", e))?;
     }
     Ok(())
 }

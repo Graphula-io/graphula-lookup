@@ -258,5 +258,84 @@ fn molecule_eval_end_to_end_4d_process_boundary_and_warm_cache_parity() {
     assert_eq!(json_field(warm_stats, "cache_misses"), &JsonValue::Int(0));
     assert_eq!(json_field(warm_stats, "total_hits"), &JsonValue::Int(7));
 
+    // Streaming `--jsonl --tile-width 2`:
+    // Include q8=(51,31,24,14) inside q1=(50,30,25,15)'s pure tile [50,52)x[30,32)x[24,26)x[14,16),
+    // while q5/q6=(55,25,20,10) sits in a cliff-straddling tile (must NOT falsely certify pure!).
+    let stream_queries = tmp.join("stream_queries.jsonl");
+    let mut stream_body = fs::read_to_string(&queries_path).unwrap();
+    stream_body.push_str(
+        "{\"id\":\"q8\",\"point\":{\"alert_threshold\":\"51\",\"weight_a\":\"31\",\"weight_b\":\"24\",\"weight_c\":\"14\"}}\n",
+    );
+    fs::write(&stream_queries, stream_body).unwrap();
+    let stream_out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            fixture.to_str().unwrap(),
+            "--axes",
+            "weight_a,weight_b,weight_c,alert_threshold",
+            "--param",
+            "signal_a=80",
+            "--param",
+            "signal_b=40",
+            "--param",
+            "signal_c=20",
+            "--param",
+            "signal_d=10",
+            "--output",
+            "weighted_score",
+            "--output",
+            "verdict",
+            "--input",
+            stream_queries.to_str().unwrap(),
+            "--tile-width",
+            "2",
+            "--graphula-bin",
+            graphula_bin.to_str().unwrap(),
+            "--jsonl",
+        ])
+        .output()
+        .expect("run streaming jsonl molecule-eval");
+    assert!(
+        stream_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stream_out.stderr)
+    );
+    let stream_text = String::from_utf8(stream_out.stdout).unwrap();
+    let lines: Vec<&str> = stream_text.lines().collect();
+    assert_eq!(lines.len(), 9, "expected 8 item lines + 1 summary line");
+    let q6_line = parse_json(lines[5]).expect("valid q6 line");
+    assert_ne!(
+        json_field(&q6_line, "hit_tier"),
+        &JsonValue::Str("pure_tile_kv".to_string()),
+        "cliff-straddling tile must never falsely certify pure_tile_kv"
+    );
+    let q8_line = parse_json(lines[7]).expect("valid q8 line");
+    assert_eq!(
+        json_field(&q8_line, "hit_tier"),
+        &JsonValue::Str("pure_tile_kv".to_string()),
+        "q8 in q1's pure tile must hit pure_tile_kv in O(1)"
+    );
+    let summary = parse_json(lines[8]).expect("valid summary line");
+    assert_eq!(
+        json_field(&summary, "kind"),
+        &JsonValue::Str("molecule_eval_summary".to_string())
+    );
+    let sstats = json_field(&summary, "stats");
+    assert_eq!(json_field(sstats, "total_queries"), &JsonValue::Int(8));
+    assert_eq!(
+        json_field(sstats, "tile_width"),
+        &JsonValue::Str("2".to_string())
+    );
+    let pure_hits = match json_field(sstats, "pure_tile_kv_hits") {
+        JsonValue::Int(n) => *n,
+        other => panic!("expected int pure_tile_kv_hits, got {:?}", other),
+    };
+    assert!(
+        pure_hits >= 1,
+        "expected >=1 pure_tile_kv hit, got {}",
+        pure_hits
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }
