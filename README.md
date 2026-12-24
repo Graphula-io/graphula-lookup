@@ -2,7 +2,7 @@
 
 Exact rational regime, cliff-band, partial-query early-exit, counterfactual, and `O(1)` KV-cached multi-D lookup engine built on compiled `graphula/v1` policy atlases ([Graphula-io/graphula](https://github.com/Graphula-io/graphula)).
 
-> **Looking for when to use Graphula vs. ML, how messy data fits, or which command to run?** See the hosted **[Use Cases](https://graphula-io.github.io/graphula/#use-cases)**, **[Two Kinds of Messy Data](https://graphula-io.github.io/graphula/#messy-data)**, and **[Problem → Command Cookbook](https://graphula-io.github.io/graphula/#cookbook)**.
+> **Looking for when to use Graphula vs. ML, how messy data fits, or which command to run?** See the in-repo **[Mode Playbook (Problem → Command)](docs/user/mode-playbook.md)** and the hosted **[Use Cases](https://graphula-io.github.io/graphula/open-source.html#use-cases)**, **[Two Kinds of Messy Data](https://graphula-io.github.io/graphula/open-source.html#messy-data)**, and **[Problem → Command Cookbook](https://graphula-io.github.io/graphula/open-source.html#cookbook)**.
 
 ## Why Not Just Use SQLite or a KD-Tree?
 

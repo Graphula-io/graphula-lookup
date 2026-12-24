@@ -1,5 +1,7 @@
 # Quickstart
 
+> Looking for `tier-eval`, `calibrate`, `convex-query`, `extract`, `cond3d-*`, `mine-boundary`, or `molecule-eval`? See the **[Mode Playbook (Problem → Command)](mode-playbook.md)**.
+
 ## 1. Build
 
 ```sh
