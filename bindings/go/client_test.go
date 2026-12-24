@@ -501,6 +501,20 @@ func TestM10ConvexCalibrateTiersExtract(t *testing.T) {
 	if err != nil || ex["extracted_count"] != float64(2) {
 		t.Fatalf("ExtractFacets failed: rep=%+v err=%v", ex, err)
 	}
+
+	exPt, err := c.ExtractFacets(schema, "b2", n1, []byte("trust: 86 pts, velocity: 74 %, age: 5 hours\n"))
+	if err != nil {
+		t.Fatalf("ExtractFacets exact point failed: %v", err)
+	}
+	evMap, _ := exPt["eval"].(map[string]any)
+	items, _ := evMap["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 eval item, got %+v", evMap)
+	}
+	it, _ := items[0].(map[string]any)
+	if it["mode"] != "point" || it["status"] != "determined" || it["verdict"] != "auto_publish" || it["invariant"] != true || it["escalate"] != false {
+		t.Fatalf("unexpected exact 3D point eval from ExtractFacets: %+v", it)
+	}
 }
 
 func itoaSimple(v int) string {

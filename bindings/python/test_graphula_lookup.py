@@ -432,6 +432,17 @@ class TestGraphulaLookupPython(unittest.TestCase):
         self.assertEqual(ex["extracted_count"], 2)
         self.assertEqual(ex["eval"]["early_exit_count"], 1)
 
+        ex_pt = self.client.extract_facets(schema, "trust: 86 pts, velocity: 74 %, age: 5 hours\n", doc_id="b2", spec=n1)
+        ev = ex_pt["eval"]
+        self.assertEqual(ev["determined_count"], 1)
+        self.assertEqual(ev["escalated_count"], 0)
+        it = ev["items"][0]
+        self.assertEqual(it["mode"], "point")
+        self.assertEqual(it["status"], "determined")
+        self.assertEqual(it["verdict"], "auto_publish")
+        self.assertTrue(it["invariant"])
+        self.assertFalse(it["escalate"])
+
 
 if __name__ == "__main__":
     unittest.main()

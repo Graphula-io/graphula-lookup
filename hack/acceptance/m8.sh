@@ -38,6 +38,7 @@ cat <<'JSONL' > "$TMP_DIR/rows3.jsonl"
 {"id":"b_cliff","params":{"error_rate":"85","latency":"15","queue_depth":"15"},"uncertainty":{"error_rate":"5","latency":"5","queue_depth":"5"}}
 JSONL
 
+"$BIN" batch-eval --spec "$S_V1" --input - --json < "$TMP_DIR/rows3.jsonl" > "$TMP_DIR/eval3.json"
 "$BIN" batch-eval --spec "$S_V1" --compare "$S_V2" --drifted-only --input - --json < "$TMP_DIR/rows3.jsonl" > "$TMP_DIR/cmp3.json"
 
 # Fail-closed check: raw float in params must exit non-zero
@@ -47,12 +48,13 @@ if printf '{"id":"bad","params":{"load_pct":1.25,"error_rate_bps":"10"}}\n' \
   exit 1
 fi
 
-python3 -B - "$TMP_DIR/named_loc.json" "$TMP_DIR/eval2.json" "$TMP_DIR/cmp3.json" <<'PY'
+python3 -B - "$TMP_DIR/named_loc.json" "$TMP_DIR/eval2.json" "$TMP_DIR/eval3.json" "$TMP_DIR/cmp3.json" <<'PY'
 import json, pathlib, sys
 
 loc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 ev2 = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-cm3 = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+ev3 = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+cm3 = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
 
 assert loc["verdict"] == "healthy" and loc["cliff_violations"] == 0, loc
 assert loc["neighbors"][0]["id"] == "n1", loc
@@ -64,6 +66,11 @@ assert by_id["part_exit"]["early_exit"] is True and by_id["part_exit"]["verdict"
 assert by_id["part_unres"]["status"] == "unresolved" and by_id["part_unres"]["escalate"] is True, by_id
 assert by_id["box_inv"]["invariant"] is True and by_id["box_inv"]["escalate"] is False, by_id
 assert by_id["box_cliff"]["escalate"] is True and by_id["box_cliff"]["box_entropy_bits"] > 0.0, by_id
+
+assert ev3["kind"] == "batch_eval" and ev3["n_rows"] == 4, ev3
+by_id3 = {it["id"]: it for it in ev3["items"]}
+assert by_id3["p3"]["mode"] == "point" and by_id3["p3"]["status"] == "determined", by_id3
+assert by_id3["p3"]["invariant"] is True and by_id3["p3"]["escalate"] is False, by_id3
 
 assert cm3["kind"] == "batch_eval_compare" and cm3["n_rows"] == 4, cm3
 assert len(cm3["items"]) == cm3["drifted_count"], cm3

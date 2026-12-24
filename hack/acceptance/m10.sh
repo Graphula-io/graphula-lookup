@@ -17,12 +17,24 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glookup_m10.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. Fail-closed CLI check on non-convex polygon & raw float in extract/tier-eval
+# 1. Fail-closed CLI check on non-convex polygon & regression check for exact 3D point extract
 if printf '[["0","0"],["10","0"],["5","3"],["10","10"],["0","10"]]\n' \
   | "$BIN" convex-query --atlas "$OB_ATLAS" --polygon-file - --json >/dev/null 2>&1; then
   echo "FAIL: non-convex polygon must fail closed" >&2
   exit 1
 fi
+
+printf 'trust: 86 pts, velocity: 74 %%, age: 5 hours\n' \
+  | "$BIN" extract --schema "$NEWS_SCHEMA" --spec "$NEWS_V1" --input - --json > "$TMP_DIR/ext_pt.json"
+python3 -B - "$TMP_DIR/ext_pt.json" <<'PY'
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+ev = d["eval"]
+assert ev["determined_count"] == 1 and ev["escalated_count"] == 0, ev
+it = ev["items"][0]
+assert it["mode"] == "point" and it["status"] == "determined", it
+assert it["invariant"] is True and it["escalate"] is False and it["verdict"] == "auto_publish", it
+PY
 
 # 2. Rebuild showcase and confirm fake NL bar is gone & M10 controls present
 WASM_STATUS="skipped"
@@ -121,6 +133,16 @@ const [wasmPath, obP, n1P, tP, sP] = process.argv.slice(2);
   const ex = withBytes(schema, (sp, sl) => withBytes(doc, (tp, tl) =>
     withBytes("w1", (ip, il) => takeJson(e.gl_extract_facets_json(sp, sl, tp, tl, ip, il)))));
   if (ex.extracted_count !== 2 || ex.missing_count !== 1) throw new Error("unexpected extract_facets result");
+
+  const exPt = withBytes(schema, (sp, sl) => withBytes("trust: 86 pts, velocity: 74 %, age: 5 hours\n", (tp, tl) =>
+    withBytes("w2", (ip, il) => takeJson(e.gl_extract_facets_json(sp, sl, tp, tl, ip, il)))));
+  const ptRow = JSON.stringify(exPt.feature_row) + "\n";
+  const ptEv = withBytes(n1, (sp, sl) => withBytes(ptRow, (rp, rl) =>
+    takeJson(e.gl_cond3d_batch_eval_json(sp, sl, 0, 0, rp, rl, 0))));
+  const ptItem = ptEv.items[0];
+  if (ptItem.status !== "determined" || !ptItem.invariant || ptItem.escalate || ptItem.verdict !== "auto_publish") {
+    throw new Error("unexpected 3D exact point eval in WASM: " + JSON.stringify(ptItem));
+  }
 })().catch((err) => { console.error(err); process.exit(1); });
 JS
     WASM_STATUS="ok"

@@ -372,7 +372,7 @@ fn summarize_items(graph_id: String, items: Vec<BatchEvalItem>) -> BatchEvalRepo
 
 fn normalize_status(raw: &str) -> &str {
     match raw {
-        "determined" | "invariant" => "determined",
+        "determined" | "invariant" | "inDomain" => "determined",
         "outsideScope" | "outside_scope" => "outside_scope",
         _ => "unresolved",
     }
@@ -825,19 +825,31 @@ mod tests {
 {\"id\":\"p3\",\"params\":{\"error_rate\":\"20\",\"latency\":\"20\",\"queue_depth\":\"10\"}}\n\
 {\"id\":\"q_exit\",\"params\":{\"error_rate\":null,\"latency\":null,\"queue_depth\":\"90\"}}\n\
 {\"id\":\"b_inv\",\"params\":{\"error_rate\":\"15\",\"latency\":\"15\",\"queue_depth\":\"10\"},\"uncertainty\":{\"error_rate\":\"5\",\"latency\":\"5\",\"queue_depth\":\"5\"}}\n\
-{\"id\":\"b_cliff\",\"params\":{\"error_rate\":\"85\",\"latency\":\"15\",\"queue_depth\":\"15\"},\"uncertainty\":{\"error_rate\":\"5\",\"latency\":\"5\",\"queue_depth\":\"5\"}}\n";
+{\"id\":\"b_cliff\",\"params\":{\"error_rate\":\"85\",\"latency\":\"15\",\"queue_depth\":\"15\"},\"uncertainty\":{\"error_rate\":\"5\",\"latency\":\"5\",\"queue_depth\":\"5\"}}\n\
+{\"id\":\"outside3\",\"params\":{\"error_rate\":\"150\",\"latency\":\"20\",\"queue_depth\":\"10\"}}\n";
         let rows = parse_feature_rows_jsonl(raw).unwrap();
         let rep = eval_feature_rows_3d(&s1, &rows).unwrap();
-        assert_eq!(rep.n_rows, 4);
+        assert_eq!(rep.n_rows, 5);
+        assert_eq!(rep.determined_count, 3);
+        assert_eq!(rep.unresolved_count, 1);
+        assert_eq!(rep.outside_scope_count, 1);
+        assert_eq!(rep.escalated_count, 2);
+        assert_eq!(rep.items[0].mode, "point");
+        assert_eq!(rep.items[0].status, "determined");
+        assert!(rep.items[0].invariant);
+        assert!(!rep.items[0].escalate);
         assert_eq!(rep.items[0].verdict.as_deref(), Some("healthy"));
         assert!(rep.items[1].early_exit);
         assert_eq!(rep.items[1].verdict.as_deref(), Some("shed"));
         assert!(rep.items[2].invariant);
         assert!(rep.items[3].escalate);
         assert!(rep.items[3].box_entropy_bits > 0.0);
+        assert_eq!(rep.items[4].status, "outside_scope");
+        assert!(!rep.items[4].invariant);
+        assert!(rep.items[4].escalate);
 
         let cmp = compare_feature_rows_3d(&s1, &s2, &rows, false).unwrap();
-        assert_eq!(cmp.items.len(), 4);
+        assert_eq!(cmp.items.len(), 5);
 
         // Fail-closed validation checks
         assert!(parse_feature_rows_jsonl("{\"id\":\"f\",\"params\":{\"x\":1.5}}\n").is_err());
