@@ -464,6 +464,7 @@ char *gl_index_convex_query_json(
 
 /**
  * Split-conformal 2D uncertainty region calibration (shape_code: 0=box, 1=diamond, 2=hull).
+ * `alpha_ptr` accepts exact rational `<q>` strings (e.g. `"1/10"` or `"0.10"`).
  * Free return with gl_string_free.
  */
 char *gl_calibrate_2d_json(

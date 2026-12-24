@@ -423,6 +423,8 @@ class TestGraphulaLookupPython(unittest.TestCase):
         cal = self.client.calibrate_2d("signal_a", "signal_b", pairs, alpha="0.10", shape="hull")
         self.assertEqual(cal["shape"], "hull")
         self.assertGreaterEqual(cal["empirical_cal_coverage"], 0.85)
+        cal_rat = self.client.calibrate_2d("signal_a", "signal_b", pairs, alpha="1/10", shape="hull")
+        self.assertEqual(cal_rat, cal)
 
         trows = b'{"id":"t1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}\n'
         te = self.client.tier_eval_3d(n1, tiers, trows)

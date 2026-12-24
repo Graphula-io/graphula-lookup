@@ -26,8 +26,8 @@ pub use batch::{
 };
 pub use bridge::{mine_boundary, BoundaryMiningItem, BoundaryMiningReport, BOUNDARY_SCHEMA_V1};
 pub use calibrate::{
-    calibrate_2d, calibrate_3d, offset_polygon, parse_cal_pairs_jsonl, CalPair, CalShape,
-    Calibrate2DReport, Calibrate3DReport, CALIBRATE_SCHEMA_V1,
+    calibrate_2d, calibrate_3d, offset_polygon, parse_alpha, parse_cal_pairs_jsonl, CalPair,
+    CalShape, Calibrate2DReport, Calibrate3DReport, CALIBRATE_SCHEMA_V1,
 };
 pub use cond3d::{
     diff_cond3d, diff_cond3d_coords, diff_cond3d_jsonl, parse_records_3d_jsonl,

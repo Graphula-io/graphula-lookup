@@ -12,7 +12,7 @@ use std::slice;
 use graphula_lookup_core::{
     calibrate_2d, compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases,
     diff_cond3d_coords, diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d,
-    eval_tier_rows_3d, extract_facets_from_text, mine_boundary, parse_cal_pairs_jsonl,
+    eval_tier_rows_3d, extract_facets_from_text, mine_boundary, parse_alpha, parse_cal_pairs_jsonl,
     parse_feature_rows_jsonl, parse_polygon_json, parse_records_3d_jsonl,
     parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, Atlas2D, CalShape,
     Cond3DIndex, Cond3DSpec, ExtractSchema, JsonValue, PartialAxis, Rat, RegimeIndex, RuleSpec2D,
@@ -1492,10 +1492,7 @@ pub unsafe extern "C" fn gl_calibrate_2d_json(
         let ax = utf8_from_raw(ax_ptr, ax_len, "axis_x")?;
         let ay = utf8_from_raw(ay_ptr, ay_len, "axis_y")?;
         let alpha_str = utf8_from_raw(alpha_ptr, alpha_len, "alpha")?;
-        let alpha = alpha_str
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| format!("invalid alpha '{}'", alpha_str))?;
+        let alpha = parse_alpha(alpha_str).map_err(|e| e.to_string())?;
         let shape = match shape_code {
             0 => CalShape::Box,
             1 => CalShape::Diamond,
@@ -2411,6 +2408,42 @@ mod tests {
             ));
             assert!(cal.contains("\"kind\":\"calibrate_2d\""));
             assert!(cal.contains("\"shape\":\"hull\""));
+            let cal_rat = take_cstr(gl_calibrate_2d_json(
+                pb.as_ptr(),
+                pb.len(),
+                b"signal_a".as_ptr(),
+                8,
+                b"signal_b".as_ptr(),
+                8,
+                b"1/10".as_ptr(),
+                4,
+                2,
+            ));
+            assert_eq!(cal_rat, cal);
+            assert!(gl_calibrate_2d_json(
+                pb.as_ptr(),
+                pb.len(),
+                b"signal_a".as_ptr(),
+                8,
+                b"signal_b".as_ptr(),
+                8,
+                b"1/0".as_ptr(),
+                3,
+                2,
+            )
+            .is_null());
+            assert!(gl_calibrate_2d_json(
+                pb.as_ptr(),
+                pb.len(),
+                b"signal_a".as_ptr(),
+                8,
+                b"signal_b".as_ptr(),
+                8,
+                b"0".as_ptr(),
+                1,
+                2,
+            )
+            .is_null());
 
             let trows = br#"{"id":"e1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}
 "#;

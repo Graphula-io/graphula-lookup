@@ -17,10 +17,23 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glookup_m10.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. Fail-closed CLI check on non-convex polygon & regression check for exact 3D point extract
+# 1. Fail-closed CLI check on non-convex polygon & invalid rational alpha,
+#    plus regression checks for exact 3D point extract and rational calibrate --alpha
 if printf '[["0","0"],["10","0"],["5","3"],["10","10"],["0","10"]]\n' \
   | "$BIN" convex-query --atlas "$OB_ATLAS" --polygon-file - --json >/dev/null 2>&1; then
   echo "FAIL: non-convex polygon must fail closed" >&2
+  exit 1
+fi
+
+printf '{"id":"a","actual":{"signal_a":"2","signal_b":"-2"},"predicted":{"signal_a":"0","signal_b":"0"}}\n{"id":"b","actual":{"signal_a":"-2","signal_b":"2"},"predicted":{"signal_a":"0","signal_b":"0"}}\n' > "$TMP_DIR/cal_pairs.jsonl"
+CAL_DEC="$("$BIN" calibrate --dim 2 --axis-x signal_a --axis-y signal_b --shape box --alpha 0.1 --input "$TMP_DIR/cal_pairs.jsonl" --json)"
+CAL_RAT="$("$BIN" calibrate --dim 2 --axis-x signal_a --axis-y signal_b --shape box --alpha 1/10 --input "$TMP_DIR/cal_pairs.jsonl" --json)"
+if [ "$CAL_DEC" != "$CAL_RAT" ]; then
+  echo "FAIL: calibrate --alpha 1/10 did not match --alpha 0.1" >&2
+  exit 1
+fi
+if "$BIN" calibrate --dim 2 --axis-x signal_a --axis-y signal_b --shape box --alpha 1/0 --input "$TMP_DIR/cal_pairs.jsonl" --json >/dev/null 2>&1; then
+  echo "FAIL: calibrate --alpha 1/0 must fail closed" >&2
   exit 1
 fi
 
@@ -123,6 +136,10 @@ const [wasmPath, obP, n1P, tP, sP] = process.argv.slice(2);
     withBytes("signal_b", (ayp, ayl) => withBytes("0.10", (ap, al) =>
       takeJson(e.gl_calibrate_2d_json(pp, pl, axp, axl, ayp, ayl, ap, al, 2))))));
   if (cal.kind !== "calibrate_2d" || cal.shape !== "hull") throw new Error("unexpected calibrate_2d result");
+  const calRat = withBytes(pairs, (pp, pl) => withBytes("signal_a", (axp, axl) =>
+    withBytes("signal_b", (ayp, ayl) => withBytes("1/10", (ap, al) =>
+      takeJson(e.gl_calibrate_2d_json(pp, pl, axp, axl, ayp, ayl, ap, al, 2))))));
+  if (JSON.stringify(calRat) !== JSON.stringify(cal)) throw new Error("rational alpha 1/10 mismatch in WASM calibrate");
 
   const trows = '{"id":"t1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}\n';
   const te = withBytes(n1, (sp, sl) => withBytes(tiers, (tp, tl) =>

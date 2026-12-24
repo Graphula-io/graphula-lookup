@@ -9,14 +9,14 @@ use graphula_lookup_core::{
     calibrate_2d, calibrate_3d, compare_feature_rows_2d, compare_feature_rows_3d, diff_atlases,
     diff_cond3d_jsonl, eval_feature_rows_2d, eval_feature_rows_3d, eval_tier_rows_2d,
     eval_tier_rows_3d, export_cond3d_html, export_diff_html, export_explorer_html,
-    extract_facets_from_text, mine_boundary, molecule_summary_json, parse_cal_pairs_jsonl,
-    parse_feature_rows_jsonl, parse_json, parse_molecule_query_line, parse_multi_records_jsonl,
-    parse_polygon_json, parse_records_3d_jsonl, parse_records_jsonl_for_atlas,
-    parse_tier_rows_jsonl, rat_to_string, run_benchmark, run_cond3d_benchmark, Atlas2D, CalShape,
-    CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions, ExtractSchema, InMemoryTileKv,
-    JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex,
-    RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook, DEFAULT_MOLECULE_CAPACITY,
-    GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    extract_facets_from_text, mine_boundary, molecule_summary_json, parse_alpha,
+    parse_cal_pairs_jsonl, parse_feature_rows_jsonl, parse_json, parse_molecule_query_line,
+    parse_multi_records_jsonl, parse_polygon_json, parse_records_3d_jsonl,
+    parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, run_benchmark,
+    run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
+    ExtractSchema, InMemoryTileKv, JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex,
+    PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook,
+    DEFAULT_MOLECULE_CAPACITY, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -2350,9 +2350,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     let ay = axis_y.ok_or("calibrate requires --axis-y")?;
     let inp = input_path.ok_or("calibrate requires --input")?;
     let a_str = alpha_s.ok_or("calibrate requires --alpha")?;
-    let alpha = a_str
-        .parse::<f64>()
-        .map_err(|_| format!("invalid --alpha '{}'", a_str))?;
+    let alpha = parse_alpha(&a_str).map_err(|e| format!("invalid --alpha '{}': {}", a_str, e))?;
     let raw = read_text_or_stdin(&inp, "calibration pairs")?;
     let pairs = parse_cal_pairs_jsonl(&raw).map_err(|e| e.to_string())?;
     match d {

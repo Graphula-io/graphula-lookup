@@ -291,6 +291,28 @@ fn finite_sample_quantile_rank(n_cal: usize, alpha: f64) -> usize {
     raw.clamp(1, n_cal)
 }
 
+/// Parses an exact rational miscoverage level `alpha` (e.g. `"1/10"` or `"0.10"`)
+/// and verifies strictly `0 < alpha < 1` both in exact `Rat` and after conversion to `f64`.
+pub fn parse_alpha(raw: &str) -> Result<f64, LookupError> {
+    let trimmed = raw.trim();
+    let r = Rat::parse(trimmed)
+        .map_err(|e| LookupError(format!("invalid alpha '{}': {}", trimmed, e)))?;
+    if r <= Rat::ZERO || r >= Rat::ONE {
+        return Err(LookupError(format!(
+            "alpha must satisfy 0 < alpha < 1, got '{}'",
+            trimmed
+        )));
+    }
+    let f = r.to_f64();
+    if !f.is_finite() || f <= 0.0 || f >= 1.0 {
+        return Err(LookupError(format!(
+            "alpha '{}' underflows or rounds out of (0, 1)",
+            trimmed
+        )));
+    }
+    Ok(f)
+}
+
 /// Offsets a calibrated template polygon by query center `(cx, cy)` in exact rational arithmetic.
 pub fn offset_polygon(
     template: &[[Rat; 2]],
@@ -781,5 +803,15 @@ mod tests {
         .unwrap();
         assert!(calibrate_2d(&ok, "x", "y", 0.0, CalShape::Box).is_err());
         assert!(calibrate_2d(&ok, "x", "y", 1.0, CalShape::Box).is_err());
+        assert_eq!(parse_alpha("1/10").unwrap(), parse_alpha("0.1").unwrap());
+        assert_eq!(parse_alpha("1/10").unwrap(), parse_alpha("0.10").unwrap());
+        assert!((parse_alpha("1/20").unwrap() - 0.05).abs() < 1e-12);
+        for bad_alpha in ["0", "1", "-1/10", "11/10", "1/0", "abc", "NaN", ""] {
+            assert!(
+                parse_alpha(bad_alpha).is_err(),
+                "expected parse_alpha({:?}) to fail closed",
+                bad_alpha
+            );
+        }
     }
 }

@@ -491,6 +491,22 @@ func TestM10ConvexCalibrateTiersExtract(t *testing.T) {
 	if err != nil || cal["shape"] != "hull" {
 		t.Fatalf("Calibrate2D failed: rep=%+v err=%v", cal, err)
 	}
+	calRat, err := c.Calibrate2D("signal_a", "signal_b", "1/10", "hull", buf)
+	if err != nil || calRat["q_hat"] != cal["q_hat"] {
+		t.Fatalf("Calibrate2D rational alpha mismatch: rat=%+v dec=%+v err=%v", calRat, cal, err)
+	}
+	tvDec, _ := cal["template_vertices"].([]any)
+	tvRat, _ := calRat["template_vertices"].([]any)
+	if len(tvDec) != len(tvRat) {
+		t.Fatalf("Calibrate2D rational template_vertices length mismatch: %d vs %d", len(tvRat), len(tvDec))
+	}
+	for i := range tvDec {
+		pd := tvDec[i].([]any)
+		pr := tvRat[i].([]any)
+		if pd[0] != pr[0] || pd[1] != pr[1] {
+			t.Fatalf("Calibrate2D rational vertex[%d] mismatch: %v vs %v", i, pr, pd)
+		}
+	}
 
 	te, err := c.TierEval3D(n1, tiers, []byte(`{"id":"t1","tiers":{"source_trust":"untrusted","velocity":null,"age_hours":null}}`+"\n"))
 	if err != nil || te["coarse_early_exit_count"] != float64(1) {
