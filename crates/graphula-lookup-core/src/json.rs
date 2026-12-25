@@ -39,6 +39,13 @@ impl JsonValue {
         }
     }
 
+    pub fn as_bool(&self) -> Result<bool, LookupError> {
+        match self {
+            JsonValue::Bool(b) => Ok(*b),
+            _ => Err(LookupError("expected JSON boolean".to_string())),
+        }
+    }
+
     pub fn as_i128(&self) -> Result<i128, LookupError> {
         match self {
             JsonValue::Int(i) => Ok(*i),

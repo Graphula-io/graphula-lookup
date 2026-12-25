@@ -12,10 +12,11 @@ pub const TILE_GRID: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HalfSpace {
-    /// Inward half-space `a*x + b*y <= c` with primitive integer coefficients.
+    /// Inward half-space `a*x + b*y <= c` (or `< c` when `strict`) with primitive integer coefficients.
     pub a: i128,
     pub b: i128,
     pub c: i128,
+    pub strict: bool,
 }
 
 impl HalfSpace {
@@ -26,7 +27,12 @@ impl HalfSpace {
 
     #[inline]
     pub fn contains(&self, x: Rat, y: Rat) -> bool {
-        self.eval_sign(x, y) != Ordering::Greater
+        let ord = self.eval_sign(x, y);
+        if self.strict {
+            ord == Ordering::Less
+        } else {
+            ord != Ordering::Greater
+        }
     }
 
     #[inline]
@@ -740,7 +746,12 @@ fn halfspace_contains_br(hs: &HalfSpace, p: &[BigRat; 2]) -> bool {
     let lhs = BigRat::from_i128(hs.a)
         .mul_br(&p[0])
         .add_br(&BigRat::from_i128(hs.b).mul_br(&p[1]));
-    lhs.cmp_br(&BigRat::from_i128(hs.c)) != Ordering::Greater
+    let ord = lhs.cmp_br(&BigRat::from_i128(hs.c));
+    if hs.strict {
+        ord == Ordering::Less
+    } else {
+        ord != Ordering::Greater
+    }
 }
 
 /// Exact Liang-Barsky segment-vs-axis-aligned-box intersection in arbitrary-precision `BigRat`.
@@ -929,11 +940,21 @@ fn extract_verdict(outputs: &JsonValue) -> Result<String, LookupError> {
     Ok("determined".to_string())
 }
 
-fn ensure_ccw(verts: &mut [[Rat; 2]]) -> Result<(), LookupError> {
+fn ensure_ccw_with_strict(
+    verts: &mut [[Rat; 2]],
+    edge_strict: &mut [bool],
+) -> Result<(), LookupError> {
     let n = verts.len();
     if n < 3 {
         return Err(LookupError(format!(
             "regime polygon needs >= 3 vertices, got {}",
+            n
+        )));
+    }
+    if edge_strict.len() != n {
+        return Err(LookupError(format!(
+            "edge_strict length {} != vertices length {}",
+            edge_strict.len(),
             n
         )));
     }
@@ -952,6 +973,10 @@ fn ensure_ccw(verts: &mut [[Rat; 2]]) -> Result<(), LookupError> {
     }
     if area2.num < 0 {
         verts.reverse();
+        let old = edge_strict.to_vec();
+        for (k, slot) in edge_strict.iter_mut().enumerate() {
+            *slot = old[(2 * n - 2 - k) % n];
+        }
     }
     Ok(())
 }
@@ -963,7 +988,11 @@ fn lcm_u128_checked(a: u128, b: u128) -> Result<u128, LookupError> {
         .ok_or_else(|| LookupError("half-space denominator LCM overflow".to_string()))
 }
 
-fn build_inward_halfspace(p0: [Rat; 2], p1: [Rat; 2]) -> Result<HalfSpace, LookupError> {
+fn build_inward_halfspace(
+    p0: [Rat; 2],
+    p1: [Rat; 2],
+    strict: bool,
+) -> Result<HalfSpace, LookupError> {
     let dx = p1[0].checked_sub(p0[0])?;
     let dy = p1[1].checked_sub(p0[1])?;
     // For CCW edge p0 -> p1: (x - p0.x)*dy - (y - p0.y)*dx <= 0
@@ -992,6 +1021,7 @@ fn build_inward_halfspace(p0: [Rat; 2], p1: [Rat; 2]) -> Result<HalfSpace, Looku
         a: a_i / g,
         b: b_i / g,
         c: c_i / g,
+        strict,
     })
 }
 
@@ -1009,6 +1039,9 @@ fn polygon_intersects_box(poly: &RegimePolygon, x0: Rat, x1: Rat, y0: Rat, y1: R
     true
 }
 
+pub type StrictPolygon2D = (String, Vec<[Rat; 2]>, Vec<bool>);
+type IndexedRegimePart = (usize, String, Vec<[Rat; 2]>, Vec<bool>);
+
 impl Atlas2D {
     /// Construct an `Atlas2D` directly from verified convex polygon vertices and adjacent cliffs.
     pub fn from_polygons(
@@ -1019,10 +1052,38 @@ impl Atlas2D {
         raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
     ) -> Result<Self, LookupError> {
-        let indexed: Vec<(usize, String, Vec<[Rat; 2]>)> = raw_regimes
+        let indexed: Vec<IndexedRegimePart> = raw_regimes
             .into_iter()
             .enumerate()
-            .map(|(i, (v, pts))| (i, v, pts))
+            .map(|(i, (v, pts))| {
+                let s = vec![false; pts.len()];
+                (i, v, pts, s)
+            })
+            .collect();
+        Self::build_from_parts(
+            graph_id,
+            axis_x,
+            axis_y,
+            output,
+            indexed,
+            raw_adjacencies,
+            true,
+        )
+    }
+
+    /// Construct an `Atlas2D` from convex polygons with explicit per-edge open/closed flags.
+    pub fn from_polygons_with_strict(
+        graph_id: String,
+        axis_x: String,
+        axis_y: String,
+        output: String,
+        raw_regimes: Vec<StrictPolygon2D>,
+        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+    ) -> Result<Self, LookupError> {
+        let indexed: Vec<IndexedRegimePart> = raw_regimes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, pts, s))| (i, v, pts, s))
             .collect();
         Self::build_from_parts(
             graph_id,
@@ -1045,10 +1106,38 @@ impl Atlas2D {
         raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
     ) -> Result<Self, LookupError> {
-        let indexed: Vec<(usize, String, Vec<[Rat; 2]>)> = raw_regimes
+        let indexed: Vec<IndexedRegimePart> = raw_regimes
             .into_iter()
             .enumerate()
-            .map(|(i, (v, pts))| (i, v, pts))
+            .map(|(i, (v, pts))| {
+                let s = vec![false; pts.len()];
+                (i, v, pts, s)
+            })
+            .collect();
+        Self::build_from_parts(
+            graph_id,
+            axis_x,
+            axis_y,
+            output,
+            indexed,
+            raw_adjacencies,
+            false,
+        )
+    }
+
+    /// Construct an untiled `Atlas2D` with explicit per-edge open/closed flags.
+    pub fn from_polygons_with_strict_untiled(
+        graph_id: String,
+        axis_x: String,
+        axis_y: String,
+        output: String,
+        raw_regimes: Vec<StrictPolygon2D>,
+        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+    ) -> Result<Self, LookupError> {
+        let indexed: Vec<IndexedRegimePart> = raw_regimes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, pts, s))| (i, v, pts, s))
             .collect();
         Self::build_from_parts(
             graph_id,
@@ -1146,7 +1235,26 @@ impl Atlas2D {
             for pv in v_arr {
                 vertices.push(parse_vertex(pv)?);
             }
-            indexed_regimes.push((idx, verdict, vertices));
+            let edge_strict = match robj.get("edge_strict") {
+                Some(es_val) => {
+                    let arr = es_val.as_arr()?;
+                    if arr.len() != vertices.len() {
+                        return Err(LookupError(format!(
+                            "regime {} 'edge_strict' length {} != vertices length {}",
+                            idx,
+                            arr.len(),
+                            vertices.len()
+                        )));
+                    }
+                    let mut flags = Vec::with_capacity(arr.len());
+                    for fv in arr {
+                        flags.push(fv.as_bool()?);
+                    }
+                    flags
+                }
+                None => vec![false; vertices.len()],
+            };
+            indexed_regimes.push((idx, verdict, vertices, edge_strict));
         }
 
         let mut raw_adjacencies = Vec::new();
@@ -1201,7 +1309,7 @@ impl Atlas2D {
         axis_x: String,
         axis_y: String,
         output: String,
-        raw_regimes: Vec<(usize, String, Vec<[Rat; 2]>)>,
+        raw_regimes: Vec<IndexedRegimePart>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
         build_tiles: bool,
     ) -> Result<Self, LookupError> {
@@ -1215,8 +1323,8 @@ impl Atlas2D {
         let mut gy_min: Option<Rat> = None;
         let mut gy_max: Option<Rat> = None;
 
-        for (idx, verdict, mut vertices) in raw_regimes {
-            ensure_ccw(&mut vertices)?;
+        for (idx, verdict, mut vertices, mut edge_strict) in raw_regimes {
+            ensure_ccw_with_strict(&mut vertices, &mut edge_strict)?;
 
             let mut half_spaces = Vec::with_capacity(vertices.len());
             let mut rx_min = vertices[0][0];
@@ -1228,7 +1336,7 @@ impl Atlas2D {
                 let p0 = vertices[i];
                 let p1 = vertices[(i + 1) % vertices.len()];
                 if p0[0] != p1[0] || p0[1] != p1[1] {
-                    half_spaces.push(build_inward_halfspace(p0, p1)?);
+                    half_spaces.push(build_inward_halfspace(p0, p1, edge_strict[i])?);
                 }
                 if p0[0] < rx_min {
                     rx_min = p0[0];
@@ -1461,6 +1569,17 @@ impl Atlas2D {
                 verts.push(JsonValue::Object(vm));
             }
             rm.insert("vertices".to_string(), JsonValue::Array(verts));
+            if r.half_spaces.len() == r.vertices.len() && r.half_spaces.iter().any(|hs| hs.strict) {
+                rm.insert(
+                    "edge_strict".to_string(),
+                    JsonValue::Array(
+                        r.half_spaces
+                            .iter()
+                            .map(|hs| JsonValue::Bool(hs.strict))
+                            .collect(),
+                    ),
+                );
+            }
             j_regimes.push(JsonValue::Object(rm));
         }
         root.insert("regimes".to_string(), JsonValue::Array(j_regimes));
@@ -1560,7 +1679,16 @@ impl Atlas2D {
             return Ok(None);
         }
 
-        let mut raw_intervals: Vec<SliceInterval> = Vec::new();
+        struct RawSliceInterval {
+            regime_idx: usize,
+            verdict: String,
+            lo: Rat,
+            hi: Rat,
+            lo_strict: bool,
+            hi_strict: bool,
+        }
+
+        let mut raw_intervals: Vec<RawSliceInterval> = Vec::new();
         for r in &self.regimes {
             let (mut lo, mut hi) = match known_axis {
                 PartialAxis::X => {
@@ -1576,6 +1704,8 @@ impl Atlas2D {
                     (r.x_min, r.x_max)
                 }
             };
+            let mut lo_strict = false;
+            let mut hi_strict = false;
 
             let mut feasible = true;
             for hs in &r.half_spaces {
@@ -1588,7 +1718,7 @@ impl Atlas2D {
                         PartialAxis::X => halfspace_eval_sign(hs.a, 0, hs.c, val, Rat::ZERO),
                         PartialAxis::Y => halfspace_eval_sign(0, hs.b, hs.c, Rat::ZERO, val),
                     };
-                    if sign == Ordering::Greater {
+                    if sign == Ordering::Greater || (hs.strict && sign == Ordering::Equal) {
                         feasible = false;
                         break;
                     }
@@ -1600,22 +1730,30 @@ impl Atlas2D {
                 if coeff_free > 0 {
                     if bound < hi {
                         hi = bound;
+                        hi_strict = hs.strict;
+                    } else if bound == hi {
+                        hi_strict |= hs.strict;
                     }
                 } else if bound > lo {
                     lo = bound;
+                    lo_strict = hs.strict;
+                } else if bound == lo {
+                    lo_strict |= hs.strict;
                 }
-                if lo > hi {
+                if lo > hi || (lo == hi && (lo_strict || hi_strict)) {
                     feasible = false;
                     break;
                 }
             }
 
-            if feasible && lo <= hi {
-                raw_intervals.push(SliceInterval {
+            if feasible && (lo < hi || (lo == hi && !lo_strict && !hi_strict)) {
+                raw_intervals.push(RawSliceInterval {
                     regime_idx: r.index,
                     verdict: r.verdict.clone(),
                     lo,
                     hi,
+                    lo_strict,
+                    hi_strict,
                 });
             }
         }
@@ -1633,14 +1771,17 @@ impl Atlas2D {
         pts.dedup();
 
         // raw_intervals is already ordered by ascending regime_idx because self.regimes is sorted.
-        let win_open_seg = |a: Rat, b: Rat| -> Option<&SliceInterval> {
+        let win_open_seg = |a: Rat, b: Rat| -> Option<&RawSliceInterval> {
             raw_intervals.iter().find(|iv| iv.lo <= a && iv.hi >= b)
         };
-        let win_point = |p: Rat| -> Option<&SliceInterval> {
-            raw_intervals.iter().find(|iv| iv.lo <= p && iv.hi >= p)
+        let win_point = |p: Rat| -> Option<&RawSliceInterval> {
+            raw_intervals.iter().find(|iv| {
+                (p > iv.lo || (!iv.lo_strict && p == iv.lo))
+                    && (p < iv.hi || (!iv.hi_strict && p == iv.hi))
+            })
         };
 
-        let seg_winners: Vec<Option<&SliceInterval>> =
+        let seg_winners: Vec<Option<&RawSliceInterval>> =
             pts.windows(2).map(|w| win_open_seg(w[0], w[1])).collect();
 
         let mut partitioned: Vec<SliceInterval> = Vec::new();

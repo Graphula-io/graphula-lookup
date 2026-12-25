@@ -54,7 +54,7 @@ Declared in [graphula_lookup.h](../crates/graphula-lookup-ffi/include/graphula_l
 
 ## 7. Linear Rule-Table Compiler (`graphula-lookup.rules/v1`)
 
-`compile-rules` converts priority-ordered linear CSV rule tables (with metadata headers `# graph_id=...`, `# axis_x=...`, `# axis_y=...`, `# default=...`) or JSON rule specs (`schema: "graphula-lookup.rules/v1"`) directly into canonical `graphula/v1` `atlas2d` JSON via exact `BigRat` Sutherland-Hodgman polygon splitting and collinear adjacency extraction. Non-linear terms (`x*y`), unknown identifiers, and raw IEEE-754 floats in JSON rule domains fail closed.
+`compile-rules` converts priority-ordered linear CSV rule tables (with metadata headers `# graph_id=...`, `# axis_x=...`, `# axis_y=...`, `# default=...`) or JSON rule specs (`schema: "graphula-lookup.rules/v1"`) directly into canonical `graphula/v1` `atlas2d` JSON via exact `BigRat` Sutherland-Hodgman polygon splitting and collinear adjacency extraction. Both closed (`<=`, `>=`) and strict (`<`, `>`) inequalities are supported: when strict rules are present, each affected regime emits an `edge_strict: [bool, ...]` array aligned with `vertices` (`true` marks an open half-space `a*x + b*y < c`), and the compiler exhaustively certifies every 2D face centroid, 0D vertex, and atomic 1D sub-edge midpoint against exact rule evaluation, failing closed whenever strict clauses leave an unrepresentable zero-area boundary-only regime (such as `x < 50` and `x > 50` leaving the 1D line `x == 50` to a default verdict). Non-linear terms (`x*y`), unknown identifiers, and raw IEEE-754 floats in JSON rule domains fail closed.
 
 ## 8. Conditional 3D Slabs (`graphula-lookup.cond3d/v1`)
 

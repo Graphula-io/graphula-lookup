@@ -17,14 +17,42 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glookup_m6.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. P0 regression: strict inequality (<, >) must fail closed in compile-rules
+# 1. Strict inequality (<, >) support in compile-rules with exact boundary certification
+#    AND fail-closed rejection on zero-area boundary-only gaps (`x < 50` + `x > 50` + default)
 STRICT_CSV="$TMP_DIR/strict.csv"
 cp "$CSV_RULES" "$STRICT_CSV"
-printf '\nstrict_bad,shed,load_pct < 10\n' >> "$STRICT_CSV"
-if "$BIN" compile-rules --rules "$STRICT_CSV" --json >/dev/null 2>"$TMP_DIR/strict.err"; then
-  echo "FAIL: compile-rules accepted strict inequality '<'" >&2
-  exit 1
-fi
+printf '\nstrict_edge,shed,load_pct < 10\n' >> "$STRICT_CSV"
+STRICT_ATLAS="$TMP_DIR/strict_atlas.json"
+"$BIN" compile-rules --rules "$STRICT_CSV" --json > "$STRICT_ATLAS"
+python3 -B - "$STRICT_ATLAS" "$BIN" "$TMP_DIR" <<'PY'
+import json, pathlib, subprocess, sys
+atlas = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert any("edge_strict" in r for r in atlas["regimes"]), "expected edge_strict on strict compiled atlas"
+bin_path, tmp = sys.argv[2], pathlib.Path(sys.argv[3])
+recs = tmp / "empty.jsonl"
+recs.write_text("", encoding="utf-8")
+
+def locate(x, y):
+    out = subprocess.check_output(
+        [bin_path, "locate", "--atlas", sys.argv[1], "--records", str(recs), "--x", x, "--y", y, "--json"],
+        text=True,
+    )
+    return json.loads(out)["verdict"]
+
+# load_pct=9 < 10 hits strict_edge -> shed; load_pct=10 falls through to default -> healthy (at error_rate_bps=0)
+assert locate("9", "0") == "shed", locate("9", "0")
+assert locate("10", "0") == "healthy", locate("10", "0")
+
+# Zero-area boundary-only gap (x < 50 + x > 50 leaving x == 50 to default) must still fail closed
+gap_csv = tmp / "gap.csv"
+gap_csv.write_text(
+    "# graph_id=gap\n# output=verdict\n# axis_x=x:0..100\n# axis_y=y:0..100\n# default=line_only\n"
+    "rule_id,verdict,expr\nr0,low,x < 50\nr1,high,x > 50\n",
+    encoding="utf-8",
+)
+res = subprocess.run([bin_path, "compile-rules", "--rules", str(gap_csv), "--json"], capture_output=True, text=True)
+assert res.returncode != 0, "expected fail-closed rejection on zero-area boundary gap"
+PY
 
 # 2. Streaming JSONL cond3d-diff CLI vs columnar Python NativeCond3DIndex parity + den==0 fail-closed
 CLI_DIFF="$("$BIN" cond3d-diff --old-spec "$NEWS_V1" --new-spec "$NEWS_V2" --records "$NEWS_RECS" --eps 5 --json)"

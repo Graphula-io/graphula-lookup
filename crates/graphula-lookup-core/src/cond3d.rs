@@ -13,7 +13,8 @@ use crate::json::{parse_json, JsonObjectCursor, JsonValue};
 use crate::rational::{gcd_u128, rat_to_string, BigRat, Rat, I512};
 use crate::rules::{
     clip_polygon_halfspace, extract_verdict_adjacencies, parse_linear_clause,
-    partition_rect_by_rules, polygon_area2_br, HalfSpace2DBr, LinearClause,
+    partition_rect_by_rules_strict, polygon_area2_br, HalfSpace2DBr, LinearClause,
+    VerdictPolygon2D,
 };
 
 pub const COND3D_SCHEMA_V1: &str = "graphula-lookup.cond3d/v1";
@@ -1647,6 +1648,7 @@ impl Cond3DSpec {
                     a: BigRat::from_rat(cu),
                     b: BigRat::from_rat(cv),
                     c: BigRat::from_rat(rhs_eff),
+                    strict: cl.strict,
                 });
             }
             if !impossible {
@@ -1654,15 +1656,25 @@ impl Cond3DSpec {
             }
         }
 
-        let regimes =
-            partition_rect_by_rules(u_min, u_max, v_min, v_max, &hs_rules, &self.default_verdict)?;
-        let adjacencies = extract_verdict_adjacencies(&regimes)?;
-        Atlas2D::from_polygons_untiled(
+        let strict_regimes = partition_rect_by_rules_strict(
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            &hs_rules,
+            &self.default_verdict,
+        )?;
+        let adj_input: Vec<VerdictPolygon2D> = strict_regimes
+            .iter()
+            .map(|(v, pts, _)| (v.clone(), pts.clone()))
+            .collect();
+        let adjacencies = extract_verdict_adjacencies(&adj_input)?;
+        Atlas2D::from_polygons_with_strict_untiled(
             format!("{}|{}={}", self.graph_id, f_name, rat_to_string(fixed_val)),
             u_name.clone(),
             v_name.clone(),
             self.output.clone(),
-            regimes,
+            strict_regimes,
             adjacencies,
         )
     }

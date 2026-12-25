@@ -44,14 +44,16 @@ impl LinearClause {
 }
 
 pub(crate) type VerdictPolygon2D = (String, Vec<[Rat; 2]>);
+pub(crate) type StrictVerdictPolygon2D = (String, Vec<[Rat; 2]>, Vec<bool>);
 pub(crate) type AdjacencyEdge2D = (usize, usize, [Rat; 2], [Rat; 2]);
 
-/// Exact 2D half-space `a*x + b*y <= c` in arbitrary-precision rationals.
+/// Exact 2D half-space `a*x + b*y <= c` (or `< c` when `strict`) in arbitrary-precision rationals.
 #[derive(Debug, Clone)]
 pub(crate) struct HalfSpace2DBr {
     pub a: BigRat,
     pub b: BigRat,
     pub c: BigRat,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -441,41 +443,160 @@ pub(crate) fn clip_polygon_halfspace(
     simplify_polygon_br(out)
 }
 
-fn br_poly_to_rat(poly: &[[BigRat; 2]]) -> Result<Vec<[Rat; 2]>, LookupError> {
-    let mut out = Vec::with_capacity(poly.len());
-    for pt in poly {
-        out.push([pt[0].to_rat()?, pt[1].to_rat()?]);
+fn simplify_polygon_with_strict_br(pts: Vec<([BigRat; 2], bool)>) -> Vec<([BigRat; 2], bool)> {
+    let mut dedup: Vec<([BigRat; 2], bool)> = Vec::with_capacity(pts.len());
+    for (p, s) in pts {
+        if let Some(last) = dedup.last_mut() {
+            if eq_point_br(&last.0, &p) {
+                // Deleting zero-length edge `last -> p` preserves the outgoing edge `p -> next`.
+                last.1 = s;
+                continue;
+            }
+        }
+        dedup.push((p, s));
     }
-    Ok(out)
+    if dedup.len() > 1 && eq_point_br(&dedup[0].0, &dedup.last().unwrap().0) {
+        dedup.pop();
+    }
+    if dedup.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut cur_list = dedup;
+    loop {
+        let n = cur_list.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        let mut removed_idx: Option<usize> = None;
+        for i in 0..n {
+            let prev = &cur_list[(i + n - 1) % n].0;
+            let cur = &cur_list[i].0;
+            let next = &cur_list[(i + 1) % n].0;
+            let dx1 = cur[0].sub_br(&prev[0]);
+            let dy1 = cur[1].sub_br(&prev[1]);
+            let dx2 = next[0].sub_br(&cur[0]);
+            let dy2 = next[1].sub_br(&cur[1]);
+            let cross = dx1.mul_br(&dy2).sub_br(&dy1.mul_br(&dx2));
+            if cross.is_zero() {
+                removed_idx = Some(i);
+                break;
+            }
+        }
+        match removed_idx {
+            Some(i) => {
+                let prev_idx = (i + n - 1) % n;
+                let s_cur = cur_list[i].1;
+                cur_list[prev_idx].1 |= s_cur;
+                cur_list.remove(i);
+            }
+            None => break,
+        }
+    }
+
+    let coords: Vec<[BigRat; 2]> = cur_list.iter().map(|(p, _)| p.clone()).collect();
+    if coords.len() < 3 || polygon_area2_br(&coords).num.signum() <= 0 {
+        return Vec::new();
+    }
+    cur_list
 }
 
-/// Priority-ordered exact convex partition of `[x_min, x_max] x [y_min, y_max]`.
-pub(crate) fn partition_rect_by_rules(
+/// Exact Sutherland-Hodgman polygon clip against `a*x + b*y <= c` (or `< c` when `hs_strict`),
+/// preserving exact per-edge open/closed strictness flags.
+fn clip_polygon_halfspace_strict(
+    poly: &[([BigRat; 2], bool)],
+    a: &BigRat,
+    b: &BigRat,
+    c: &BigRat,
+    hs_strict: bool,
+) -> Vec<([BigRat; 2], bool)> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let eval = |p: &[BigRat; 2]| a.mul_br(&p[0]).add_br(&b.mul_br(&p[1])).sub_br(c);
+    let dists: Vec<BigRat> = poly.iter().map(|(p, _)| eval(p)).collect();
+
+    let mut out: Vec<([BigRat; 2], bool)> = Vec::with_capacity(poly.len() + 2);
+    let n = poly.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let di = dists[i].num.signum();
+        let dj = dists[j].num.signum();
+        let in_i = di <= 0;
+        let in_j = dj <= 0;
+        let e_strict = poly[i].1;
+        if in_i {
+            if in_j {
+                let merged_strict = if di == 0 && dj == 0 {
+                    e_strict || hs_strict
+                } else {
+                    e_strict
+                };
+                out.push((poly[i].0.clone(), merged_strict));
+            } else {
+                out.push((poly[i].0.clone(), e_strict));
+                let denom = dists[i].sub_br(&dists[j]);
+                if !denom.is_zero() {
+                    let t = dists[i].div_br(&denom).expect("non-zero denominator");
+                    let ix = poly[i].0[0]
+                        .add_br(&poly[j].0[0].sub_br(&poly[i].0[0]).mul_br(&t))
+                        .reduce();
+                    let iy = poly[i].0[1]
+                        .add_br(&poly[j].0[1].sub_br(&poly[i].0[1]).mul_br(&t))
+                        .reduce();
+                    out.push(([ix, iy], hs_strict));
+                }
+            }
+        } else if in_j {
+            let denom = dists[i].sub_br(&dists[j]);
+            if !denom.is_zero() {
+                let t = dists[i].div_br(&denom).expect("non-zero denominator");
+                let ix = poly[i].0[0]
+                    .add_br(&poly[j].0[0].sub_br(&poly[i].0[0]).mul_br(&t))
+                    .reduce();
+                let iy = poly[i].0[1]
+                    .add_br(&poly[j].0[1].sub_br(&poly[i].0[1]).mul_br(&t))
+                    .reduce();
+                out.push(([ix, iy], e_strict));
+            }
+        }
+    }
+    simplify_polygon_with_strict_br(out)
+}
+
+/// Priority-ordered exact convex partition of `[x_min, x_max] x [y_min, y_max]` preserving
+/// per-edge open/closed strictness flags when any rule uses strict inequalities (`<` or `>`).
+pub(crate) fn partition_rect_by_rules_strict(
     x_min: Rat,
     x_max: Rat,
     y_min: Rat,
     y_max: Rat,
     rules: &[(String, Vec<HalfSpace2DBr>)],
     default_verdict: &str,
-) -> Result<Vec<VerdictPolygon2D>, LookupError> {
+) -> Result<Vec<StrictVerdictPolygon2D>, LookupError> {
     if x_min >= x_max || y_min >= y_max {
         return Err(LookupError(
             "domain bounds must satisfy min < max on both axes".to_string(),
         ));
     }
+    let has_strict = rules
+        .iter()
+        .any(|(_, clauses)| clauses.iter().any(|hs| hs.strict));
+
     let rx0 = BigRat::from_rat(x_min);
     let rx1 = BigRat::from_rat(x_max);
     let ry0 = BigRat::from_rat(y_min);
     let ry1 = BigRat::from_rat(y_max);
     let rect = vec![
-        [rx0.clone(), ry0.clone()],
-        [rx1.clone(), ry0],
-        [rx1, ry1.clone()],
-        [rx0, ry1],
+        ([rx0.clone(), ry0.clone()], false),
+        ([rx1.clone(), ry0], false),
+        ([rx1, ry1.clone()], false),
+        ([rx0, ry1], false),
     ];
 
     let mut uncovered = vec![rect];
-    let mut regimes_br: Vec<(String, Vec<[BigRat; 2]>)> = Vec::new();
+    type StrictPolyBr = Vec<([BigRat; 2], bool)>;
+    let mut regimes_br: Vec<(String, StrictPolyBr)> = Vec::new();
 
     for (verdict, clauses) in rules {
         if uncovered.is_empty() {
@@ -493,12 +614,15 @@ pub(crate) fn partition_rect_by_rules(
             for hs in clauses {
                 let mut next_inside = Vec::new();
                 for piece in inside {
-                    let kept = clip_polygon_halfspace(&piece, &hs.a, &hs.b, &hs.c);
-                    let rej = clip_polygon_halfspace(
+                    let kept =
+                        clip_polygon_halfspace_strict(&piece, &hs.a, &hs.b, &hs.c, hs.strict);
+                    let rej_strict = if has_strict { !hs.strict } else { false };
+                    let rej = clip_polygon_halfspace_strict(
                         &piece,
                         &hs.a.neg_br(),
                         &hs.b.neg_br(),
                         &hs.c.neg_br(),
+                        rej_strict,
                     );
                     if !kept.is_empty() {
                         next_inside.push(kept);
@@ -525,9 +649,33 @@ pub(crate) fn partition_rect_by_rules(
 
     let mut out = Vec::with_capacity(regimes_br.len());
     for (verdict, poly) in regimes_br {
-        out.push((verdict, br_poly_to_rat(&poly)?));
+        let mut verts = Vec::with_capacity(poly.len());
+        let mut stricts = Vec::with_capacity(poly.len());
+        for (pt, s) in poly {
+            verts.push([pt[0].to_rat()?, pt[1].to_rat()?]);
+            stricts.push(s);
+        }
+        out.push((verdict, verts, stricts));
     }
     Ok(out)
+}
+
+/// Priority-ordered exact convex partition of `[x_min, x_max] x [y_min, y_max]`.
+#[allow(dead_code)]
+pub(crate) fn partition_rect_by_rules(
+    x_min: Rat,
+    x_max: Rat,
+    y_min: Rat,
+    y_max: Rat,
+    rules: &[(String, Vec<HalfSpace2DBr>)],
+    default_verdict: &str,
+) -> Result<Vec<VerdictPolygon2D>, LookupError> {
+    let strict_polys =
+        partition_rect_by_rules_strict(x_min, x_max, y_min, y_max, rules, default_verdict)?;
+    Ok(strict_polys
+        .into_iter()
+        .map(|(v, pts, _)| (v, pts))
+        .collect())
 }
 
 fn poly_bbox(verts: &[[Rat; 2]]) -> (Rat, Rat, Rat, Rat) {
@@ -904,27 +1052,31 @@ impl RuleSpec2D {
 
     pub fn compile_atlas2d(&self) -> Result<Atlas2D, LookupError> {
         let mut hs_rules = Vec::with_capacity(self.rules.len());
+        let mut has_strict_rule = false;
         for r in &self.rules {
             let mut br_clauses = Vec::with_capacity(r.clauses.len());
             let mut impossible = false;
             for c in &r.clauses {
-                if c.strict {
-                    return Err(LookupError(format!(
-                        "rule '{}' uses strict inequality (< or >); closed atlas2d polygons require <= or >=",
-                        r.id
-                    )));
-                }
                 if c.coeffs[0].is_zero() && c.coeffs[1].is_zero() {
-                    if Rat::ZERO > c.rhs {
+                    let holds = if c.strict {
+                        Rat::ZERO < c.rhs
+                    } else {
+                        Rat::ZERO <= c.rhs
+                    };
+                    if !holds {
                         impossible = true;
                         break;
                     }
                     continue;
                 }
+                if c.strict {
+                    has_strict_rule = true;
+                }
                 br_clauses.push(HalfSpace2DBr {
                     a: BigRat::from_rat(c.coeffs[0]),
                     b: BigRat::from_rat(c.coeffs[1]),
                     c: BigRat::from_rat(c.rhs),
+                    strict: c.strict,
                 });
             }
             if !impossible {
@@ -932,7 +1084,7 @@ impl RuleSpec2D {
             }
         }
 
-        let regimes = partition_rect_by_rules(
+        let strict_regimes = partition_rect_by_rules_strict(
             self.min_x,
             self.max_x,
             self.min_y,
@@ -940,16 +1092,119 @@ impl RuleSpec2D {
             &hs_rules,
             &self.default_verdict,
         )?;
-        let adjacencies = extract_verdict_adjacencies(&regimes)?;
-        Atlas2D::from_polygons(
+        let adj_input: Vec<VerdictPolygon2D> = strict_regimes
+            .iter()
+            .map(|(v, pts, _)| (v.clone(), pts.clone()))
+            .collect();
+        let adjacencies = extract_verdict_adjacencies(&adj_input)?;
+        let atlas = Atlas2D::from_polygons_with_strict(
             self.graph_id.clone(),
             self.axis_x.clone(),
             self.axis_y.clone(),
             self.output.clone(),
-            regimes,
+            strict_regimes,
             adjacencies,
-        )
+        )?;
+        if has_strict_rule {
+            certify_atlas_against_spec(self, &atlas)?;
+        }
+        Ok(atlas)
     }
+}
+
+/// Exhaustively certifies that `atlas.classify_exact` agrees with `spec.eval_point` on every
+/// 2D face (centroids), every 0D vertex, and every atomic 1D arrangement sub-segment midpoint.
+/// Fails closed if strict inequalities leave an unrepresentable zero-area boundary-only regime
+/// (for example `x < 50` + `x > 50` leaving the 1D line `x == 50` to a default verdict).
+fn certify_atlas_against_spec(spec: &RuleSpec2D, atlas: &Atlas2D) -> Result<(), LookupError> {
+    let check_point = |x: Rat, y: Rat| -> Result<(), LookupError> {
+        let expected = spec.eval_point(x, y);
+        let actual = atlas
+            .classify_exact(x, y)
+            .map(|ri| atlas.regimes[ri].verdict.as_str());
+        if actual != expected {
+            return Err(LookupError(format!(
+                "strict inequality rules leave an unrepresentable zero-area boundary regime at ({}, {}): rule spec evaluates to {:?}, atlas evaluates to {:?}",
+                crate::rational::rat_to_string(x),
+                crate::rational::rat_to_string(y),
+                expected,
+                actual
+            )));
+        }
+        Ok(())
+    };
+
+    let mut all_verts: Vec<[Rat; 2]> = Vec::new();
+    for r in &atlas.regimes {
+        // Certify 2D face interior via polygon centroid.
+        let n = r.vertices.len() as i128;
+        let mut sx = BigRat::from_i128(0);
+        let mut sy = BigRat::from_i128(0);
+        for &v in &r.vertices {
+            sx = sx.add_br(&BigRat::from_rat(v[0]));
+            sy = sy.add_br(&BigRat::from_rat(v[1]));
+            all_verts.push(v);
+        }
+        let cx = sx.div_br(&BigRat::from_i128(n))?.to_rat()?;
+        let cy = sy.div_br(&BigRat::from_i128(n))?.to_rat()?;
+        check_point(cx, cy)?;
+    }
+    all_verts.push([spec.min_x, spec.min_y]);
+    all_verts.push([spec.max_x, spec.min_y]);
+    all_verts.push([spec.max_x, spec.max_y]);
+    all_verts.push([spec.min_x, spec.max_y]);
+    all_verts.sort();
+    all_verts.dedup();
+
+    // Certify all 0D arrangement vertices.
+    for &[vx, vy] in &all_verts {
+        check_point(vx, vy)?;
+    }
+
+    // Certify every atomic 1D arrangement sub-edge midpoint.
+    let zero = BigRat::from_i128(0);
+    let one = BigRat::from_i128(1);
+    let two = BigRat::from_i128(2);
+    for r in &atlas.regimes {
+        let nv = r.vertices.len();
+        for i in 0..nv {
+            let p0 = r.vertices[i];
+            let p1 = r.vertices[(i + 1) % nv];
+            let ax = BigRat::from_rat(p0[0]);
+            let ay = BigRat::from_rat(p0[1]);
+            let dx = BigRat::from_rat(p1[0]).sub_br(&ax);
+            let dy = BigRat::from_rat(p1[1]).sub_br(&ay);
+            if dx.is_zero() && dy.is_zero() {
+                continue;
+            }
+            let mut ts: Vec<BigRat> = vec![zero.clone(), one.clone()];
+            for &v in &all_verts {
+                let wx = BigRat::from_rat(v[0]).sub_br(&ax);
+                let wy = BigRat::from_rat(v[1]).sub_br(&ay);
+                let cross = dx.mul_br(&wy).sub_br(&dy.mul_br(&wx));
+                if !cross.is_zero() {
+                    continue;
+                }
+                let t = if !dx.is_zero() {
+                    wx.div_br(&dx)?
+                } else {
+                    wy.div_br(&dy)?
+                };
+                if t.cmp_br(&zero) == Ordering::Greater && t.cmp_br(&one) == Ordering::Less {
+                    ts.push(t);
+                }
+            }
+            ts.sort_by(|u, w| u.cmp_br(w));
+            ts.dedup_by(|u, w| u.cmp_br(w) == Ordering::Equal);
+            for win in ts.windows(2) {
+                let t_mid = win[0].add_br(&win[1]).div_br(&two)?;
+                let mx = ax.add_br(&dx.mul_br(&t_mid)).to_rat()?;
+                let my = ay.add_br(&dy.mul_br(&t_mid)).to_rat()?;
+                check_point(mx, my)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1039,19 +1294,135 @@ mod tests {
     }
 
     #[test]
-    fn compile_atlas2d_rejects_strict_and_ignores_unsatisfiable_constant_rule() {
-        let strict_csv = "\
-# graph_id=strict-bad
+    fn compile_atlas2d_supports_strict_inequalities_and_rejects_zero_area_gaps() {
+        // 1. Diagonal strict rule `x > y`: boundary `x == y` must stay in `default` ("equal_or_low").
+        let diag_csv = "\
+# graph_id=strict-diag
+# output=verdict
+# axis_x=x:0..100
+# axis_y=y:0..100
+# default=equal_or_low
+rule_id,verdict,expr
+r0,high,x > y
+";
+        let diag_spec = RuleSpec2D::from_csv_str(diag_csv).unwrap();
+        let diag_atlas = diag_spec.compile_atlas2d().unwrap();
+
+        // Round-trip via JSON must preserve `edge_strict` and exact boundary classification.
+        let json_str = diag_atlas.to_graphula_json().to_json_string();
+        assert!(json_str.contains("\"edge_strict\""));
+        let reloaded = Atlas2D::from_json_str(&json_str).unwrap();
+
+        for a in [0, 1, 25, 50, 75, 100] {
+            let r = Rat::from_int(a);
+            let idx = reloaded.classify_exact(r, r).unwrap();
+            assert_eq!(reloaded.regimes[idx].verdict, "equal_or_low");
+            assert_eq!(diag_spec.eval_point(r, r), Some("equal_or_low"));
+        }
+        assert_eq!(
+            reloaded.regimes[reloaded
+                .classify_exact(Rat::new(501, 10).unwrap(), Rat::from_int(50))
+                .unwrap()]
+            .verdict,
+            "high"
+        );
+        assert_eq!(
+            reloaded.regimes[reloaded
+                .classify_exact(Rat::from_int(50), Rat::new(501, 10).unwrap())
+                .unwrap()]
+            .verdict,
+            "equal_or_low"
+        );
+
+        // Counterfactual into a strict open target regime must step strictly past the open edge
+        // and certify exact membership in "high" (never stopping on x == y).
+        let idx_obj = crate::index::RegimeIndex::build(reloaded, &[]);
+        let cf = idx_obj
+            .counterfactual(Rat::from_int(20), Rat::from_int(60), "high", 1)
+            .unwrap();
+        assert!(cf.certified_target_regime);
+        let tp = cf.target_point.unwrap();
+        let tx = Rat::parse(&tp[0]).unwrap();
+        let ty = Rat::parse(&tp[1]).unwrap();
+        assert!(
+            tx > ty,
+            "counterfactual into x > y must be strictly inside: ({}, {})",
+            tx,
+            ty
+        );
+        assert_eq!(diag_spec.eval_point(tx, ty), Some("high"));
+
+        // 2. Partial slice right along an open boundary `x == 50` for `x < 50`:
+        let open_csv = "\
+# graph_id=strict-open-slice
 # output=verdict
 # axis_x=x:0..100
 # axis_y=y:0..100
 # default=ok
 rule_id,verdict,expr
-r0,alert,x > 50
+r0,alert,x < 50 && y > 20
 ";
-        let strict_spec = RuleSpec2D::from_csv_str(strict_csv).unwrap();
-        assert!(strict_spec.compile_atlas2d().is_err());
+        let open_spec = RuleSpec2D::from_csv_str(open_csv).unwrap();
+        let open_atlas = open_spec.compile_atlas2d().unwrap();
+        let ivs = open_atlas
+            .partial_slice(crate::atlas::PartialAxis::X, Rat::from_int(50))
+            .unwrap()
+            .unwrap();
+        assert!(
+            ivs.iter().all(|iv| iv.verdict == "ok"),
+            "slice at x=50 must not see strict x<50 alert regime: {:?}",
+            ivs
+        );
+        // Check corner (50, 20), edge (25, 20), edge (50, 60), interior (25, 60)
+        for (px, py, want) in [
+            (50, 20, "ok"),
+            (25, 20, "ok"),
+            (50, 60, "ok"),
+            (25, 60, "alert"),
+        ] {
+            let x = Rat::from_int(px);
+            let y = Rat::from_int(py);
+            let got = &open_atlas.regimes[open_atlas.classify_exact(x, y).unwrap()].verdict;
+            assert_eq!(got, want);
+            assert_eq!(open_spec.eval_point(x, y), Some(want));
+        }
 
+        // 3. Zero-area boundary-only regime (`x < 50` + `x > 50` + default on line `x == 50`) must fail closed.
+        let gap_line_csv = "\
+# graph_id=strict-gap-line
+# output=verdict
+# axis_x=x:0..100
+# axis_y=y:0..100
+# default=line_only
+rule_id,verdict,expr
+r0,low,x < 50
+r1,high,x > 50
+";
+        let gap_line_spec = RuleSpec2D::from_csv_str(gap_line_csv).unwrap();
+        let err = gap_line_spec.compile_atlas2d().unwrap_err();
+        assert!(
+            err.to_string().contains("zero-area"),
+            "unexpected error: {}",
+            err
+        );
+
+        // 4. Single uncovered 0D pinwheel corner `(50, 50)` must also fail closed.
+        let pinwheel_csv = "\
+# graph_id=strict-pinwheel
+# output=verdict
+# axis_x=x:0..100
+# axis_y=y:0..100
+# default=center_point
+rule_id,verdict,expr
+r0,q1,x < 50 && y <= 50
+r1,q2,x <= 50 && y > 50
+r2,q3,x > 50 && y >= 50
+r3,q4,x >= 50 && y < 50
+";
+        let pinwheel_spec = RuleSpec2D::from_csv_str(pinwheel_csv).unwrap();
+        assert!(pinwheel_spec.compile_atlas2d().is_err());
+
+        // 5. Unsatisfiable constant rules (both closed and strict) are ignored cleanly.
         let unsat_csv = "\
 # graph_id=unsat-const
 # output=verdict
@@ -1060,6 +1431,7 @@ r0,alert,x > 50
 # default=ok
 rule_id,verdict,expr
 r0,impossible,x - x <= -1
+r0b,impossible_strict,x - x < 0
 r1,always,x - x <= 0
 ";
         let unsat_spec = RuleSpec2D::from_csv_str(unsat_csv).unwrap();
