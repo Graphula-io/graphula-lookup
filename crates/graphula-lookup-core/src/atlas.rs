@@ -11,6 +11,7 @@ pub const GRAPHULA_SCHEMA_V1: &str = "graphula/v1";
 pub const TILE_GRID: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HalfSpace {
     /// Inward half-space `a*x + b*y <= c` (or `< c` when `strict`) with primitive integer coefficients.
     pub a: i128,
@@ -20,6 +21,26 @@ pub struct HalfSpace {
 }
 
 impl HalfSpace {
+    #[inline]
+    pub const fn closed(a: i128, b: i128, c: i128) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            strict: false,
+        }
+    }
+
+    #[inline]
+    pub const fn strict(a: i128, b: i128, c: i128) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            strict: true,
+        }
+    }
+
     #[inline]
     pub fn eval_sign(&self, x: Rat, y: Rat) -> Ordering {
         halfspace_eval_sign(self.a, self.b, self.c, x, y)
@@ -1042,8 +1063,22 @@ fn polygon_intersects_box(poly: &RegimePolygon, x0: Rat, x1: Rat, y0: Rat, y1: R
 pub type StrictPolygon2D = (String, Vec<[Rat; 2]>, Vec<bool>);
 type IndexedRegimePart = (usize, String, Vec<[Rat; 2]>, Vec<bool>);
 
+/// Construction options for [`Atlas2D::from_polygons_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasBuildOptions {
+    /// Build the 64x64 exact rational tile accelerator (true for persistent indexes,
+    /// false for ephemeral cross-section slices).
+    pub build_tiles: bool,
+}
+
+impl Default for AtlasBuildOptions {
+    fn default() -> Self {
+        Self { build_tiles: true }
+    }
+}
+
 impl Atlas2D {
-    /// Construct an `Atlas2D` directly from verified convex polygon vertices and adjacent cliffs.
+    /// Construct an `Atlas2D` directly from verified closed convex polygon vertices and adjacent cliffs.
     pub fn from_polygons(
         graph_id: String,
         axis_x: String,
@@ -1052,33 +1087,34 @@ impl Atlas2D {
         raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
     ) -> Result<Self, LookupError> {
-        let indexed: Vec<IndexedRegimePart> = raw_regimes
+        let strict_polys: Vec<StrictPolygon2D> = raw_regimes
             .into_iter()
-            .enumerate()
-            .map(|(i, (v, pts))| {
+            .map(|(v, pts)| {
                 let s = vec![false; pts.len()];
-                (i, v, pts, s)
+                (v, pts, s)
             })
             .collect();
-        Self::build_from_parts(
+        Self::from_polygons_with_options(
             graph_id,
             axis_x,
             axis_y,
             output,
-            indexed,
+            strict_polys,
             raw_adjacencies,
-            true,
+            AtlasBuildOptions::default(),
         )
     }
 
-    /// Construct an `Atlas2D` from convex polygons with explicit per-edge open/closed flags.
-    pub fn from_polygons_with_strict(
+    /// Construct an `Atlas2D` from convex polygons with explicit per-edge open/closed flags
+    /// and configurable tile-accelerator options.
+    pub fn from_polygons_with_options(
         graph_id: String,
         axis_x: String,
         axis_y: String,
         output: String,
         raw_regimes: Vec<StrictPolygon2D>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
+        opts: AtlasBuildOptions,
     ) -> Result<Self, LookupError> {
         let indexed: Vec<IndexedRegimePart> = raw_regimes
             .into_iter()
@@ -1092,7 +1128,7 @@ impl Atlas2D {
             output,
             indexed,
             raw_adjacencies,
-            true,
+            opts.build_tiles,
         )
     }
 
@@ -1106,47 +1142,21 @@ impl Atlas2D {
         raw_regimes: Vec<(String, Vec<[Rat; 2]>)>,
         raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
     ) -> Result<Self, LookupError> {
-        let indexed: Vec<IndexedRegimePart> = raw_regimes
+        let strict_polys: Vec<StrictPolygon2D> = raw_regimes
             .into_iter()
-            .enumerate()
-            .map(|(i, (v, pts))| {
+            .map(|(v, pts)| {
                 let s = vec![false; pts.len()];
-                (i, v, pts, s)
+                (v, pts, s)
             })
             .collect();
-        Self::build_from_parts(
+        Self::from_polygons_with_options(
             graph_id,
             axis_x,
             axis_y,
             output,
-            indexed,
+            strict_polys,
             raw_adjacencies,
-            false,
-        )
-    }
-
-    /// Construct an untiled `Atlas2D` with explicit per-edge open/closed flags.
-    pub fn from_polygons_with_strict_untiled(
-        graph_id: String,
-        axis_x: String,
-        axis_y: String,
-        output: String,
-        raw_regimes: Vec<StrictPolygon2D>,
-        raw_adjacencies: Vec<(usize, usize, [Rat; 2], [Rat; 2])>,
-    ) -> Result<Self, LookupError> {
-        let indexed: Vec<IndexedRegimePart> = raw_regimes
-            .into_iter()
-            .enumerate()
-            .map(|(i, (v, pts, s))| (i, v, pts, s))
-            .collect();
-        Self::build_from_parts(
-            graph_id,
-            axis_x,
-            axis_y,
-            output,
-            indexed,
-            raw_adjacencies,
-            false,
+            AtlasBuildOptions { build_tiles: false },
         )
     }
 
@@ -1614,6 +1624,82 @@ impl Atlas2D {
     #[inline]
     pub fn in_domain(&self, x: Rat, y: Rat) -> bool {
         x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
+    }
+
+    /// Exact arbitrary-precision `BigRat` point classification (never drops points on `>i128` denominators).
+    pub(crate) fn classify_exact_br(&self, pt: &[BigRat; 2]) -> Option<usize> {
+        if let (Ok(rx), Ok(ry)) = (pt[0].to_rat(), pt[1].to_rat()) {
+            return self.classify_exact(rx, ry);
+        }
+        if !bigrat_in_domain(pt, self.x_min, self.x_max, self.y_min, self.y_max) {
+            return None;
+        }
+        self.regimes
+            .iter()
+            .position(|r| r.half_spaces.iter().all(|hs| halfspace_contains_br(hs, pt)))
+    }
+
+    /// Exhaustively collects every verdict reachable along closed boundary segment `a..b`
+    /// by splitting `a..b` at every regime half-space intersection and classifying every
+    /// breakpoint and atomic 1D sub-segment midpoint in exact `BigRat` arithmetic.
+    ///
+    /// Guarantees zero false invariance even when a regime touches a query box or polygon
+    /// solely along a zero-area boundary sub-segment or isolated boundary point.
+    fn sample_segment_boundary_verdicts(
+        &self,
+        a: &[BigRat; 2],
+        b: &[BigRat; 2],
+        reachable_set: &mut BTreeSet<String>,
+    ) -> Result<(), LookupError> {
+        let dx = b[0].sub_br(&a[0]);
+        let dy = b[1].sub_br(&a[1]);
+        if dx.is_zero() && dy.is_zero() {
+            if let Some(ri) = self.classify_exact_br(a) {
+                reachable_set.insert(self.regimes[ri].verdict.clone());
+            }
+            return Ok(());
+        }
+        let zero = BigRat::from_i128(0);
+        let one = BigRat::from_i128(1);
+        let two = BigRat::from_i128(2);
+        let mut ts: Vec<BigRat> = vec![zero.clone(), one.clone()];
+
+        for r in &self.regimes {
+            for hs in &r.half_spaces {
+                let ha = BigRat::from_i128(hs.a);
+                let hb = BigRat::from_i128(hs.b);
+                let hc = BigRat::from_i128(hs.c);
+                let denom = ha.mul_br(&dx).add_br(&hb.mul_br(&dy));
+                if denom.is_zero() {
+                    continue;
+                }
+                let num = hc.sub_br(&ha.mul_br(&a[0])).sub_br(&hb.mul_br(&a[1]));
+                let t = num.div_br(&denom)?;
+                if t.cmp_br(&zero) == Ordering::Greater && t.cmp_br(&one) == Ordering::Less {
+                    ts.push(t);
+                }
+            }
+        }
+        ts.sort_by(|u, w| u.cmp_br(w));
+        ts.dedup_by(|u, w| u.cmp_br(w) == Ordering::Equal);
+
+        for t in &ts {
+            let pt = [a[0].add_br(&dx.mul_br(t)), a[1].add_br(&dy.mul_br(t))];
+            if let Some(ri) = self.classify_exact_br(&pt) {
+                reachable_set.insert(self.regimes[ri].verdict.clone());
+            }
+        }
+        for win in ts.windows(2) {
+            let t_mid = win[0].add_br(&win[1]).div_br(&two)?;
+            let pt = [
+                a[0].add_br(&dx.mul_br(&t_mid)),
+                a[1].add_br(&dy.mul_br(&t_mid)),
+            ];
+            if let Some(ri) = self.classify_exact_br(&pt) {
+                reachable_set.insert(self.regimes[ri].verdict.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Brute-force exact classification (lowest regime index tie-break on shared cliff edges).
@@ -2140,12 +2226,10 @@ impl Atlas2D {
                 }
             }
         }
-        for p in &q_in {
-            if let (Ok(rx), Ok(ry)) = (p[0].to_rat(), p[1].to_rat()) {
-                if let Some(ri) = self.classify_exact(rx, ry) {
-                    reachable_set.insert(self.regimes[ri].verdict.clone());
-                }
-            }
+        for i in 0..q_in.len() {
+            let p0 = &q_in[i];
+            let p1 = &q_in[(i + 1) % q_in.len()];
+            self.sample_segment_boundary_verdicts(p0, p1, &mut reachable_set)?;
         }
         if let Some(ref cv) = centroid_verdict {
             reachable_set.insert(cv.clone());
@@ -2462,11 +2546,24 @@ impl Atlas2D {
                 }
             }
         }
-        // Check all 4 box corners explicitly for lowest-index boundary ties
-        for (cx, cy) in [(ix0, iy0), (ix1, iy0), (ix0, iy1), (ix1, iy1)] {
-            if let Some(ri) = self.classify_exact(cx, cy) {
-                reachable_set.insert(self.regimes[ri].verdict.clone());
-            }
+        // Exhaustively sample all 4 box edges at every hyperplane intersection and atomic
+        // sub-segment midpoint so zero-area boundary contacts can never yield false invariance.
+        let bx0 = BigRat::from_rat(ix0);
+        let bx1 = BigRat::from_rat(ix1);
+        let by0 = BigRat::from_rat(iy0);
+        let by1 = BigRat::from_rat(iy1);
+        let box_ring = [
+            [bx0.clone(), by0.clone()],
+            [bx1.clone(), by0],
+            [bx1, by1.clone()],
+            [bx0, by1],
+        ];
+        for i in 0..4 {
+            self.sample_segment_boundary_verdicts(
+                &box_ring[i],
+                &box_ring[(i + 1) % 4],
+                &mut reachable_set,
+            )?;
         }
 
         let mut shares = BTreeMap::new();
@@ -2791,5 +2888,121 @@ mod tests {
         let oq = atlas.convex_query(&out_poly).unwrap();
         assert_eq!(oq.status, "outsideScope");
         assert!(oq.escalate && !oq.invariant);
+    }
+
+    #[test]
+    fn box_and_convex_query_catch_zero_area_boundary_segment_contact() {
+        // 1-rule Skeptic counterexample: `block` touches query [0,50]x[0,80] strictly along
+        // 1D boundary segment x=50, y in (45, 55) — misses corners & full-edge midpoint (50, 40)!
+        for expr in [
+            "x >= 50 && y > 45 && y < 55",
+            "x >= 50 && y >= 45 && y <= 55",
+        ] {
+            let csv = format!(
+                "# graph_id=boundary-contact\n# output=verdict\n# axis_x=x:0..100\n# axis_y=y:0..100\n# default=allow\nrule_id,verdict,expr\nr0,block,{}\n",
+                expr
+            );
+            let spec = crate::rules::RuleSpec2D::from_csv_str(&csv).unwrap();
+            let atlas = spec.compile_atlas2d().unwrap();
+
+            // Verify (50, 50) truly classifies as "block"
+            let ri = atlas
+                .classify_exact(Rat::from_int(50), Rat::from_int(50))
+                .unwrap();
+            assert_eq!(atlas.regimes[ri].verdict, "block");
+
+            let bx = atlas
+                .box_query(
+                    Rat::from_int(0),
+                    Rat::from_int(50),
+                    Rat::from_int(0),
+                    Rat::from_int(80),
+                )
+                .unwrap();
+            assert!(
+                !bx.invariant && bx.escalate,
+                "box_query false invariance on expr='{}': {:?}",
+                expr,
+                bx
+            );
+            assert!(
+                bx.reachable_verdicts.contains(&"block".to_string()),
+                "box_query missed boundary-touching 'block': {:?}",
+                bx
+            );
+
+            let poly = vec![
+                [Rat::from_int(0), Rat::from_int(0)],
+                [Rat::from_int(50), Rat::from_int(0)],
+                [Rat::from_int(50), Rat::from_int(80)],
+                [Rat::from_int(0), Rat::from_int(80)],
+            ];
+            let cq = atlas.convex_query(&poly).unwrap();
+            assert!(
+                !cq.invariant && cq.escalate,
+                "convex_query false invariance on expr='{}': {:?}",
+                expr,
+                cq
+            );
+            assert!(
+                cq.reachable_verdicts.contains(&"block".to_string()),
+                "convex_query missed boundary-touching 'block': {:?}",
+                cq
+            );
+        }
+    }
+
+    #[test]
+    fn edge_strict_json_validation_and_cw_reversal_preserve_semantics() {
+        // CW square [0,10]^2 with strict top edge (y=10: v2=(10,10) -> v1=(0,10), i.e., CW edge 1:
+        // CW order: (0,0)->(0,10) [x=0, F], (0,10)->(10,10) [y=10, T], (10,10)->(10,0) [x=10, F], (10,0)->(0,0) [y=0, F])
+        let cw_json = r#"{
+            "schema": "graphula/v1",
+            "kind": "atlas2d",
+            "graph_id": "cw-strict",
+            "output": "verdict",
+            "axis_x": "x",
+            "axis_y": "y",
+            "regimes": [{
+                "index": 0,
+                "outputs": {"verdict": {"at_witness": {"status": "determined", "type": "sym", "sym": "ok"}}},
+                "vertices": [
+                    {"x": "0", "y": "0"},
+                    {"x": "0", "y": "10"},
+                    {"x": "10", "y": "10"},
+                    {"x": "10", "y": "0"}
+                ],
+                "edge_strict": [false, true, false, false]
+            }],
+            "adjacencies": []
+        }"#;
+        let atlas = Atlas2D::from_json_str(cw_json).unwrap();
+        // Top edge y=10 must be strictly excluded; bottom y=0, left x=0, right x=10 must be included.
+        assert_eq!(
+            atlas.classify_exact(Rat::from_int(5), Rat::from_int(10)),
+            None
+        );
+        assert_eq!(
+            atlas.classify_exact(Rat::from_int(5), Rat::from_int(0)),
+            Some(0)
+        );
+        assert_eq!(
+            atlas.classify_exact(Rat::from_int(0), Rat::from_int(5)),
+            Some(0)
+        );
+        assert_eq!(
+            atlas.classify_exact(Rat::from_int(10), Rat::from_int(5)),
+            Some(0)
+        );
+
+        // Malformed edge_strict length mismatch, non-bool element, and non-array must fail closed.
+        for bad_es in ["[false, true]", "[false, 1, false, false]", "true"] {
+            let bad_json = cw_json.replace("[false, true, false, false]", bad_es);
+            assert!(
+                Atlas2D::from_json_str(&bad_json).is_err(),
+                "expected error for malformed edge_strict={}",
+                bad_es
+            );
+        }
     }
 }

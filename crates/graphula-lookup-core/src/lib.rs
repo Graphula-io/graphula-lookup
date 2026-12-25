@@ -16,8 +16,9 @@ pub mod rules;
 pub mod tiers;
 
 pub use atlas::{
-    parse_polygon_json, Atlas2D, BoxCliffHit, BoxQueryReport, CliffEdge, ConvexQueryReport,
-    HalfSpace, PartialAxis, RegimePolygon, SliceInterval, GRAPHULA_SCHEMA_V1,
+    parse_polygon_json, Atlas2D, AtlasBuildOptions, BoxCliffHit, BoxQueryReport, CliffEdge,
+    ConvexQueryReport, HalfSpace, PartialAxis, RegimePolygon, SliceInterval, StrictPolygon2D,
+    GRAPHULA_SCHEMA_V1,
 };
 pub use batch::{
     compare_feature_rows_2d, compare_feature_rows_3d, eval_feature_rows_2d, eval_feature_rows_3d,

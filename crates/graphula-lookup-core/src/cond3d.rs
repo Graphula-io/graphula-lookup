@@ -1669,13 +1669,14 @@ impl Cond3DSpec {
             .map(|(v, pts, _)| (v.clone(), pts.clone()))
             .collect();
         let adjacencies = extract_verdict_adjacencies(&adj_input)?;
-        Atlas2D::from_polygons_with_strict_untiled(
+        Atlas2D::from_polygons_with_options(
             format!("{}|{}={}", self.graph_id, f_name, rat_to_string(fixed_val)),
             u_name.clone(),
             v_name.clone(),
             self.output.clone(),
             strict_regimes,
             adjacencies,
+            crate::atlas::AtlasBuildOptions { build_tiles: false },
         )
     }
 
@@ -3665,9 +3666,21 @@ impl Cond3DIndex {
         let win = CliffBandWindow::new(&slice, Rat::ZERO);
         let ev = evaluate_point_cliff(&slice, x, y, x.to_f64(), y.to_f64(), &win);
         let slice_regime_id = ev.regime_idx;
-        let strict_seam_verdict = slice_regime_id
-            .map(|ri| slice.regimes[ri].verdict.as_str())
-            .filter(|&sv| sv != verdict.as_str());
+        let strict_seam_verdict = match slice_regime_id {
+            Some(ri) => {
+                Some(slice.regimes[ri].verdict.as_str()).filter(|&sv| sv != verdict.as_str())
+            }
+            None => slice
+                .regimes
+                .iter()
+                .find(|r| {
+                    r.verdict != verdict.as_str()
+                        && r.half_spaces
+                            .iter()
+                            .all(|hs| hs.eval_sign(x, y) != Ordering::Greater)
+                })
+                .map(|r| r.verdict.as_str()),
+        };
         let (slice_cliff_dist, slice_nearest_verdict) = if let Some(sv) = strict_seam_verdict {
             (Some(0.0), Some(sv.to_string()))
         } else if ev.cliff_dist.is_finite() {
@@ -5915,5 +5928,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cond3d_strict_slice_preserves_edge_strict_and_seam_cliff_distance_zero() {
+        let raw = r#"{
+            "schema": "graphula-lookup.cond3d/v1",
+            "graph_id": "strict-seam-3d",
+            "output": "verdict",
+            "axis_x": {"name": "x", "min": "0", "max": "100"},
+            "axis_y": {"name": "y", "min": "0", "max": "100"},
+            "axis_z": {"name": "z", "min": "0", "max": "100"},
+            "default": "seam",
+            "rules": [
+                {"id": "lo", "verdict": "low", "when": "x < 50"},
+                {"id": "hi", "verdict": "high", "when": "x > 50"}
+            ]
+        }"#;
+        let spec = Cond3DSpec::from_json_str(raw).unwrap();
+        let slice = spec.slice_at_z(Rat::from_int(50)).unwrap();
+        assert!(
+            slice
+                .to_graphula_json()
+                .to_json_string()
+                .contains("\"edge_strict\""),
+            "expected edge_strict on strict 3D slice"
+        );
+        assert_eq!(
+            slice.classify_exact(Rat::from_int(50), Rat::from_int(50)),
+            None
+        );
+
+        let idx = Cond3DIndex::build(spec, &[]).unwrap();
+        let loc = idx
+            .locate3d(Rat::from_int(50), Rat::from_int(50), Rat::from_int(50), 1)
+            .unwrap();
+        assert_eq!(loc.verdict.as_deref(), Some("seam"));
+        assert_eq!(
+            loc.slice_cliff_dist,
+            Some(0.0),
+            "point on 1D strict seam must report slice_cliff_dist=0.0, got {:?}",
+            loc
+        );
+        assert!(
+            matches!(
+                loc.slice_nearest_verdict.as_deref(),
+                Some("low") | Some("high")
+            ),
+            "expected adjacent seam verdict, got {:?}",
+            loc.slice_nearest_verdict
+        );
     }
 }
