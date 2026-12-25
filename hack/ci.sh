@@ -73,6 +73,7 @@ for rel in (
     "scripts/bench_m7.py",
     "scripts/bench_realworld.py",
     "scripts/bench_m10.py",
+    "scripts/bench_molecule.py",
     "scripts/build_showcase.py",
     "scripts/demo_llm_escalation.py",
 ):
