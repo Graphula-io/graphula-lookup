@@ -53,10 +53,11 @@ pub use index::{
 pub use json::{parse_json, JsonValue, MAX_JSON_DEPTH};
 pub use molecule::{
     floor_div_rat, molecule_summary_json, parse_molecule_queries_jsonl, parse_molecule_query_line,
-    AtomOutputFormula, AtomScalarOutcome, AtomWall, AtomWallOp, CellExtractor, InMemoryTileKv,
-    LocalCellAtom, MoleculeBond, MoleculeCache, MoleculeCacheStats, MoleculeContextKey,
-    MoleculeEvalReport, MoleculeHitTier, MoleculeKvStore, MoleculeQuery, MoleculeQueryResult,
-    SubprocessCellExtractor, TileBucket, TileKey, DEFAULT_MOLECULE_CAPACITY, MOLECULE_SCHEMA_V1,
+    sha256_hex, AtomOutputFormula, AtomScalarOutcome, AtomWall, AtomWallOp, CellExtractor,
+    InMemoryTileKv, LocalCellAtom, MoleculeBond, MoleculeCache, MoleculeCacheStats,
+    MoleculeContextKey, MoleculeEvalContext, MoleculeEvalReport, MoleculeHitTier, MoleculeKvStore,
+    MoleculeQuery, MoleculeQueryResult, SubprocessCellExtractor, TileBucket, TileKey,
+    DEFAULT_MOLECULE_CAPACITY, MOLECULE_SCHEMA_V1,
 };
 pub use multi::{
     parse_multi_records_jsonl, CombineMode, MultiAtlasIndex, MultiLocateReport, MultiNeighborMatch,

@@ -31,14 +31,15 @@ Each non-empty line is a JSON object parsed line-by-line in `O(1)` memory (`pars
 
 ## 3. 3-Tier Lookup Semantics & `O(1)` Tile KV (`MoleculeKvStore`)
 
-`MoleculeCache` holds at most `capacity` (default `256`, `--capacity <K>`) `LocalCellAtom` entries in an `O(1)` arena doubly-linked-list LRU, keyed by `cell_id`, plus an optional pluggable spatial key-value index (`MoleculeKvStore`) activated by `--tile-width <q>` (`q > 0`):
+`MoleculeCache` holds at most `capacity` (default `256`, `--capacity <K>`) `LocalCellAtom` entries in an `O(1)` arena doubly-linked-list LRU, keyed by `(MoleculeContextKey, cell_id)`, plus an optional pluggable fallible spatial key-value index (`MoleculeKvStore`: `get`/`put`/`remove`/`clear` return `Result<_, LookupError>`) activated by `--tile-width <q>` (`q > 0`):
 
 1. **Tier 0 — Interval-Certified Pure Tile KV (`hit_tier: "pure_tile_kv"`):**
-   - For active axes `a_1, ..., a_d`, each query maps to integer tile coordinates `q_j = floor(x_j / Δ)` using exact rational floor division (`floor_div_rat`), hashed together with the canonical sorted active axes, effective fixed params, circumstances, output filter, `include_param_bounds`, `strict_missing`, and `Δ` into a `TileKey`.
+   - For active axes `a_1, ..., a_d`, each query maps to integer tile coordinates `q_j = floor(x_j / Δ)` using exact rational floor division (`floor_div_rat`), hashed together with `graph_id`, `graph_sha256`, canonical sorted active axes, effective fixed params, canonically sorted set/scalar circumstances, output filter, `include_param_bounds`, `strict_missing`, and `Δ` into a `TileKey`.
    - When an atom is inserted or stamped onto a tile, `AtomWall::contains_entire_tile` certifies via exact interval arithmetic in `O(m * d)` (zero `2^d` corner enumeration) whether every point in the closed hyper-tile `∏_j [q_j * Δ, (q_j + 1) * Δ]` satisfies every wall of the atom (`==` equality walls never certify a full width `> 0` tile).
    - If certified, the tile is stored as `TileBucket::Pure { cell_id }`. Future queries hashing into that tile resolve in **`O(d)` key construction + `O(1)` KV lookup** — independent of cache capacity `K`, with zero half-space wall checks and zero `O(K)` cache scans.
    - If a tile straddles a wall, it is stored as `TileBucket::Straddling { candidates }`, restricting subsequent wall checks strictly to the cell IDs touching that tile.
-   - On KV miss when `--tile-width` is active, a single `O(1)` MRU continuity check tests the most-recently-used atom (handling smooth drift across tile seams inside one large cell) and stamps the newly visited tile on hit.
+   - Tile entries are bounded (`max_tile_entries = max(capacity * 32, 4096)`) with **bounded FIFO single-entry eviction** (evicting only the oldest tile key via `remove` instead of clearing the table).
+   - On a KV tile miss when `--tile-width` is active, cached atoms are checked (starting at MRU) so off-center tiles inside an already-cached atom resolve in-process without spawning a cold `graphula` subprocess, and the newly visited tile is stamped into `MoleculeKvStore` for future `O(1)` hits.
 2. **Tier 1 — Inscribed Solid Core (`hit_tier: "solid_core"`):**
    - Checks `||x - center||_inf <= linf_radius` (or `< linf_radius` when `solid_core.closed == false`) in `O(d)` exact arithmetic with zero dot products.
 3. **Tier 2 — Exact Polytope Shell (`hit_tier: "polytope_shell"`):**
@@ -114,22 +115,25 @@ Emitted once per input query line in `--jsonl` mode and inside `items[]` in `--j
 
 ### 4.3 Warm Cache Snapshots (`--cache-in` / `--cache-out`)
 
-`--cache-out <path>` serializes live atoms (in MRU order, retaining raw `graphula/v1` `local_cell` JSON only when `--cache-out` is set) and discovered 1-hop `bonds`:
+`--cache-out <path>` serializes graph identity (`graph_id`, `graph_sha256`), live atoms (in MRU order, retaining raw `graphula/v1` `local_cell` JSON only when `--cache-out` is set), and discovered 1-hop `bonds`:
 
 ```json
 {
   "schema": "graphula-lookup.molecule/v1",
   "kind": "molecule_cache",
+  "graph_id": "policy-50d",
+  "graph_sha256": "<64-char-hex-sha256>",
   "stats": { ... },
   "atoms": [ { "schema": "graphula/v1", "kind": "local_cell", ... } ],
   "bonds": [ { "from_cell_id": "...", "wall_id": 0, "wall_formula": "...", "to_cell_id": "..." } ]
 }
 ```
 
-`--cache-in <path>` validates `schema == "graphula-lookup.molecule/v1"`, replays `atoms` in reverse order to preserve exact MRU recency, resets `evictions = 0`, restores `bonds`, and pre-stamps each matching atom's `core_center` tile into the tile KV when `--tile-width` is active (additional off-center tiles are stamped lazily on demand).
+`--cache-in <path>` validates fail-closed that `schema == "graphula-lookup.molecule/v1"`, `kind == "molecule_cache"`, and that `graph_id` and `graph_sha256` (when present) match the target `--graph` file. It replays `atoms` in reverse order to preserve exact MRU recency, resets `evictions = 0`, restores `bonds`, and pre-stamps each matching atom's `core_center` tile into the tile KV when `--tile-width` is active (off-center tiles resolve from cached atoms without spawning a subprocess and are stamped lazily on first visit).
 
 ## 5. Scope & Honest Failure Modes
 
-- **Cold-miss subprocess overhead:** Each cache miss spawns `graphula local-cell --compact --json`. When traffic exhibits spatial or regime locality (count-valued metrics, clustered operational telemetry, repeating policy regimes), cache hit rates approach `99%+` and throughput scales in `O(1)` with `K`. On uniformly random high-D noise across thousands of disjoint orthants (`2^d` cells), nearly every query misses and `graphula batch --jsonl --jobs N` is strictly faster.
+- **Cold-miss subprocess overhead:** Each cache miss spawns `graphula local-cell --compact --json`. When traffic exhibits spatial or regime locality (count-valued metrics, clustered operational telemetry, repeating policy regimes), cache hit rates approach `99%+` and KV hits run in `O(1)` with `K`. On uniformly random high-D noise across thousands of disjoint orthants (`2^d` cells), nearly every query misses and `graphula batch --jsonl --jobs N` is strictly faster.
+- **Numeric active axes only:** `molecule-eval` indexes numeric active axes (`active_axes`). Atoms carrying non-empty `active_set_axes` / `set_axes` are rejected fail-closed so set-valued wall constraints are never silently ignored; keep set-valued circumstances pinned per query via `circumstances` or `--circumstance-json` (which are canonically sorted so `["b","a"]` and `["a","b"]` share cache keys).
 - **Interval-certified tile width trade-off:** Choosing `--tile-width` wider than the smallest regime margin causes tiles to straddle walls (`TileBucket::Straddling`), falling back to cell wall checks rather than `pure_tile_kv` hits. Exactness is never compromised (zero false `pure_tile_kv` hits).
-- **Context isolation:** Atoms are isolated by `active_axes`, `fixed_params`, `circumstances`, `outputs`, `include_param_bounds`, and `strict_missing`. Queries with different fixed parameters or circumstances never falsely reuse another context's atom or tile key.
+- **Context & graph isolation:** Atoms and tile keys are isolated by `graph_id`, `graph_sha256`, `active_axes`, `fixed_params`, canonicalized `circumstances`, `outputs`, `include_param_bounds`, `strict_missing`, and declared graph defaults (preventing omitted-default vs explicit-`null` or `--strict-missing` cross-contamination). Queries with different graphs, fixed parameters, or circumstances never falsely reuse another context's atom or tile key.

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -13,10 +13,11 @@ use graphula_lookup_core::{
     parse_cal_pairs_jsonl, parse_feature_rows_jsonl, parse_json, parse_molecule_query_line,
     parse_multi_records_jsonl, parse_polygon_json, parse_records_3d_jsonl,
     parse_records_jsonl_for_atlas, parse_tier_rows_jsonl, rat_to_string, run_benchmark,
-    run_cond3d_benchmark, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec, ExplorerOptions,
-    ExtractSchema, InMemoryTileKv, JsonValue, MoleculeCache, MoleculeEvalReport, MultiAtlasIndex,
-    PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec, SubprocessCellExtractor, TierCodebook,
-    DEFAULT_MOLECULE_CAPACITY, GRAPHULA_SCHEMA_V1, LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
+    run_cond3d_benchmark, sha256_hex, Atlas2D, CalShape, CombineMode, Cond3DIndex, Cond3DSpec,
+    ExplorerOptions, ExtractSchema, InMemoryTileKv, JsonValue, MoleculeCache, MoleculeEvalContext,
+    MoleculeEvalReport, MultiAtlasIndex, PartialAxis, Rat, RegimeIndex, RuleSpec2D, SliceSpec,
+    SubprocessCellExtractor, TierCodebook, DEFAULT_MOLECULE_CAPACITY, GRAPHULA_SCHEMA_V1,
+    LOOKUP_SCHEMA_V1, MULTI_SCHEMA_V1, VERSION,
 };
 
 fn usage() {
@@ -2621,9 +2622,101 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
 
     let gpath = graph_path.ok_or("molecule-eval requires --graph <graph.json>")?;
     let ipath = input_path.ok_or("molecule-eval requires --input <queries.jsonl|->")?;
+
+    // Read & inspect the graph upfront so graph_id, graph_sha256, default-bearing fields,
+    // and omitted --axes / --output selections are canonical before restoring `--cache-in`.
+    let graph_bytes =
+        fs::read(&gpath).map_err(|e| format!("failed to read graph '{}': {}", gpath, e))?;
+    let graph_sha256 = sha256_hex(&graph_bytes);
+    let graph_str = String::from_utf8(graph_bytes)
+        .map_err(|_| format!("graph '{}' is not valid UTF-8", gpath))?;
+    let graph_json =
+        parse_json(&graph_str).map_err(|e| format!("failed to parse graph '{}': {}", gpath, e))?;
+    let graph_obj = graph_json
+        .as_obj()
+        .map_err(|e| format!("graph '{}' must be a JSON object: {}", gpath, e))?;
+    let graph_id = graph_obj
+        .get("id")
+        .and_then(|v| v.as_str().ok())
+        .ok_or_else(|| format!("graph '{}' missing string 'id'", gpath))?
+        .to_string();
+
+    let mut declared_numeric_params: Vec<String> = Vec::new();
+    let mut graph_defaulted_params: BTreeSet<String> = BTreeSet::new();
+    if let Some(params_val) = graph_obj.get("params") {
+        let arr = params_val
+            .as_arr()
+            .map_err(|e| format!("graph '{}' 'params': {}", gpath, e))?;
+        for pv in arr {
+            let po = pv
+                .as_obj()
+                .map_err(|e| format!("graph '{}' param entry: {}", gpath, e))?;
+            let name = po
+                .get("name")
+                .and_then(|v| v.as_str().ok())
+                .ok_or_else(|| format!("graph '{}' param missing 'name'", gpath))?;
+            declared_numeric_params.push(name.to_string());
+            if matches!(po.get("default"), Some(v) if *v != JsonValue::Null) {
+                graph_defaulted_params.insert(name.to_string());
+            }
+        }
+    }
+
+    let mut graph_defaulted_circumstances: BTreeSet<String> = BTreeSet::new();
+    if let Some(circs_val) = graph_obj.get("circumstances") {
+        let arr = circs_val
+            .as_arr()
+            .map_err(|e| format!("graph '{}' 'circumstances': {}", gpath, e))?;
+        for cv in arr {
+            let co = cv
+                .as_obj()
+                .map_err(|e| format!("graph '{}' circumstance entry: {}", gpath, e))?;
+            if let Some(name) = co.get("name").and_then(|v| v.as_str().ok()) {
+                if matches!(co.get("default"), Some(v) if *v != JsonValue::Null) {
+                    graph_defaulted_circumstances.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    if outputs.is_empty() {
+        if let Some(nodes_val) = graph_obj.get("nodes") {
+            let arr = nodes_val
+                .as_arr()
+                .map_err(|e| format!("graph '{}' 'nodes': {}", gpath, e))?;
+            if let Some(last) = arr.last() {
+                if let Some(id) = last
+                    .as_obj()
+                    .ok()
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str().ok())
+                {
+                    outputs.push(id.to_string());
+                }
+            }
+        }
+    }
+    outputs.sort();
+    outputs.dedup();
+
+    if active_axes.is_empty() {
+        for name in &declared_numeric_params {
+            if !base_params.contains_key(name) {
+                active_axes.push(name.clone());
+            }
+        }
+    }
     active_axes.sort();
     active_axes.dedup();
     let retain_raw_json = cache_out.is_some();
+
+    let eval_ctx =
+        MoleculeEvalContext::new(&active_axes, &base_params, &base_circumstances, &outputs)
+            .with_graph_id(&graph_id)
+            .with_graph_sha256(&graph_sha256)
+            .with_include_param_bounds(include_param_bounds)
+            .with_strict_missing(strict_missing)
+            .with_graph_defaults(&graph_defaulted_params, &graph_defaulted_circumstances);
 
     let mut cache = match cache_in {
         Some(ref cp) => {
@@ -2638,19 +2731,20 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             restored
-                .prewarm_tile_kv(
-                    &active_axes,
-                    &base_params,
-                    &base_circumstances,
-                    &outputs,
-                    include_param_bounds,
-                    strict_missing,
-                )
+                .validate_graph_identity(&graph_id, Some(&graph_sha256))
+                .map_err(|e| e.to_string())?;
+            restored.set_graph_identity(graph_id.clone(), Some(graph_sha256.clone()));
+            restored
+                .prewarm_tile_kv(&eval_ctx)
                 .map_err(|e| e.to_string())?;
             restored
         }
-        None => MoleculeCache::with_kv(capacity, tile_width, InMemoryTileKv::default())
-            .map_err(|e| e.to_string())?,
+        None => {
+            let mut fresh = MoleculeCache::with_kv(capacity, tile_width, InMemoryTileKv::default())
+                .map_err(|e| e.to_string())?;
+            fresh.set_graph_identity(graph_id.clone(), Some(graph_sha256.clone()));
+            fresh
+        }
     };
 
     let mut extractor = SubprocessCellExtractor {
@@ -2665,17 +2759,6 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
         retain_raw_json,
     };
 
-    let graph_id = fs::read_to_string(&gpath)
-        .ok()
-        .and_then(|s| parse_json(&s).ok())
-        .and_then(|v| {
-            v.as_obj()
-                .ok()
-                .and_then(|m| m.get("id")?.as_str().ok())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| gpath.clone());
-
     // Stream input line-by-line so arbitrarily large query logs run in O(K) memory!
     let reader: Box<dyn BufRead> = if ipath == "-" {
         Box::new(io::BufReader::new(io::stdin()))
@@ -2685,8 +2768,7 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
         Box::new(io::BufReader::new(f))
     };
 
-    let active_set: std::collections::BTreeSet<&str> =
-        active_axes.iter().map(String::as_str).collect();
+    let active_set: BTreeSet<&str> = active_axes.iter().map(String::as_str).collect();
     let streaming_mode = as_jsonl || stats_only;
     let mut items = Vec::new();
 
@@ -2701,16 +2783,7 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
             continue;
         };
         let res = cache
-            .resolve(
-                &q,
-                &active_axes,
-                &base_params,
-                &base_circumstances,
-                &outputs,
-                include_param_bounds,
-                strict_missing,
-                &mut extractor,
-            )
+            .resolve(&q, &eval_ctx, &mut extractor)
             .map_err(|e| e.to_string())?;
         if as_jsonl {
             writeln!(out_writer, "{}", res.to_json().to_json_string())

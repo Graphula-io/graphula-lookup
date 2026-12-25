@@ -11,9 +11,16 @@ fn lookup_bin() -> &'static str {
 fn sibling_graphula_bin_and_fixture() -> Option<(PathBuf, PathBuf)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let graphula_root = root.join("../graphula");
-    let bin = std::env::var_os("GRAPHULA_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| graphula_root.join("target/debug/graphula"));
+    let bin = if let Some(env_bin) = std::env::var_os("GRAPHULA_BIN") {
+        PathBuf::from(env_bin)
+    } else {
+        let rel = graphula_root.join("target/release/graphula");
+        if rel.is_file() {
+            rel
+        } else {
+            graphula_root.join("target/debug/graphula")
+        }
+    };
     let fixture = graphula_root.join("fixtures/multi-signal-scoring.json");
     if bin.is_file() && fixture.is_file() {
         Some((bin, fixture))
@@ -32,21 +39,28 @@ fn json_field<'a>(v: &'a JsonValue, key: &str) -> &'a JsonValue {
 }
 
 #[test]
-fn molecule_eval_rejects_raw_float_queries_fail_closed() {
+fn molecule_eval_rejects_raw_float_queries_and_invalid_flags_fail_closed() {
     let tmp = std::env::temp_dir().join(format!(
         "graphula-lookup-molecule-float-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+    let graph_path = tmp.join("tiny-graph.json");
+    fs::write(
+        &graph_path,
+        r#"{"schema":"graphula/v1","id":"tiny-g","params":[{"name":"x","unit":"u","min":"0","max":"100"}],"circumstances":[],"nodes":[{"id":"out","expr":{"op":"sym","value":"ok"}}]}"#,
+    )
+    .unwrap();
     let queries_path = tmp.join("bad.jsonl");
     fs::write(&queries_path, "{\"id\":\"q1\",\"point\":{\"x\":1.5}}\n").unwrap();
 
+    // Raw float query fails closed.
     let out = Command::new(lookup_bin())
         .args([
             "molecule-eval",
             "--graph",
-            "unused.json",
+            graph_path.to_str().unwrap(),
             "--axes",
             "x",
             "--input",
@@ -62,6 +76,107 @@ fn molecule_eval_rejects_raw_float_queries_fail_closed() {
         "expected raw float rejection, got: {}",
         stderr
     );
+
+    // Non-positive --tile-width 0 fails closed.
+    let tw_err = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            graph_path.to_str().unwrap(),
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--tile-width",
+            "0",
+        ])
+        .output()
+        .expect("run tile-width 0");
+    assert!(!tw_err.status.success());
+    assert!(String::from_utf8_lossy(&tw_err.stderr).contains("strictly positive"));
+
+    // Zero --capacity 0 fails closed.
+    let cap_err = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            graph_path.to_str().unwrap(),
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--capacity",
+            "0",
+        ])
+        .output()
+        .expect("run capacity 0");
+    assert!(!cap_err.status.success());
+    assert!(String::from_utf8_lossy(&cap_err.stderr).contains("capacity"));
+
+    // Conflicting output modes --json + --jsonl fail closed.
+    let mode_err = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            graph_path.to_str().unwrap(),
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--json",
+            "--jsonl",
+        ])
+        .output()
+        .expect("run conflicting modes");
+    assert!(!mode_err.status.success());
+    assert!(String::from_utf8_lossy(&mode_err.stderr).contains("at most one"));
+
+    // Wrong snapshot kind passed to --cache-in fails closed.
+    let bad_snap = tmp.join("wrong_kind.json");
+    fs::write(
+        &bad_snap,
+        format!(
+            r#"{{"schema":"{}","kind":"molecule_eval","atoms":[],"bonds":[]}}"#,
+            MOLECULE_SCHEMA_V1
+        ),
+    )
+    .unwrap();
+    let snap_err = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            graph_path.to_str().unwrap(),
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--cache-in",
+            bad_snap.to_str().unwrap(),
+            "--stats-only",
+        ])
+        .output()
+        .expect("run wrong snapshot kind");
+    assert!(!snap_err.status.success());
+    assert!(String::from_utf8_lossy(&snap_err.stderr).contains("molecule_cache"));
+
+    // Cross-graph --cache-in snapshot fails closed.
+    let other_snap = tmp.join("other_graph_cache.json");
+    fs::write(
+        &other_snap,
+        format!(
+            r#"{{"schema":"{}","kind":"molecule_cache","graph_id":"different-graph","atoms":[],"bonds":[]}}"#,
+            MOLECULE_SCHEMA_V1
+        ),
+    )
+    .unwrap();
+    let cross_err = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            graph_path.to_str().unwrap(),
+            "--input",
+            queries_path.to_str().unwrap(),
+            "--cache-in",
+            other_snap.to_str().unwrap(),
+            "--stats-only",
+        ])
+        .output()
+        .expect("run cross-graph cache-in");
+    assert!(!cross_err.status.success());
+    assert!(String::from_utf8_lossy(&cross_err.stderr).contains("does not match"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -391,6 +506,57 @@ fn molecule_eval_end_to_end_4d_process_boundary_and_warm_cache_parity() {
         pure_hits >= 1,
         "expected >=1 pure_tile_kv hit, got {}",
         pure_hits
+    );
+
+    // `--stats-only` with warm cache emits exactly 1 summary line with zero subprocess calls,
+    // including an off-center tile inside cached atoms.
+    let stats_out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            fixture.to_str().unwrap(),
+            "--axes",
+            "weight_a,weight_b,weight_c,alert_threshold",
+            "--param",
+            "signal_a=80",
+            "--param",
+            "signal_b=40",
+            "--param",
+            "signal_c=20",
+            "--param",
+            "signal_d=10",
+            "--output",
+            "weighted_score",
+            "--output",
+            "verdict",
+            "--input",
+            stream_queries.to_str().unwrap(),
+            "--cache-in",
+            cache_path.to_str().unwrap(),
+            "--tile-width",
+            "2",
+            "--graphula-bin",
+            "nonexistent-graphula-binary-must-not-be-invoked",
+            "--stats-only",
+        ])
+        .output()
+        .expect("run stats-only warm molecule-eval");
+    assert!(
+        stats_out.status.success(),
+        "stats-only warm cache with off-center tiles must not spawn subprocess; stderr: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats_text = String::from_utf8(stats_out.stdout).unwrap();
+    let stats_lines: Vec<&str> = stats_text.lines().collect();
+    assert_eq!(stats_lines.len(), 1, "stats-only must emit exactly 1 line");
+    let stats_summary = parse_json(stats_lines[0]).expect("valid stats-only summary JSON");
+    assert_eq!(
+        json_field(&stats_summary, "kind"),
+        &JsonValue::Str("molecule_eval_summary".to_string())
+    );
+    assert_eq!(
+        json_field(json_field(&stats_summary, "stats"), "cache_misses"),
+        &JsonValue::Int(0)
     );
 
     let _ = fs::remove_dir_all(&tmp);
