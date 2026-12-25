@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Reproducible benchmark for `graphula-lookup molecule-eval` (`graphula-lookup.molecule/v1`).
 
-Measures:
-  1. Warm O(1) `pure_tile_kv` (`--tile-width 10`) vs. legacy O(K) LRU scan across cache
-     capacities K = 16, 64, 256, 512 (proving flat throughput independent of K).
-  2. Streaming 100,000 x 50D clustered workload (`--stats-only` and `--jsonl`) with peak
-     RSS measurement via `/usr/bin/time`.
-  3. Honest contrast against uniformly random 10D noise spanning disjoint orthants.
+Measures (median over `--reps`, default 3):
+  1. Warm O(1) `pure_tile_kv` (`--tile-width 10`) vs. O(K) LRU scan across cache capacities
+     K = 16, 64, 256, 512 on BOTH:
+       - `round_robin` (`idx % K`, worst-case scan order)
+       - `zipf` (skewed realistic locality, `s = 1.15`, MRU-friendly)
+     reporting both end-to-end wall time and snapshot-load-subtracted steady-state throughput.
+  2. Streaming 100,000 x 50D clustered workload (`--stats-only` and `--jsonl` redirected to
+     `DEVNULL` to avoid Python pipe overhead) with peak RSS of `graphula-lookup` via
+     `/usr/bin/time`.
+  3. Bounded LRU eviction stress (`300` active clusters with `--capacity 256`, Zipf `s = 1.15`).
+  4. Honest contrast against uniformly random 10D noise spanning disjoint orthants.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 from pathlib import Path
@@ -19,8 +25,8 @@ import platform
 import random
 import re
 import shutil
+import statistics
 import subprocess
-import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -73,7 +79,6 @@ def _build_orthant_graph(dim: int, graph_id: str) -> Dict[str, Any]:
             }
         )
 
-    # Balanced binary summation tree to keep expression depth O(log D).
     refs: List[Dict[str, Any]] = [{"op": "ref", "node": f"b{i}"} for i in range(dim)]
     while len(refs) > 1:
         nxt: List[Dict[str, Any]] = []
@@ -154,11 +159,31 @@ def _orthant_point(mask: int, dim: int, rng: Optional[random.Random] = None) -> 
     return pt
 
 
+def _build_zipf_cdf(k: int, s: float = 1.15) -> List[float]:
+    weights = [1.0 / ((i + 1) ** s) for i in range(k)]
+    total = sum(weights)
+    cdf: List[float] = []
+    acc = 0.0
+    for w in weights:
+        acc += w / total
+        cdf.append(acc)
+    cdf[-1] = 1.0
+    return cdf
+
+
+def _sample_zipf(cdf: List[float], rng: random.Random) -> int:
+    return bisect.bisect_left(cdf, rng.random())
+
+
 def _run_timed(
     cmd: List[str],
-    discard_stdout_lines: bool = False,
+    devnull_stdout: bool = False,
 ) -> Tuple[float, Optional[float], str]:
-    """Run command, returning (wall_s, max_rss_mb, last_stdout_line)."""
+    """Run command, returning (wall_s, max_rss_mb, last_stdout_line).
+
+    Note: `/usr/bin/time` measures `graphula-lookup`'s own process RSS (excluding any
+    short-lived child `graphula local-cell` subprocesses spawned on cache misses).
+    """
     sys_name = platform.system()
     time_bin = Path("/usr/bin/time")
     wrapped = cmd
@@ -172,22 +197,18 @@ def _run_timed(
             mode = "linux"
 
     t0 = time.perf_counter()
-    if discard_stdout_lines:
-        proc = subprocess.Popen(
+    if devnull_stdout:
+        res = subprocess.run(
             wrapped,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            check=False,
         )
-        last_line = ""
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            s = line.strip()
-            if s:
-                last_line = s
-        stderr = proc.stderr.read() if proc.stderr is not None else ""
-        rc = proc.wait()
         wall_s = time.perf_counter() - t0
+        rc = res.returncode
+        stderr = res.stderr
+        last_line = ""
     else:
         res = subprocess.run(wrapped, capture_output=True, text=True, check=False)
         wall_s = time.perf_counter() - t0
@@ -211,6 +232,26 @@ def _run_timed(
     return wall_s, rss_mb, last_line
 
 
+def _run_median(
+    cmd: List[str],
+    reps: int,
+    devnull_stdout: bool = False,
+) -> Tuple[float, Optional[float], str]:
+    walls: List[float] = []
+    rss_vals: List[float] = []
+    last_line = ""
+    for _ in range(reps):
+        w, r, line = _run_timed(cmd, devnull_stdout=devnull_stdout)
+        walls.append(w)
+        if r is not None:
+            rss_vals.append(r)
+        if line:
+            last_line = line
+    med_wall = statistics.median(walls)
+    med_rss = statistics.median(rss_vals) if rss_vals else None
+    return med_wall, med_rss, last_line
+
+
 def _bench_k_scaling(
     lookup_bin: Path,
     graphula_bin: Path,
@@ -218,6 +259,7 @@ def _bench_k_scaling(
     dim: int,
     ks: List[int],
     n_queries: int,
+    reps: int,
     seed: int,
 ) -> List[Dict[str, Any]]:
     graph_path = tmp / f"orthant_{dim}d.json"
@@ -225,6 +267,8 @@ def _bench_k_scaling(
         json.dumps(_build_orthant_graph(dim, f"bench-orthant-{dim}d")),
         encoding="utf-8",
     )
+    empty_path = tmp / "empty.jsonl"
+    empty_path.write_text("", encoding="utf-8")
     axes_arg = ",".join(f"x{i}" for i in range(dim))
     rows: List[Dict[str, Any]] = []
 
@@ -233,7 +277,8 @@ def _bench_k_scaling(
             raise SystemExit(f"K={k} exceeds 2^{dim}={1 << dim} orthants")
         seed_path = tmp / f"seed_k{k}.jsonl"
         cache_path = tmp / f"cache_k{k}.json"
-        queries_path = tmp / f"queries_k{k}.jsonl"
+        rr_path = tmp / f"queries_rr_k{k}.jsonl"
+        zipf_path = tmp / f"queries_zipf_k{k}.jsonl"
 
         with seed_path.open("w", encoding="utf-8") as fh:
             for m in range(k):
@@ -268,20 +313,8 @@ def _bench_k_scaling(
             ]
         )
 
-        rng = random.Random(seed + k)
-        with queries_path.open("w", encoding="utf-8") as fh:
-            for idx in range(n_queries):
-                mask = idx % k
-                fh.write(
-                    json.dumps(
-                        {"id": f"q-{idx}", "point": _orthant_point(mask, dim, rng)},
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                )
-
-        # 1) Warm O(1) Pure Tile KV (`--tile-width 10`) — must incur 0 misses!
-        kv_wall, kv_rss, kv_line = _run_timed(
+        # Measure 0-query snapshot load + prewarm overhead separately for KV and scan.
+        kv_startup, _, _ = _run_median(
             [
                 str(lookup_bin),
                 "molecule-eval",
@@ -292,7 +325,7 @@ def _bench_k_scaling(
                 "--output",
                 "verdict",
                 "--input",
-                str(queries_path),
+                str(empty_path),
                 "--capacity",
                 str(k),
                 "--tile-width",
@@ -302,14 +335,10 @@ def _bench_k_scaling(
                 "--graphula-bin",
                 "nonexistent-must-not-spawn",
                 "--stats-only",
-            ]
+            ],
+            reps,
         )
-        kv_stats = json.loads(kv_line)["stats"]
-        assert kv_stats["cache_misses"] == 0, kv_stats
-        assert kv_stats["pure_tile_kv_hits"] == n_queries, kv_stats
-
-        # 2) Legacy O(K) LRU scan (no `--tile-width`) — also 0 misses, full K scan!
-        scan_wall, scan_rss, scan_line = _run_timed(
+        scan_startup, _, _ = _run_median(
             [
                 str(lookup_bin),
                 "molecule-eval",
@@ -320,7 +349,7 @@ def _bench_k_scaling(
                 "--output",
                 "verdict",
                 "--input",
-                str(queries_path),
+                str(empty_path),
                 "--capacity",
                 str(k),
                 "--cache-in",
@@ -328,30 +357,117 @@ def _bench_k_scaling(
                 "--graphula-bin",
                 "nonexistent-must-not-spawn",
                 "--stats-only",
-            ]
+            ],
+            reps,
         )
-        scan_stats = json.loads(scan_line)["stats"]
-        assert scan_stats["cache_misses"] == 0, scan_stats
 
-        kv_qps = n_queries / kv_wall
-        scan_qps = n_queries / scan_wall
-        rows.append(
-            {
-                "K": k,
-                "dim": dim,
-                "n_queries": n_queries,
-                "kv_wall_ms": round(kv_wall * 1000.0, 2),
-                "kv_qps": round(kv_qps, 1),
-                "kv_us_per_q": round((kv_wall * 1e6) / n_queries, 3),
-                "kv_rss_mb": round(kv_rss, 2) if kv_rss is not None else None,
-                "kv_pure_hits": kv_stats["pure_tile_kv_hits"],
-                "scan_wall_ms": round(scan_wall * 1000.0, 2),
-                "scan_qps": round(scan_qps, 1),
-                "scan_us_per_q": round((scan_wall * 1e6) / n_queries, 3),
-                "scan_rss_mb": round(scan_rss, 2) if scan_rss is not None else None,
-                "kv_speedup_vs_scan": round(kv_qps / scan_qps, 2),
-            }
-        )
+        rng_rr = random.Random(seed + k)
+        with rr_path.open("w", encoding="utf-8") as fh:
+            for idx in range(n_queries):
+                mask = idx % k
+                fh.write(
+                    json.dumps(
+                        {"id": f"rr-{idx}", "point": _orthant_point(mask, dim, rng_rr)},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+
+        rng_zipf = random.Random(seed + 1000 + k)
+        cdf = _build_zipf_cdf(k, s=1.15)
+        with zipf_path.open("w", encoding="utf-8") as fh:
+            for idx in range(n_queries):
+                mask = _sample_zipf(cdf, rng_zipf)
+                fh.write(
+                    json.dumps(
+                        {"id": f"z-{idx}", "point": _orthant_point(mask, dim, rng_zipf)},
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+
+        for pattern, qpath in (("round_robin", rr_path), ("zipf_1.15", zipf_path)):
+            kv_wall, kv_rss, kv_line = _run_median(
+                [
+                    str(lookup_bin),
+                    "molecule-eval",
+                    "--graph",
+                    str(graph_path),
+                    "--axes",
+                    axes_arg,
+                    "--output",
+                    "verdict",
+                    "--input",
+                    str(qpath),
+                    "--capacity",
+                    str(k),
+                    "--tile-width",
+                    "10",
+                    "--cache-in",
+                    str(cache_path),
+                    "--graphula-bin",
+                    "nonexistent-must-not-spawn",
+                    "--stats-only",
+                ],
+                reps,
+            )
+            kv_stats = json.loads(kv_line)["stats"]
+            assert kv_stats["cache_misses"] == 0, kv_stats
+            assert kv_stats["pure_tile_kv_hits"] == n_queries, kv_stats
+
+            scan_wall, scan_rss, scan_line = _run_median(
+                [
+                    str(lookup_bin),
+                    "molecule-eval",
+                    "--graph",
+                    str(graph_path),
+                    "--axes",
+                    axes_arg,
+                    "--output",
+                    "verdict",
+                    "--input",
+                    str(qpath),
+                    "--capacity",
+                    str(k),
+                    "--cache-in",
+                    str(cache_path),
+                    "--graphula-bin",
+                    "nonexistent-must-not-spawn",
+                    "--stats-only",
+                ],
+                reps,
+            )
+            scan_stats = json.loads(scan_line)["stats"]
+            assert scan_stats["cache_misses"] == 0, scan_stats
+
+            kv_steady = max(1e-6, kv_wall - kv_startup)
+            scan_steady = max(1e-6, scan_wall - scan_startup)
+            kv_qps_e2e = n_queries / kv_wall
+            scan_qps_e2e = n_queries / scan_wall
+            kv_qps_steady = n_queries / kv_steady
+            scan_qps_steady = n_queries / scan_steady
+            rows.append(
+                {
+                    "pattern": pattern,
+                    "K": k,
+                    "dim": dim,
+                    "n_queries": n_queries,
+                    "kv_startup_ms": round(kv_startup * 1000.0, 2),
+                    "kv_wall_ms": round(kv_wall * 1000.0, 2),
+                    "kv_steady_ms": round(kv_steady * 1000.0, 2),
+                    "kv_qps_e2e": round(kv_qps_e2e, 1),
+                    "kv_qps_steady": round(kv_qps_steady, 1),
+                    "kv_rss_mb": round(kv_rss, 2) if kv_rss is not None else None,
+                    "scan_startup_ms": round(scan_startup * 1000.0, 2),
+                    "scan_wall_ms": round(scan_wall * 1000.0, 2),
+                    "scan_steady_ms": round(scan_steady * 1000.0, 2),
+                    "scan_qps_e2e": round(scan_qps_e2e, 1),
+                    "scan_qps_steady": round(scan_qps_steady, 1),
+                    "scan_rss_mb": round(scan_rss, 2) if scan_rss is not None else None,
+                    "kv_speedup_e2e": round(kv_qps_e2e / scan_qps_e2e, 2),
+                    "kv_speedup_steady": round(kv_qps_steady / scan_qps_steady, 2),
+                }
+            )
     return rows
 
 
@@ -362,6 +478,7 @@ def _bench_streaming_50d(
     dim: int,
     n_queries: int,
     n_clusters: int,
+    reps: int,
     seed: int,
 ) -> Dict[str, Any]:
     graph_path = tmp / f"orthant_{dim}d.json"
@@ -385,54 +502,48 @@ def _bench_streaming_50d(
                 + "\n"
             )
 
-    stats_wall, stats_rss, stats_line = _run_timed(
-        [
-            str(lookup_bin),
-            "molecule-eval",
-            "--graph",
-            str(graph_path),
-            "--axes",
-            axes_arg,
-            "--output",
-            "verdict",
-            "--input",
-            str(stream_path),
-            "--capacity",
-            "256",
-            "--tile-width",
-            "10",
-            "--graphula-bin",
-            str(graphula_bin),
-            "--stats-only",
-        ]
-    )
+    stats_cmd = [
+        str(lookup_bin),
+        "molecule-eval",
+        "--graph",
+        str(graph_path),
+        "--axes",
+        axes_arg,
+        "--output",
+        "verdict",
+        "--input",
+        str(stream_path),
+        "--capacity",
+        "256",
+        "--tile-width",
+        "10",
+        "--graphula-bin",
+        str(graphula_bin),
+        "--stats-only",
+    ]
+    stats_wall, stats_rss, stats_line = _run_median(stats_cmd, reps)
     stats_obj = json.loads(stats_line)["stats"]
 
-    jsonl_wall, jsonl_rss, jsonl_line = _run_timed(
-        [
-            str(lookup_bin),
-            "molecule-eval",
-            "--graph",
-            str(graph_path),
-            "--axes",
-            axes_arg,
-            "--output",
-            "verdict",
-            "--input",
-            str(stream_path),
-            "--capacity",
-            "256",
-            "--tile-width",
-            "10",
-            "--graphula-bin",
-            str(graphula_bin),
-            "--jsonl",
-        ],
-        discard_stdout_lines=True,
-    )
-    jsonl_obj = json.loads(jsonl_line)["stats"]
-    assert stats_obj["pure_tile_kv_hits"] == jsonl_obj["pure_tile_kv_hits"]
-    assert stats_obj["cache_misses"] == jsonl_obj["cache_misses"]
+    jsonl_cmd = [
+        str(lookup_bin),
+        "molecule-eval",
+        "--graph",
+        str(graph_path),
+        "--axes",
+        axes_arg,
+        "--output",
+        "verdict",
+        "--input",
+        str(stream_path),
+        "--capacity",
+        "256",
+        "--tile-width",
+        "10",
+        "--graphula-bin",
+        str(graphula_bin),
+        "--jsonl",
+    ]
+    jsonl_wall, jsonl_rss, _ = _run_median(jsonl_cmd, reps, devnull_stdout=True)
 
     return {
         "dim": dim,
@@ -441,14 +552,88 @@ def _bench_streaming_50d(
         "stats_only_wall_ms": round(stats_wall * 1000.0, 2),
         "stats_only_qps": round(n_queries / stats_wall, 1),
         "stats_only_rss_mb": round(stats_rss, 2) if stats_rss is not None else None,
-        "jsonl_wall_ms": round(jsonl_wall * 1000.0, 2),
-        "jsonl_qps": round(n_queries / jsonl_wall, 1),
-        "jsonl_rss_mb": round(jsonl_rss, 2) if jsonl_rss is not None else None,
+        "jsonl_devnull_wall_ms": round(jsonl_wall * 1000.0, 2),
+        "jsonl_devnull_qps": round(n_queries / jsonl_wall, 1),
+        "jsonl_devnull_rss_mb": round(jsonl_rss, 2) if jsonl_rss is not None else None,
+        "rss_scope": "graphula-lookup process only (excludes spawned graphula local-cell subprocesses)",
         "pure_tile_kv_hits": stats_obj["pure_tile_kv_hits"],
         "solid_core_hits": stats_obj["solid_core_hits"],
         "polytope_shell_hits": stats_obj["polytope_shell_hits"],
         "cache_misses": stats_obj["cache_misses"],
+        "evictions": stats_obj["evictions"],
         "hit_rate": stats_obj["hit_rate"],
+    }
+
+
+def _bench_eviction_pressure(
+    lookup_bin: Path,
+    graphula_bin: Path,
+    tmp: Path,
+    dim: int,
+    n_clusters: int,
+    capacity: int,
+    n_queries: int,
+    reps: int,
+    seed: int,
+) -> Dict[str, Any]:
+    """Benchmark >K active clusters under bounded LRU capacity (triggers real evictions)."""
+    graph_path = tmp / f"orthant_{dim}d.json"
+    if not graph_path.is_file():
+        graph_path.write_text(
+            json.dumps(_build_orthant_graph(dim, f"bench-orthant-{dim}d")),
+            encoding="utf-8",
+        )
+    axes_arg = ",".join(f"x{i}" for i in range(dim))
+    evict_path = tmp / f"evict_{dim}d_{n_clusters}_cap{capacity}.jsonl"
+    rng = random.Random(seed)
+    cdf = _build_zipf_cdf(n_clusters, s=1.15)
+    with evict_path.open("w", encoding="utf-8") as fh:
+        for idx in range(n_queries):
+            mask = _sample_zipf(cdf, rng)
+            fh.write(
+                json.dumps(
+                    {"id": f"e-{idx}", "point": _orthant_point(mask, dim, rng)},
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+
+    wall, rss, line = _run_median(
+        [
+            str(lookup_bin),
+            "molecule-eval",
+            "--graph",
+            str(graph_path),
+            "--axes",
+            axes_arg,
+            "--output",
+            "verdict",
+            "--input",
+            str(evict_path),
+            "--capacity",
+            str(capacity),
+            "--tile-width",
+            "10",
+            "--graphula-bin",
+            str(graphula_bin),
+            "--stats-only",
+        ],
+        reps,
+    )
+    st = json.loads(line)["stats"]
+    return {
+        "dim": dim,
+        "n_clusters": n_clusters,
+        "capacity": capacity,
+        "n_queries": n_queries,
+        "wall_ms": round(wall * 1000.0, 2),
+        "qps": round(n_queries / wall, 1),
+        "rss_mb": round(rss, 2) if rss is not None else None,
+        "pure_tile_kv_hits": st["pure_tile_kv_hits"],
+        "cache_misses": st["cache_misses"],
+        "evictions": st["evictions"],
+        "cached_atoms": st["cached_atoms"],
+        "hit_rate": st["hit_rate"],
     }
 
 
@@ -458,6 +643,7 @@ def _bench_uniform_noise(
     tmp: Path,
     dim: int,
     n_noise: int,
+    reps: int,
     seed: int,
 ) -> Dict[str, Any]:
     graph_path = tmp / f"orthant_{dim}d.json"
@@ -474,7 +660,7 @@ def _bench_uniform_noise(
             pt = {f"x{i}": str(rng.randint(0, 100)) for i in range(dim)}
             fh.write(json.dumps({"id": f"n-{idx}", "point": pt}, separators=(",", ":")) + "\n")
 
-    wall, rss, line = _run_timed(
+    wall, rss, line = _run_median(
         [
             str(lookup_bin),
             "molecule-eval",
@@ -493,7 +679,8 @@ def _bench_uniform_noise(
             "--graphula-bin",
             str(graphula_bin),
             "--stats-only",
-        ]
+        ],
+        reps,
     )
     st = json.loads(line)["stats"]
     return {
@@ -517,11 +704,15 @@ def main() -> int:
     ap.add_argument("--graphula-bin", default=None)
     ap.add_argument("--ks", default="16,64,256,512")
     ap.add_argument("--dim-k", type=int, default=10)
-    ap.add_argument("--n-queries-k", type=int, default=20000)
+    ap.add_argument("--n-queries-k", type=int, default=50000)
     ap.add_argument("--dim-stream", type=int, default=50)
     ap.add_argument("--n-queries-stream", type=int, default=100000)
     ap.add_argument("--n-clusters", type=int, default=16)
+    ap.add_argument("--evict-clusters", type=int, default=300)
+    ap.add_argument("--evict-capacity", type=int, default=256)
+    ap.add_argument("--evict-queries", type=int, default=5000)
     ap.add_argument("--n-noise", type=int, default=200)
+    ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -535,7 +726,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="glookup_mol_bench_") as td:
         tmp = Path(td)
         k_rows = _bench_k_scaling(
-            lookup_bin, graphula_bin, tmp, args.dim_k, ks, args.n_queries_k, args.seed
+            lookup_bin,
+            graphula_bin,
+            tmp,
+            args.dim_k,
+            ks,
+            args.n_queries_k,
+            args.reps,
+            args.seed,
         )
         stream_res = _bench_streaming_50d(
             lookup_bin,
@@ -544,16 +742,37 @@ def main() -> int:
             args.dim_stream,
             args.n_queries_stream,
             args.n_clusters,
+            args.reps,
             args.seed,
         )
+        evict_res = _bench_eviction_pressure(
+            lookup_bin,
+            graphula_bin,
+            tmp,
+            args.dim_k,
+            args.evict_clusters,
+            args.evict_capacity,
+            args.evict_queries,
+            args.reps,
+            args.seed + 50,
+        )
         noise_res = _bench_uniform_noise(
-            lookup_bin, graphula_bin, tmp, args.dim_k, args.n_noise, args.seed + 99
+            lookup_bin,
+            graphula_bin,
+            tmp,
+            args.dim_k,
+            args.n_noise,
+            args.reps,
+            args.seed + 99,
         )
 
     payload = {
         "schema": "graphula-lookup.molecule-bench/v1",
+        "reps": args.reps,
+        "rss_scope": "graphula-lookup process only (excludes spawned graphula local-cell subprocesses)",
         "k_scaling": k_rows,
         "streaming_high_d": stream_res,
+        "eviction_pressure": evict_res,
         "uniform_noise_contrast": noise_res,
     }
 
@@ -561,38 +780,60 @@ def main() -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print("### 1. Warm O(1) Pure Tile KV vs. O(K) LRU Scan (D={}D, N={:,} queries)".format(args.dim_k, args.n_queries_k))
-    print("| Cache K | KV (`--tile-width 10`) q/s | KV us/q | KV RSS (MB) | Legacy Scan q/s | Scan us/q | KV Speedup |")
-    print("|---:|---:|---:|---:|---:|---:|---:|")
+    print(
+        f"### 1. Warm O(1) Pure Tile KV vs. O(K) LRU Scan "
+        f"(D={args.dim_k}D, N={args.n_queries_k:,} queries, median of {args.reps} runs)"
+    )
+    print(
+        "| Pattern | Cache K | KV Load (ms) | KV E2E q/s | KV Steady q/s | "
+        "Scan E2E q/s | Scan Steady q/s | Steady Speedup |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in k_rows:
-        rss_s = f"{r['kv_rss_mb']:.2f}" if r["kv_rss_mb"] is not None else "n/a"
         print(
-            f"| {r['K']} | {r['kv_qps']:,.1f} | {r['kv_us_per_q']:.3f} | {rss_s} | "
-            f"{r['scan_qps']:,.1f} | {r['scan_us_per_q']:.3f} | {r['kv_speedup_vs_scan']:.2f}x |"
+            f"| {r['pattern']} | {r['K']} | {r['kv_startup_ms']:.2f} | "
+            f"{r['kv_qps_e2e']:,.1f} | {r['kv_qps_steady']:,.1f} | "
+            f"{r['scan_qps_e2e']:,.1f} | {r['scan_qps_steady']:,.1f} | "
+            f"{r['kv_speedup_steady']:.2f}x |"
         )
 
     print()
     print(
         f"### 2. Streaming High-D Clustered Workload ({stream_res['n_queries']:,} x {stream_res['dim']}D, "
-        f"{stream_res['n_clusters']} active regimes)"
+        f"{stream_res['n_clusters']} active regimes, median of {args.reps} runs)"
     )
     print(
         f"- `--stats-only --tile-width 10`: {stream_res['stats_only_wall_ms']:.2f} ms "
-        f"({stream_res['stats_only_qps']:,.1f} q/s), peak RSS = {stream_res['stats_only_rss_mb']} MB, "
+        f"({stream_res['stats_only_qps']:,.1f} q/s), peak `graphula-lookup` RSS = {stream_res['stats_only_rss_mb']} MB, "
         f"hits = {stream_res['pure_tile_kv_hits']:,} pure_tile_kv / {stream_res['cache_misses']} misses"
     )
     print(
-        f"- `--jsonl --tile-width 10`:      {stream_res['jsonl_wall_ms']:.2f} ms "
-        f"({stream_res['jsonl_qps']:,.1f} q/s), peak RSS = {stream_res['jsonl_rss_mb']} MB"
+        f"- `--jsonl --tile-width 10` (to DEVNULL): {stream_res['jsonl_devnull_wall_ms']:.2f} ms "
+        f"({stream_res['jsonl_devnull_qps']:,.1f} q/s), peak `graphula-lookup` RSS = {stream_res['jsonl_devnull_rss_mb']} MB"
+    )
+    print(f"- RSS scope: {stream_res['rss_scope']}")
+
+    print()
+    print(
+        f"### 3. Bounded LRU Eviction Stress ({evict_res['n_clusters']} Zipf clusters > capacity {evict_res['capacity']}, "
+        f"D={evict_res['dim']}D, N={evict_res['n_queries']:,})"
+    )
+    print(
+        f"- wall = {evict_res['wall_ms']:.2f} ms ({evict_res['qps']:,.1f} q/s), "
+        f"peak RSS = {evict_res['rss_mb']} MB, hits = {evict_res['pure_tile_kv_hits']:,}, "
+        f"misses = {evict_res['cache_misses']}, evictions = {evict_res['evictions']}, "
+        f"cached_atoms = {evict_res['cached_atoms']}/{evict_res['capacity']} (hit_rate={evict_res['hit_rate']})"
     )
 
     print()
     print(
-        f"### 3. Honest Contrast: Uniform Random {noise_res['dim']}D Noise ({noise_res['n_queries']} queries across 2^{noise_res['dim']} orthants)"
+        f"### 4. Honest Contrast: Uniform Random {noise_res['dim']}D Noise "
+        f"({noise_res['n_queries']} queries across 2^{noise_res['dim']} orthants)"
     )
     print(
         f"- hits = {noise_res['total_hits']}, misses = {noise_res['cache_misses']} (hit_rate={noise_res['hit_rate']}), "
-        f"wall = {noise_res['wall_ms']:.2f} ms ({noise_res['qps']:,.1f} q/s) — use `graphula batch --jsonl --jobs N` when queries lack regime locality."
+        f"wall = {noise_res['wall_ms']:.2f} ms ({noise_res['qps']:,.1f} q/s) — "
+        f"use `graphula batch --jsonl --jobs N` when queries lack regime locality."
     )
     return 0
 
