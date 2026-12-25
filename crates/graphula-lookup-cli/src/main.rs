@@ -2629,14 +2629,25 @@ fn cmd_molecule_eval(args: &[String]) -> Result<(), String> {
         Some(ref cp) => {
             let raw_snap = fs::read_to_string(cp)
                 .map_err(|e| format!("failed to read molecule cache '{}': {}", cp, e))?;
-            MoleculeCache::from_snapshot_str_with_options(
+            let mut restored = MoleculeCache::from_snapshot_str_with_options(
                 &raw_snap,
                 capacity,
                 tile_width,
                 retain_raw_json,
                 InMemoryTileKv::default(),
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            restored
+                .prewarm_tile_kv(
+                    &active_axes,
+                    &base_params,
+                    &base_circumstances,
+                    &outputs,
+                    include_param_bounds,
+                    strict_missing,
+                )
+                .map_err(|e| e.to_string())?;
+            restored
         }
         None => MoleculeCache::with_kv(capacity, tile_width, InMemoryTileKv::default())
             .map_err(|e| e.to_string())?,

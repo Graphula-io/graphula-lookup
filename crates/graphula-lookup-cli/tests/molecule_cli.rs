@@ -258,6 +258,62 @@ fn molecule_eval_end_to_end_4d_process_boundary_and_warm_cache_parity() {
     assert_eq!(json_field(warm_stats, "cache_misses"), &JsonValue::Int(0));
     assert_eq!(json_field(warm_stats, "total_hits"), &JsonValue::Int(7));
 
+    // Warm restart WITH `--tile-width 2`: pre-warms center tiles into KV so pure tiles hit
+    // `pure_tile_kv` directly without spawning `graphula` on cached atoms.
+    let warm_kv_queries = tmp.join("warm_kv_queries.jsonl");
+    fs::write(
+        &warm_kv_queries,
+        "{\"id\":\"q1\",\"point\":{\"alert_threshold\":\"50\",\"weight_a\":\"30\",\"weight_b\":\"25\",\"weight_c\":\"15\"}}\n\
+         {\"id\":\"q1_near\",\"point\":{\"alert_threshold\":\"51\",\"weight_a\":\"31\",\"weight_b\":\"24\",\"weight_c\":\"14\"}}\n",
+    )
+    .unwrap();
+    let warm_kv_out = Command::new(lookup_bin())
+        .args([
+            "molecule-eval",
+            "--graph",
+            fixture.to_str().unwrap(),
+            "--axes",
+            "weight_a,weight_b,weight_c,alert_threshold",
+            "--param",
+            "signal_a=80",
+            "--param",
+            "signal_b=40",
+            "--param",
+            "signal_c=20",
+            "--param",
+            "signal_d=10",
+            "--output",
+            "weighted_score",
+            "--output",
+            "verdict",
+            "--input",
+            warm_kv_queries.to_str().unwrap(),
+            "--cache-in",
+            cache_path.to_str().unwrap(),
+            "--tile-width",
+            "2",
+            "--graphula-bin",
+            "nonexistent-graphula-binary-must-not-be-invoked",
+            "--json",
+        ])
+        .output()
+        .expect("run warm kv molecule-eval");
+    assert!(
+        warm_kv_out.status.success(),
+        "warm kv cache should not invoke subprocess; stderr: {}",
+        String::from_utf8_lossy(&warm_kv_out.stderr)
+    );
+    let warm_kv_parsed = parse_json(&String::from_utf8(warm_kv_out.stdout).unwrap()).unwrap();
+    let warm_kv_stats = json_field(&warm_kv_parsed, "stats");
+    assert_eq!(
+        json_field(warm_kv_stats, "cache_misses"),
+        &JsonValue::Int(0)
+    );
+    assert_eq!(
+        json_field(warm_kv_stats, "pure_tile_kv_hits"),
+        &JsonValue::Int(2)
+    );
+
     // Streaming `--jsonl --tile-width 2`:
     // Include q8=(51,31,24,14) inside q1=(50,30,25,15)'s pure tile [50,52)x[30,32)x[24,26)x[14,16),
     // while q5/q6=(55,25,20,10) sits in a cliff-straddling tile (must NOT falsely certify pure!).

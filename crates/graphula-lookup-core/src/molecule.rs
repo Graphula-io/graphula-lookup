@@ -1834,6 +1834,70 @@ impl<KV: MoleculeKvStore> MoleculeCache<KV> {
         })
     }
 
+    /// Pre-stamps each cached atom's `core_center` tile into `tile_kv` when `tile_width` is active.
+    ///
+    /// Used after restoring a `--cache-in` snapshot so warm restarts with `--tile-width` hit
+    /// `pure_tile_kv` immediately with zero redundant cold misses.
+    pub fn prewarm_tile_kv(
+        &mut self,
+        expected_axes: &[String],
+        base_params: &BTreeMap<String, Option<String>>,
+        base_circumstances: &BTreeMap<String, JsonValue>,
+        expected_outputs: &[String],
+        include_param_bounds: bool,
+        strict_missing: bool,
+    ) -> Result<(), LookupError> {
+        let Some(width) = self.tile_width else {
+            return Ok(());
+        };
+        let empty_fixed: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let empty_circs: BTreeMap<String, JsonValue> = BTreeMap::new();
+        let mru_slots = self.iter_mru_slots();
+        let mut to_stamp: Vec<(TileKey, Vec<i128>, String)> = Vec::new();
+        for slot in mru_slots {
+            let atom = &self.slots[slot].atom;
+            let point: BTreeMap<String, Rat> = atom
+                .active_axes
+                .iter()
+                .zip(atom.core_center.iter())
+                .map(|(a, &v)| (a.clone(), v))
+                .collect();
+            let probe = MoleculeQuery {
+                id: String::new(),
+                point,
+                fixed_params: empty_fixed.clone(),
+                circumstances: empty_circs.clone(),
+            };
+            if !atom_matches_query_context(
+                atom,
+                &probe,
+                expected_axes,
+                base_params,
+                base_circumstances,
+                expected_outputs,
+                include_param_bounds,
+                strict_missing,
+            ) {
+                continue;
+            }
+            if let Some((_w, tile_coords, tile_key)) = self.build_query_tile(
+                &probe,
+                expected_axes,
+                base_params,
+                base_circumstances,
+                expected_outputs,
+                include_param_bounds,
+                strict_missing,
+            )? {
+                to_stamp.push((tile_key, tile_coords, atom.cell_id.clone()));
+            }
+        }
+        for (tile_key, tile_coords, cell_id) in to_stamp {
+            self.stamp_tile_kv(tile_key, &tile_coords, width, &cell_id)?;
+        }
+        Ok(())
+    }
+
     /// Serializes cached atoms (in MRU order) and discovered bonds for warm-cache persistence.
     pub fn snapshot_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();

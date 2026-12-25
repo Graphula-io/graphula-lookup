@@ -126,7 +126,7 @@ Emitted once per input query line in `--jsonl` mode and inside `items[]` in `--j
 }
 ```
 
-`--cache-in <path>` validates `schema == "graphula-lookup.molecule/v1"`, replays `atoms` in reverse order to preserve exact MRU recency, resets `evictions = 0`, and restores `bonds`. Tile KV entries are rebuilt lazily on demand for the active `--tile-width`.
+`--cache-in <path>` validates `schema == "graphula-lookup.molecule/v1"`, replays `atoms` in reverse order to preserve exact MRU recency, resets `evictions = 0`, restores `bonds`, and pre-stamps each matching atom's `core_center` tile into the tile KV when `--tile-width` is active (additional off-center tiles are stamped lazily on demand).
 
 ## 5. Scope & Honest Failure Modes
 
