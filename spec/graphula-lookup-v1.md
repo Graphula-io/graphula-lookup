@@ -65,3 +65,7 @@ Conditional 3D specs declare `"schema": "graphula-lookup.cond3d/v1"`, three boun
 - **`cond3d-partial`:** Computes exact `1D` rational open/closed breakpoint intervals when 1 axis is missing (`intervals_1d`), exact `2D` slice reachability when 2 axes are missing, and cross-axis `early_exit: true` whenever a single verdict holds everywhere.
 - **`cond3d-diff`, `cond3d-counterfactual`, `cond3d-bench`, & `serve --cond3d`:** Evaluates `v1 -> v2` rollout flips and per-slab breakdown across exact 3D records (`cond3d-diff`), computes certified minimum-distance rational target points via orthogonal/Dykstra/slice solvers (`cond3d-counterfactual`), benchmarks checked-`i128` 3D locate/CSR `k`-NN/partial pipelines (`cond3d-bench`), and serves persistent JSONL sessions supporting `cond3d_locate`, `cond3d_partial`, `cond3d_counterfactual`, and atomic `reload`.
 - **`export-cond3d-html`:** Emits a self-contained offline HTML+SVG `z`-slider explorer with critical breakpoint snap controls and clickable nearby 3D record inspection.
+
+## 9. High-D Lazy Molecule Cache (`graphula-lookup.molecule/v1`)
+
+Specified in full in [spec/graphula-lookup-molecule-v1.md](graphula-lookup-molecule-v1.md): `molecule-eval` lazily consumes `graphula local-cell --compact --json` (`schema: "graphula/v1"`) over a strict process boundary, maintains a bounded `O(1)` arena-LRU of exact half-space cells with optional interval-certified `O(1)` tile KV indexing (`--tile-width`), streams `--jsonl` / `--stats-only` in `O(K)` memory, and persists warm cache snapshots (`--cache-in` / `--cache-out`).
